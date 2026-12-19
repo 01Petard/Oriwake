@@ -1,0 +1,10 @@
+WaLi-Skydive includes local speech recognition components by Alpha Cephei
+and the Vosk contributors, distributed under Apache License 2.0.
+See LICENSE-2.0.txt.
+
+Vosk API 0.3.45, macOS libvosk.dylib (ad-hoc signed for this build)
+https://github.com/alphacep/vosk-api
+https://repo.maven.apache.org/maven2/com/alphacephei/vosk/0.3.45/
+
+Vosk small Chinese model 0.22
+https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip
