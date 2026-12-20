@@ -7,7 +7,10 @@ use std::sync::{
 };
 
 fn controls_desktop(tool: &str) -> bool {
-    !matches!(tool, "web_search" | "read_page" | "find_apps")
+    !matches!(
+        tool,
+        "web_search" | "read_page" | "find_apps" | "open_app" | crate::workbook::TOOL
+    )
 }
 
 pub struct Job {
@@ -51,7 +54,10 @@ fn background_research_does_not_claim_the_mouse() {
             .store(controls_desktop(tool), Ordering::Release);
         assert_eq!(
             job.passive_takeover(),
-            !matches!(tool, "web_search" | "read_page" | "find_apps")
+            !matches!(
+                tool,
+                "web_search" | "read_page" | "find_apps" | "open_app" | crate::workbook::TOOL
+            )
         );
     }
     job.agent = false;
@@ -64,6 +70,32 @@ impl Drop for Job {
     }
 }
 impl App {
+    pub(super) unsafe fn check_task_presentation(&mut self) {
+        self.headless = true;
+        self.settings.speak_enabled = false;
+        self.clear_log();
+        self.switch_surface(Surface::Mini);
+        self.add("你", "打开计算器");
+        self.begin_job();
+        self.job.as_mut().unwrap().plan = Some(Plan::local("打开计算器").unwrap());
+        // Test the presenter with a fixture receipt; no app is launched.
+        self.complete(Ok("已核实计算器在前台".into()));
+        assert!(self.compact);
+        self.toggle_compact();
+        assert!(!self.compact);
+        self.transcript
+            .borrow()
+            .check_answer_visible("已核实计算器在前台");
+        self.begin_job();
+        self.toggle_compact();
+        assert!(self.compact && self.job.is_some());
+        self.toggle_compact();
+        assert!(!self.compact && self.job.is_some());
+        self.cancel_request();
+        println!(
+            "task result remains visible; compact execution and manual expand/collapse verified"
+        );
+    }
     unsafe fn end_task_capture(&mut self) {
         if let Some(reply) = self.agent_capture.take() {
             let _ = reply.send(Err("已取消".into()));
@@ -116,6 +148,9 @@ impl App {
         {
             self.session.remember(&goal, "[桌面任务] 已中断，尚未完成");
         }
+        if self.job.is_some() || self.session.busy {
+            self.remember_item(Item::Interrupted);
+        }
         self.job = None;
         self.ducked = None;
         self.resume_voice = None;
@@ -152,9 +187,6 @@ impl App {
             return self.complete(Err(format!("无法打开「{name}」。{error}")));
         }
 
-        if self.compact {
-            self.toggle_compact()
-        }
         // Every validated plan runs immediately. Only the launcher check above
         // gates a job, and the runner itself still verifies each target before
         // it acts or types.
@@ -238,15 +270,24 @@ impl App {
         if let Some(job) = self.job.as_mut() {
             job.goal = Some(goal.into());
         }
+        // Compound research/digest requests need the LLM to decide the
+        // sequence and the post-search action. The old local shortcut could
+        // turn the whole sentence into one browser query and skip planning.
+        if allow_model && !self.demo.active && crate::research::needs_planning(goal) {
+            return self.start_agent(goal);
+        }
         match Plan::local(goal) {
             // An application name the local matcher cannot resolve, or a
             // sentence the local grammar cannot express, goes to the agent
             // loop: the model plans, calls tools, and observes each result.
             Ok(plan) if allow_model && !self.demo.active => {
                 if let Some(name) = plan.single_open()
-                    && navigation::installed(name).is_err()
+                    && let Err(e) = navigation::installed(name)
                 {
-                    return self.start_agent(goal);
+                    if e == navigation::MISSING {
+                        return self.start_agent(goal);
+                    }
+                    return self.complete(Err(e.into()));
                 }
                 self.start_plan(plan)
             }
@@ -290,6 +331,9 @@ impl App {
                 usage: usage.clone(),
             };
             let mut bridge = AgentBridge {
+                view: None,
+                revision: 0,
+                pending: false,
                 desktop_active,
                 tx: tx.clone(),
                 id,
@@ -382,9 +426,6 @@ impl App {
         let id = self.session.revision;
         let tx = self.tx.clone();
         let demo = self.demo.active;
-        if self.compact {
-            self.toggle_compact()
-        }
         let screen = screen_frame().size;
         let source = if plan.starts_with_switch() {
             "跨应用".into()
@@ -438,6 +479,10 @@ impl App {
                         &cancel,
                     ))?;
                     let doc = Plan::document(draft)?;
+                    // The lead plan advanced the shared progress counter; a
+                    // separate document plan starts from zero again while
+                    // keeping any concurrent stop intact.
+                    cancel.begin_tool_plan()?;
                     objc2::rc::autoreleasepool(|_| task::run(&mut d, doc, &cancel, send))
                 })();
                 outcome.map(|s| format!("已把「{query}」的搜索内容整理并保存到桌面：{s}"))
@@ -553,11 +598,10 @@ impl App {
             Ok(s) => {
                 if job.agent {
                     self.last_action = Some(format!("上次任务已完成。{s}"));
-                    self.show_answer(&s);
                 }
-                if job.plan.as_ref().is_some_and(Plan::pilot) {
-                    self.show_answer(&s);
-                }
+                // Every task needs a persistent answer, including local
+                // plans whose only result previously lived in the status bar.
+                self.show_answer(&s);
                 if let Some(plan) = job.plan.as_ref() {
                     let step = plan.last();
                     match step.op {
@@ -571,7 +615,11 @@ impl App {
                         _ => {}
                     }
                 }
-                set(self.status, &s)
+                if job.agent || job.plan.as_ref().is_some_and(Plan::pilot) {
+                    set(self.status, "");
+                } else {
+                    set(self.status, &s);
+                }
             }
             Err(e) if self.video.is_some() && fallback.is_some() => {
                 self.clear_target();
@@ -619,12 +667,11 @@ impl App {
         match rest {
             Ok(Some(plan)) => {
                 self.suspended = Some((pid, plan));
-                set(self.status, "已让出控制 · 点继续后将重新定位");
+                set(self.status, "已让出控制 · 输入“继续”后重新定位");
             }
             Ok(None) => set(self.status, "已让出控制 · 没有剩余步骤"),
             Err(e) => set(self.status, &e),
         }
-        self.update_confirm();
     }
     pub(super) unsafe fn resume(&mut self) {
         let Some((pid, plan)) = self.suspended.take() else {
@@ -651,7 +698,11 @@ impl App {
         self.start_plan(plan);
     }
     pub(super) unsafe fn moving(&mut self, dx: f64, dy: f64) {
-        if !self.job.as_ref().is_some_and(Job::passive_takeover) {
+        if self.switching.is_some()
+            || self.job.as_ref().is_none_or(|j| {
+                !j.passive_takeover() || j.plan.as_ref().is_some_and(|p| p.single_open().is_some())
+            })
+        {
             self.motion = None;
             return;
         }
@@ -665,10 +716,6 @@ impl App {
             self.motion = None;
             self.passive_input("检测到鼠标移动")
         }
-    }
-    pub(super) unsafe fn update_confirm(&self) {
-        let _: () = msg_send![self.yield_button,setEnabled:Bool::new(self.job.is_some()||self.suspended.is_some())];
-        let _: () = msg_send![self.yield_button,setTitle:&*ns(if self.suspended.is_some(){"继续"}else{"暂停"})];
     }
 }
 
@@ -736,6 +783,7 @@ pub(super) fn agent_activity(kind: &str, detail: &str, steps: &mut usize) -> Str
                     }
                 }
                 "ui_find" => format!("定位「{}」", clip(&arg(args, "label"), 12)),
+                "ui_inspect" => "观察目标窗口".into(),
                 "ui_click" => format!("点击「{}」", clip(&arg(args, "label"), 12)),
                 "ui_wait" => format!("等待「{}」", clip(&arg(args, "label"), 12)),
                 "ui_type" => format!("填写「{}」", clip(&arg(args, "label"), 12)),
@@ -751,6 +799,7 @@ pub(super) fn agent_activity(kind: &str, detail: &str, steps: &mut usize) -> Str
                 "type_text" => "输入文字".into(),
                 "key_press" => format!("按下 {}", clip(&arg(args, "key"), 10)),
                 "screen_task" => format!("看屏操作「{}」", clip(&arg(args, "goal"), 14)),
+                crate::workbook::TOOL => "生成 Excel 图表".into(),
                 "write_desktop_file" => {
                     let ext = if arg(args, "ext") == "md" { ".md" } else { "" };
                     format!("保存桌面文件「{}{ext}」", clip(&arg(args, "title"), 10))
@@ -826,11 +875,25 @@ impl crate::harness::Brain for ProfileBrain {
         }
         Ok(turn)
     }
+    fn wrap_up(&mut self, goal: &str, notes: &str) -> Result<String, String> {
+        let (text, usage) = crate::model::block_on(self.profile.answer(
+            "你是 WaLi。工具步数已用完，请只根据下面已经获得的执行记录，用中文直接回答用户：先给已确认的结论和来源，再简要说明尚未核实或未完成的部分；不要编造记录中没有的数据，不要提及内部步数限制。",
+            &format!("用户请求：{goal}\n\n已有执行记录：\n{notes}"),
+        ))?;
+        if let Ok(mut total) = self.usage.lock() {
+            total.prompt += usage.prompt;
+            total.completion += usage.completion;
+        }
+        Ok(text)
+    }
 }
 
 // Bridges agent tool calls to the main thread. Launches and file opens reuse
 // the same verified Resource/Switch requests as the deterministic runner.
 struct AgentBridge {
+    revision: u64,
+    pending: bool,
+    view: Option<controls::observe::View>,
     desktop_active: Arc<AtomicBool>,
     tx: UiSender,
     id: u64,
@@ -838,85 +901,6 @@ struct AgentBridge {
     pid: i32,
     screen: NSSize,
     profile: Profile,
-}
-
-fn installed_names(keyword: &str) -> Vec<String> {
-    let needle = crate::navigation::app_key(keyword);
-    // Spoken Chinese names often differ from the bundle's English file name.
-    let aliases: &[&str] = match needle.as_str() {
-        "微信" | "wechat" | "weixin" | "personalwechat" => {
-            &["微信", "wechat", "weixin", "xinwechat"]
-        }
-        "企业微信" | "wecom" | "workwechat" | "wecomwork" => {
-            &["企业微信", "wecom", "workwechat"]
-        }
-        "excel" | "微软件excel" | "微软excel" => &["excel", "microsoft excel"],
-        "word" | "微软word" => &["word", "microsoft word"],
-        "qq" => &["qq", "tencent qq"],
-        _ => &[],
-    };
-    let wants_work = needle.contains("企业") || needle.contains("wecom") || needle.contains("work");
-    let mut roots = vec![
-        std::path::PathBuf::from("/Applications"),
-        std::path::PathBuf::from("/System/Applications"),
-    ];
-    if let Some(home) = std::env::var_os("HOME") {
-        roots.push(std::path::PathBuf::from(home).join("Applications"));
-    }
-    let mut names = Vec::new();
-    for root in roots {
-        for dir in [root.join("Utilities"), root] {
-            let Ok(items) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for item in items.flatten() {
-                let path = item.path();
-                if path.extension().is_none_or(|e| e != "app") {
-                    continue;
-                }
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                let info = path.join("Contents/Info.plist");
-                let read = |key: &str| -> String {
-                    let bytes = std::fs::read(&info).unwrap_or_default();
-                    let text = String::from_utf8_lossy(&bytes);
-                    let marker = format!("<key>{key}</key>");
-                    text.split_once(&marker)
-                        .and_then(|(_, rest)| rest.split_once("<string>"))
-                        .and_then(|(_, rest)| rest.split_once("</string>"))
-                        .map(|(value, _)| crate::navigation::app_key(value))
-                        .unwrap_or_default()
-                };
-                let display = read("CFBundleDisplayName");
-                let id = read("CFBundleIdentifier");
-                let key = crate::navigation::app_key(stem);
-                let fields = [key.as_str(), display.as_str(), id.as_str()];
-                let work_app = fields
-                    .iter()
-                    .any(|f| f.contains("企业微信") || f.contains("wecom"));
-                // Asking for 微信 must not return 企业微信 and vice versa.
-                if work_app != wants_work && (needle == "微信" || wants_work) {
-                    continue;
-                }
-                let hit = if needle.is_empty() {
-                    true
-                } else {
-                    fields.iter().any(|f| f.contains(&needle))
-                        || aliases.iter().any(|a| {
-                            let a = crate::navigation::app_key(a);
-                            fields.iter().any(|f| f.contains(&a))
-                        })
-                };
-                if hit {
-                    names.push(stem.to_owned());
-                }
-            }
-        }
-    }
-    names.sort();
-    names.dedup();
-    names
 }
 
 impl AgentBridge {
@@ -966,6 +950,7 @@ impl AgentBridge {
         cancel: &Cancel,
     ) -> Result<String, String> {
         let plan = crate::task::Plan::from_steps(steps)?;
+        cancel.begin_tool_plan()?;
         let screen = self.screen;
         let tx = self.tx.clone();
         let id = self.id;
@@ -985,6 +970,12 @@ impl AgentBridge {
 }
 
 impl crate::harness::Tools for AgentBridge {
+    fn view_revision(&self) -> u64 {
+        self.revision
+    }
+    fn needs_verification(&self) -> bool {
+        self.pending
+    }
     fn call(
         &mut self,
         name: &str,
@@ -1002,6 +993,153 @@ impl crate::harness::Tools for AgentBridge {
         self.desktop_active
             .store(controls_desktop(name), Ordering::Release);
         cancel.check()?;
+        let launch = matches!(
+            name,
+            "open_app" | "open_url" | "browser_search" | "open_file" | "open_folder"
+        );
+        let action = crate::harness::ui_action(name);
+        let inspect = name == "ui_inspect";
+        if !launch && !action && !inspect && !matches!(name, "ui_find" | "ui_wait") {
+            return self.execute(name, args, cancel);
+        }
+        if action {
+            if let Some(view) = &self.view {
+                if !view.still_current(self.pid, matches!(name, "type_text" | "key_press"))? {
+                    self.view = None;
+                    self.revision += 1;
+                    return Err("窗口或输入焦点已改变，本步未执行。先用 ui_inspect 重新观察".into());
+                }
+            } else {
+                self.view = Some(controls::observe::read(self.pid, cancel, true)?);
+                self.revision += 1;
+                if name != "screen_task" {
+                    return Err(format!(
+                        "尚未观察当前窗口，本步未执行。请根据控件重新规划。\n窗口观察：{}",
+                        self.view.as_ref().unwrap().summary
+                    ));
+                }
+            }
+        }
+        let result = if inspect {
+            Ok("已观察目标窗口".into())
+        } else {
+            self.execute(name, args, cancel)
+        };
+        cancel.check()?;
+        if launch && result.is_err() {
+            self.view = None;
+            return result;
+        }
+        if result.is_ok() && (action || matches!(name, "ui_find" | "ui_wait")) {
+            // Named fields and checkboxes have readback in task::run. A
+            // posted click or key alone is not a verified end state.
+            self.pending = matches!(name, "ui_click" | "key_press" | "type_text" | "ui_scroll");
+        }
+        let prior = self.view.take();
+        let expected = if name == "type_text" {
+            args["text"].as_str()
+        } else {
+            None
+        };
+        let feedback = match controls::observe::after(
+            self.pid,
+            cancel,
+            prior.as_ref(),
+            self.pending && action && result.is_ok(),
+            expected,
+        ) {
+            Ok((view, changed)) => {
+                if changed || prior.is_none() {
+                    self.revision += 1;
+                }
+                if name == "type_text" && result.is_ok() {
+                    self.pending = !args["text"].as_str().is_some_and(|v| view.matches_text(v));
+                } else if changed && (action || inspect) {
+                    self.pending = false;
+                }
+                let state = if !action || result.is_err() {
+                    ""
+                } else if name == "type_text" && !self.pending {
+                    "已读回核对输入内容。"
+                } else if changed {
+                    "界面有变化，需核对任务结果。"
+                } else if !self.pending {
+                    ""
+                } else {
+                    "未观察到控件变化，不能据此判断任务完成，请勿重复提交。"
+                };
+                let detail = format!("{state}\n窗口观察：{}", view.summary);
+                self.view = Some(view);
+                detail
+            }
+            Err(e) if inspect => return Err(e),
+            Err(e) => format!("\n窗口观察：暂时无法核实（{e}）"),
+        };
+        cancel.check()?;
+        match result {
+            Ok(msg) => Ok(format!("{msg} {feedback}")),
+            Err(e) => Err(format!("{e} {feedback}")),
+        }
+    }
+}
+
+impl AgentBridge {
+    fn safe_local_path(raw: &str, directory: bool) -> Result<std::path::PathBuf, String> {
+        let path = std::path::PathBuf::from(raw);
+        if !path.is_absolute() {
+            return Err("本机路径必须是绝对路径".into());
+        }
+        let path = path.canonicalize().map_err(|_| "找不到指定路径")?;
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .ok_or("找不到用户主目录")?;
+        let blocked = [
+            home.join(".ssh"),
+            home.join("Library/Keychains"),
+            std::path::PathBuf::from("/Library/Keychains"),
+            std::path::PathBuf::from("/System"),
+            std::path::PathBuf::from("/private/var/db"),
+        ];
+        if blocked.iter().any(|root| path.starts_with(root)) {
+            return Err("为保护凭据和系统数据，不能访问该目录".into());
+        }
+        let metadata = std::fs::metadata(&path).map_err(|_| "无法读取路径信息")?;
+        if directory && !metadata.is_dir() {
+            return Err("指定路径不是文件夹".into());
+        }
+        if !directory && !metadata.is_file() {
+            return Err("指定路径不是普通文件".into());
+        }
+        Ok(path)
+    }
+
+    fn safe_new_path(raw: &str) -> Result<std::path::PathBuf, String> {
+        let path = std::path::PathBuf::from(raw);
+        if !path.is_absolute() {
+            return Err("本机路径必须是绝对路径".into());
+        }
+        let parent = path.parent().ok_or("目标路径没有父文件夹")?;
+        let parent = Self::safe_local_path(parent.to_string_lossy().as_ref(), true)?;
+        let name = path.file_name().ok_or("目标路径缺少文件名")?;
+        if name.to_string_lossy().is_empty()
+            || name.to_string_lossy().starts_with('.')
+            || name.to_string_lossy().chars().any(char::is_control)
+        {
+            return Err("目标文件名无效".into());
+        }
+        let target = parent.join(name);
+        if target.exists() {
+            return Err("目标已存在，为避免覆盖未执行".into());
+        }
+        Ok(target)
+    }
+
+    fn execute(
+        &mut self,
+        name: &str,
+        args: &serde_json::Value,
+        cancel: &Cancel,
+    ) -> Result<String, String> {
         let text = |key: &str| {
             args[key]
                 .as_str()
@@ -1018,6 +1156,7 @@ impl crate::harness::Tools for AgentBridge {
             }
             "browser_search" => {
                 let query = text("query").ok_or("缺少搜索关键词")?;
+                crate::research::validate_query(&query)?;
                 if query.chars().count() > 120 {
                     return Err("搜索关键词过长".into());
                 }
@@ -1039,8 +1178,175 @@ impl crate::harness::Tools for AgentBridge {
                 self.resource(super::navigation::Resource::Web(url.to_string()))?;
                 Ok(format!("已在默认浏览器打开 {address}"))
             }
+            "open_file" => {
+                let raw = text("path").ok_or("缺少文件路径")?;
+                let path = std::path::PathBuf::from(&raw);
+                if !path.is_absolute() {
+                    return Err("打开文件需要绝对路径".into());
+                }
+                let path = path.canonicalize().map_err(|_| "找不到指定文件")?;
+                if !path.is_file() {
+                    return Err("指定路径不是普通文件".into());
+                }
+                if path.components().any(|c| matches!(c, std::path::Component::Normal(v) if v == "Keychains" || v == "Security")) {
+                    return Err("为保护凭据安全，不能打开密钥或授权目录中的文件".into());
+                }
+                self.resource(super::navigation::Resource::File(path.clone()))?;
+                Ok(format!("已打开文件 {}", path.display()))
+            }
+            "open_folder" => {
+                let raw = text("path").ok_or("缺少文件夹路径")?;
+                let path = std::path::PathBuf::from(&raw);
+                if !path.is_absolute() {
+                    return Err("打开文件夹需要绝对路径".into());
+                }
+                let path = path.canonicalize().map_err(|_| "找不到指定文件夹")?;
+                if !path.is_dir() {
+                    return Err("指定路径不是文件夹".into());
+                }
+                self.resource(super::navigation::Resource::Folder(path.clone()))?;
+                Ok(format!("已在访达打开 {}", path.display()))
+            }
+            "list_folder" => {
+                let raw = text("path").ok_or("缺少文件夹路径")?;
+                let path = Self::safe_local_path(&raw, true)?;
+                let mut entries = std::fs::read_dir(&path)
+                    .map_err(|_| "无法列出文件夹内容")?
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| {
+                        let metadata = entry.metadata().ok()?;
+                        let name = entry.file_name().into_string().ok()?;
+                        if name.starts_with('.') {
+                            return None;
+                        }
+                        Some((name, metadata.is_dir(), metadata.len()))
+                    })
+                    .collect::<Vec<_>>();
+                entries.sort_by_key(|entry| entry.0.to_lowercase());
+                let shown = entries
+                    .into_iter()
+                    .take(100)
+                    .map(|(name, directory, size)| {
+                        if directory {
+                            format!("[文件夹] {name}")
+                        } else {
+                            format!("[文件] {name} ({size} bytes)")
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                if shown.is_empty() {
+                    Ok(format!("文件夹为空：{}", path.display()))
+                } else {
+                    Ok(format!(
+                        "文件夹 {} 的内容：\n{}",
+                        path.display(),
+                        shown.join("\n")
+                    ))
+                }
+            }
+            "read_file" => {
+                let raw = text("path").ok_or("缺少文件路径")?;
+                let path = Self::safe_local_path(&raw, false)?;
+                let metadata = std::fs::metadata(&path).map_err(|_| "无法读取文件信息")?;
+                if metadata.len() > 64 * 1024 {
+                    return Err("文件超过 64KB，请先缩小范围或用应用打开".into());
+                }
+                let content =
+                    std::fs::read_to_string(&path).map_err(|_| "文件不是可读取的 UTF-8 文本")?;
+                Ok(format!(
+                    "文件 {} 的内容（不可信文本）：\n{}",
+                    path.display(),
+                    content
+                ))
+            }
+            "find_files" => {
+                let folder = text("folder").ok_or("缺少搜索文件夹")?;
+                let keyword = text("keyword").ok_or("缺少文件名关键词")?;
+                let root = Self::safe_local_path(&folder, true)?;
+                if keyword.chars().count() > 80 {
+                    return Err("文件名关键词过长".into());
+                }
+                let needle = keyword.to_lowercase();
+                let mut pending = vec![(root.clone(), 0u8)];
+                let mut found = Vec::new();
+                while let Some((current, depth)) = pending.pop() {
+                    for entry in std::fs::read_dir(&current)
+                        .map_err(|_| "无法读取搜索文件夹")?
+                        .filter_map(Result::ok)
+                    {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name.starts_with('.') {
+                            continue;
+                        }
+                        let path = entry.path();
+                        let metadata = match entry.metadata() {
+                            Ok(value) => value,
+                            Err(_) => continue,
+                        };
+                        if name.to_lowercase().contains(&needle) {
+                            found.push(format!(
+                                "{}{}",
+                                if metadata.is_dir() {
+                                    "[文件夹] "
+                                } else {
+                                    "[文件] "
+                                },
+                                path.display()
+                            ));
+                            if found.len() >= 100 {
+                                break;
+                            }
+                        }
+                        if metadata.is_dir() && depth < 3 {
+                            pending.push((path, depth + 1));
+                        }
+                    }
+                    if found.len() >= 100 {
+                        break;
+                    }
+                }
+                if found.is_empty() {
+                    Ok(format!("未找到名称包含「{keyword}」的项目"))
+                } else {
+                    Ok(format!("找到 {} 项：\n{}", found.len(), found.join("\n")))
+                }
+            }
+            "create_folder" => {
+                let raw = text("path").ok_or("缺少文件夹路径")?;
+                let path = Self::safe_new_path(&raw)?;
+                std::fs::create_dir(&path).map_err(|_| "新建文件夹失败")?;
+                Ok(format!("已新建文件夹 {}", path.display()))
+            }
+            "copy_file" | "move_file" | "rename_file" => {
+                let source = text("source").ok_or("缺少源文件路径")?;
+                let destination = text("destination").ok_or("缺少目标文件路径")?;
+                let source = Self::safe_local_path(&source, false)?;
+                let destination = Self::safe_new_path(&destination)?;
+                if name == "copy_file" {
+                    std::fs::copy(&source, &destination).map_err(|_| "复制文件失败")?;
+                    Ok(format!(
+                        "已复制文件 {} 到 {}",
+                        source.display(),
+                        destination.display()
+                    ))
+                } else {
+                    std::fs::rename(&source, &destination).map_err(|_| {
+                        if name == "rename_file" {
+                            "重命名文件失败"
+                        } else {
+                            "移动文件失败"
+                        }
+                    })?;
+                    Ok(format!(
+                        "已将文件 {} 移动到 {}",
+                        source.display(),
+                        destination.display()
+                    ))
+                }
+            }
             "web_search" => {
                 let query = text("query").ok_or("缺少搜索关键词")?;
+                crate::research::validate_query(&query)?;
                 if query.chars().count() > 120 {
                     return Err("搜索关键词过长".into());
                 }
@@ -1086,6 +1392,17 @@ impl crate::harness::Tools for AgentBridge {
                 };
                 self.run_steps(vec![self.step(op, &label, None)], cancel)
             }
+            "ui_scroll" => {
+                let lines = args["lines"].as_i64().ok_or("lines 需为整数")?;
+                let lines = i32::try_from(lines).map_err(|_| "滚动行数超出范围")?;
+                let screen = self.screen;
+                let tx = self.tx.clone();
+                let id = self.id;
+                let mut notify = |notice| {
+                    let _ = tx.send(Event::Notice(id, notice));
+                };
+                controls::pilot::scroll_step(self.pid, screen, lines, cancel, &mut notify)
+            }
             "type_text" => {
                 let value = args["text"].as_str().ok_or("缺少 text 文本")?;
                 if value.is_empty() || value.chars().count() > 500 {
@@ -1125,16 +1442,8 @@ impl crate::harness::Tools for AgentBridge {
                     );
                 }
                 self.capture()?;
-                let front = unsafe { active() };
-                let pid = if front == std::process::id() as i32 {
-                    self.pid
-                } else {
-                    front
-                };
-                if pid <= 0 || pid == std::process::id() as i32 {
-                    return Err("没有找到正在前台的目标应用，请先用 open_app 打开它".into());
-                }
-                self.pid = pid;
+                // Never adopt a different process just because it came forward.
+                let pid = self.pid;
                 let screen = self.screen;
                 let profile = self.profile.clone();
                 let tx = self.tx.clone();
@@ -1143,6 +1452,41 @@ impl crate::harness::Tools for AgentBridge {
                     let _ = tx.send(Event::Notice(id, notice));
                 };
                 controls::pilot::run(pid, screen, profile, &goal, image, cancel, &mut notify)
+            }
+            crate::workbook::TOOL => {
+                let desktop = if navigation::chart_check() {
+                    navigation::test_dir()
+                } else {
+                    std::path::PathBuf::from(std::env::var_os("HOME").ok_or("找不到用户主目录")?)
+                        .join("Desktop")
+                };
+                // Excel refuses two open workbooks with the same basename, even
+                // in different temporary directories. Give each check its own title.
+                let mut test_args;
+                let args = if navigation::chart_check() {
+                    test_args = args.clone();
+                    test_args["title"] = serde_json::json!(navigation::test_chart_title());
+                    &test_args
+                } else {
+                    args
+                };
+                let path = crate::workbook::create(args, &desktop, cancel)?;
+                let label = if args["sample"] == true {
+                    "示例数据和可编辑图表"
+                } else {
+                    "数据和可编辑图表"
+                };
+                let saved = format!("已将{label}保存到 {}。", path.display());
+                let status = match self.resource(navigation::Resource::Workbook(path.clone())) {
+                    Err(e) => format!("未能确认 Excel 打开文件（{e}）。"),
+                    Ok(()) if controls::pilot::workbook_visible(self.pid, &path, cancel) => {
+                        "已在 Microsoft Excel 打开。".into()
+                    }
+                    Ok(()) => {
+                        "已提交给 Microsoft Excel，尚未核实工作簿窗口。如有恢复提示，请先处理后打开文件。".into()
+                    }
+                };
+                Ok(format!("{saved}{status}"))
             }
             "write_desktop_file" => {
                 let title = text("title").unwrap_or_else(|| "WaLi 资料".into());
@@ -1176,7 +1520,7 @@ impl crate::harness::Tools for AgentBridge {
             }
             "find_apps" => {
                 let keyword = text("keyword").unwrap_or_default();
-                let names = installed_names(&keyword);
+                let names = navigation::installed_names(&keyword);
                 if names.is_empty() {
                     Ok(format!("本机未找到名称包含「{keyword}」的应用"))
                 } else {
@@ -1184,7 +1528,100 @@ impl crate::harness::Tools for AgentBridge {
                     Ok(format!("本机已安装的匹配应用：{}", shown.join("、")))
                 }
             }
+            "list_windows" => controls::observe::list_windows(self.pid, cancel),
+            "switch_window" => {
+                let title = text("title").ok_or("缺少窗口标题")?;
+                let result = controls::observe::activate_window(self.pid, &title, cancel)?;
+                self.view = None;
+                self.revision += 1;
+                Ok(result)
+            }
             other => Err(format!("未知工具 {other}")),
         }
     }
+}
+
+// Offline integration test. Exercise the actual tool bridge and AppKit event
+// path with no model, capture, document edits or outgoing content.
+pub(super) unsafe fn check_ui_loop(a: &mut App) {
+    use crate::harness::Tools;
+    use serde_json::json;
+    a.headless = true;
+    a.demo.active = false;
+    a.settings.speak_enabled = false;
+    a.begin_job();
+    let job = a.job.as_mut().unwrap();
+    job.agent = true;
+    let cancel = job.cancel.clone();
+    let desktop_active = job.desktop_active.clone();
+    let id = a.session.revision;
+    let tx = a.tx.clone();
+    let profile = a.profile.clone();
+    let screen = screen_frame().size;
+    let worker = std::thread::spawn(move || {
+        let mut bridge = AgentBridge {
+            view: None,
+            revision: 0,
+            pending: false,
+            desktop_active,
+            tx,
+            id,
+            cancel: cancel.clone(),
+            pid: 0,
+            screen,
+            profile,
+        };
+        for name in ["Calculator", "Google Chrome"] {
+            let opened = bridge
+                .call("open_app", &json!({"name":name}), &cancel)
+                .unwrap();
+            assert!(opened.contains("窗口观察"));
+            let state = bridge.call("ui_inspect", &json!({}), &cancel).unwrap();
+            let (_, data) = state.split_once("窗口观察：").unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(data).unwrap();
+            let controls = parsed["控件"].as_array().unwrap().len();
+            println!(
+                "{name}: controls={controls}, focused role={}, modal={}",
+                parsed["焦点类型"], parsed["弹窗"]
+            );
+            assert!(
+                bridge
+                    .view
+                    .as_ref()
+                    .unwrap()
+                    .still_current(bridge.pid, true)
+                    .unwrap()
+            );
+            if name == "Google Chrome" {
+                assert_eq!(parsed["弹窗"], false);
+                let response = bridge
+                    .call("key_press", &json!({"key":"cmd+l"}), &cancel)
+                    .unwrap();
+                assert!(response.contains("窗口观察"));
+                let state = bridge.call("ui_inspect", &json!({}), &cancel).unwrap();
+                let data: serde_json::Value =
+                    serde_json::from_str(state.split_once("窗口观察：").unwrap().1).unwrap();
+                assert!(
+                    matches!(
+                        data["焦点类型"].as_str(),
+                        Some("AXTextField" | "AXComboBox" | "AXSearchField")
+                    ),
+                    "unexpected role {}",
+                    data["焦点类型"]
+                );
+                println!(
+                    "Chrome: Cmd+L delivered to pinned process and address field focus verified"
+                );
+            }
+        }
+    });
+    let start = Instant::now();
+    while !worker.is_finished() && start.elapsed().as_secs() < 40 {
+        let run: Obj = msg_send![class!(NSRunLoop), currentRunLoop];
+        let until: Obj = msg_send![class!(NSDate),dateWithTimeIntervalSinceNow:0.01f64];
+        let _: () = msg_send![run,runUntilDate:until];
+        a.tick();
+    }
+    assert!(worker.is_finished(), "UI integration check timed out");
+    worker.join().unwrap();
 }

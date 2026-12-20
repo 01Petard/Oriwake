@@ -59,8 +59,32 @@ pub struct Profile {
     pub host: String,
     pub model: String,
     pub url: Url,
+    pub effort: usize,
 }
 impl Profile {
+    pub fn efforts(&self) -> &'static [(&'static str, &'static str)] {
+        if self.model.to_ascii_lowercase().contains("deepseek")
+            || self.url.host_str() == Some("api.deepseek.com")
+        {
+            &[
+                ("推理 · 默认", ""),
+                ("推理 · 低", "low"),
+                ("推理 · 高", "high"),
+                ("推理 · 最高", "max"),
+            ]
+        } else {
+            &[
+                ("推理 · 默认", ""),
+                ("推理 · 低", "low"),
+                ("推理 · 中", "medium"),
+                ("推理 · 高", "high"),
+            ]
+        }
+    }
+    pub fn effort_value(&self) -> &'static str {
+        self.efforts().get(self.effort).map_or("", |e| e.1)
+    }
+
     pub fn new(host: &str, model: &str) -> Result<Self, String> {
         let url = endpoint(host)?;
         let model = model.trim();
@@ -71,6 +95,7 @@ impl Profile {
             host: host.trim().trim_end_matches('/').into(),
             model: model.into(),
             url,
+            effort: 0,
         })
     }
     pub fn restore(legacy_index: isize, host: Option<String>, model: Option<String>) -> Self {

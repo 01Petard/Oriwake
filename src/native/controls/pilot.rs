@@ -184,6 +184,38 @@ pub(in crate::native) fn key_step(
     notify(Notice::Verified(result.clone()));
     Ok(result)
 }
+
+// Scroll the verified foreground window without asking the model to invent a
+// screen coordinate. The event is anchored at the current window centre, so a
+// window move between observation and execution is rejected by `step`.
+pub(in crate::native) fn scroll_step(
+    pid: i32,
+    size: NSSize,
+    lines: i32,
+    cancel: &Cancel,
+    mut notify: impl FnMut(Notice),
+) -> Result<String, String> {
+    if !(1..=12).contains(&lines.unsigned_abs()) {
+        return Err("滚动行数必须在 -12 到 -1 或 1 到 12 之间".into());
+    }
+    let (_, window) = unsafe { target(pid) }?;
+    let frame = unsafe { frame_of(window.0) }.ok_or("无法读取目标窗口位置")?;
+    let x = ((frame.origin.x + frame.size.width / 2.) / size.width * 1000.)
+        .round()
+        .clamp(0., 999.) as u16;
+    let y = ((frame.origin.y + frame.size.height / 2.) / size.height * 1000.)
+        .round()
+        .clamp(0., 999.) as u16;
+    let action = Decision::Scroll { x, y, lines };
+    objc2::rc::autoreleasepool(|_| unsafe { step(pid, size, &action, cancel, &mut notify, None) })?;
+    let result = format!(
+        "已向{}滚动 {} 行",
+        if lines > 0 { "上" } else { "下" },
+        lines.unsigned_abs()
+    );
+    notify(Notice::Verified(result.clone()));
+    Ok(result)
+}
 // Replace the focused editable text field/area with literal text.
 pub(in crate::native) fn type_step(
     pid: i32,
@@ -194,12 +226,12 @@ pub(in crate::native) fn type_step(
 ) -> Result<String, String> {
     let action = Decision::Type { text: text.into() };
     objc2::rc::autoreleasepool(|_| unsafe { step(pid, size, &action, cancel, &mut notify, None) })?;
-    let result = format!("已向当前文本框写入 {} 字", text.chars().count());
+    let result = format!("已提交 {} 字，请核实输入结果", text.chars().count());
     notify(Notice::Verified(result.clone()));
     Ok(result)
 }
 
-unsafe fn target(pid: i32) -> Result<(Owned, Owned), String> {
+pub(super) unsafe fn target(pid: i32) -> Result<(Owned, Owned), String> {
     let front = active();
     if pid <= 0
         || pid == std::process::id() as i32
@@ -231,13 +263,7 @@ unsafe fn target(pid: i32) -> Result<(Owned, Owned), String> {
     }
     let app = Owned(p);
     AXUIElementSetMessagingTimeout(p, 0.2);
-    let mut win = attr(p, "AXFocusedWindow");
-    if win.is_none() {
-        // Apps with custom-drawn UI (WeChat 4.x) may not answer AXFocusedWindow
-        // every time; fall back to their only/first window.
-        win = attr(p, "AXWindows").and_then(|wins| first_element(wins.0));
-    }
-    let win = win.ok_or("目标应用没有可操作的窗口")?;
+    let win = current_window(p)?.ok_or("目标应用没有可操作的窗口")?;
     if let Some(field) = attr(p, "AXFocusedUIElement")
         && (string(field.0, "AXSubrole") == "AXSecureTextField"
             || boolean(field.0, "AXProtectedContent") == Some(true))
@@ -245,17 +271,6 @@ unsafe fn target(pid: i32) -> Result<(Owned, Owned), String> {
         return Err("当前为受保护字段，已暂停看屏操作".into());
     }
     Ok((app, win))
-}
-unsafe fn first_element(array: Obj) -> Option<Owned> {
-    if array.is_null() || CFGetTypeID(array) != CFArrayGetTypeID() {
-        return None;
-    }
-    let count: usize = msg_send![array, count];
-    if count == 0 {
-        return None;
-    }
-    let first: Obj = msg_send![array, objectAtIndex:0usize];
-    (!first.is_null()).then(|| Owned(CFRetain(first)))
 }
 // AX frame of a window element in top-left screen coordinates.
 pub(super) unsafe fn frame_of(window: Obj) -> Option<NSRect> {
@@ -286,6 +301,9 @@ unsafe fn hit(app: Obj, window: Obj, at: NSPoint) -> Result<Owned, String> {
     if let Some(node) = ax_hit(app, at) {
         let inside = CFEqual(window, node.0)
             || attr(node.0, "AXWindow").is_some_and(|w| CFEqual(w.0, window));
+        if !inside && attr(node.0, "AXWindow").is_some() {
+            return Err("命中其他窗口，已取消操作".into());
+        }
         if inside {
             if string(node.0, "AXSubrole") == "AXSecureTextField"
                 || boolean(node.0, "AXProtectedContent") == Some(true)
@@ -354,9 +372,17 @@ unsafe fn send(
                         Retained::as_ptr(&ns("AXValue")) as Obj,
                         Retained::as_ptr(&ns(text)) as Obj,
                     ) == 0
-                    && string_value(node, "AXValue").as_deref() == Some(text.as_str())
                 {
-                    return Ok(());
+                    // AX accepted the change. Never append a second copy when
+                    // readback is delayed or the application transforms text.
+                    for _ in 0..5 {
+                        cancel.check()?;
+                        if string_value(node, "AXValue").as_deref() == Some(text.as_str()) {
+                            return Ok(());
+                        }
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
+                    return Err("应用已接受输入但读回不一致，已停止，避免重复输入".into());
                 }
             }
             // Some chat inputs (WeChat) do not expose a settable AXValue. Fall
@@ -409,37 +435,20 @@ unsafe fn send(
 unsafe fn type_events(pid: i32, text: &str, cancel: &Cancel) -> Result<(), String> {
     // Custom inputs (WeChat) accept keyboard events poorly for CJK text;
     // pasting through the system pasteboard is the reliable path there.
-    if !text.is_ascii() {
+    if !text.is_ascii() || text.contains(['\n', '\r', '\t']) {
         return paste(pid, text, cancel);
     }
-    let chars: Vec<char> = text.chars().collect();
-    for piece in chars.chunks(12) {
+    // Never turn embedded newlines into Return keystrokes (e.g. Send).
+    let units: Vec<u16> = text.encode_utf16().collect();
+    for piece in units.chunks(12) {
         cancel.check()?;
-        let mut buffer = String::new();
-        let mut newlines = 0usize;
-        for &c in piece {
-            if c == '\n' {
-                newlines += 1;
-            } else {
-                buffer.push(c);
+        for down in [true, false] {
+            let ev = CGEventCreateKeyboardEvent(NIL, 0, down);
+            if ev.is_null() {
+                return Err("无法生成输入事件".into());
             }
-        }
-        if !buffer.is_empty() {
-            let units: Vec<u16> = buffer.encode_utf16().collect();
-            for down in [true, false] {
-                let ev = CGEventCreateKeyboardEvent(NIL, 0, down);
-                if ev.is_null() {
-                    return Err("无法生成输入事件".into());
-                }
-                CGEventKeyboardSetUnicodeString(ev, units.len(), units.as_ptr());
-                post(pid, ev, 0)?;
-            }
-        }
-        for _ in 0..newlines {
-            for down in [true, false] {
-                let ev = CGEventCreateKeyboardEvent(NIL, 36, down);
-                post(pid, ev, 0)?;
-            }
+            CGEventKeyboardSetUnicodeString(ev, piece.len(), piece.as_ptr());
+            post(pid, ev, 0)?;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -504,6 +513,28 @@ fn request(
     };
     json!({"model":profile.model,"messages":[{"role":"system","content":SYSTEM},{"role":"user","content":content}]})
 }
+fn parse_decision(raw: &str) -> Result<Decision, serde_json::Error> {
+    let raw = raw.trim();
+    let body = raw
+        .strip_prefix("```json")
+        .or_else(|| raw.strip_prefix("```"))
+        .and_then(|s| s.strip_suffix("```"))
+        .unwrap_or(raw);
+    serde_json::from_str(body.trim())
+}
+#[test]
+fn fenced_single_action_only() {
+    assert!(
+        parse_decision(
+            r#"```json
+{"action":"click","x":1,"y":2}
+```"#
+        )
+        .is_ok()
+    );
+    assert!(parse_decision(r#"{"action":"click","x":1,"y":2} {}"#).is_err());
+}
+
 fn ask(profile: &Profile, body: serde_json::Value, cancel: &Cancel) -> Result<Decision, String> {
     let (tx, rx) = mpsc::channel();
     let p = profile.clone();
@@ -512,7 +543,7 @@ fn ask(profile: &Profile, body: serde_json::Value, cancel: &Cancel) -> Result<De
         let result = async {
             let res = p.request(body, None).await?;
             let raw = crate::model::message(res).await?;
-            serde_json::from_str::<Decision>(&raw)
+            parse_decision(&raw)
                 .map_err(|_| String::from("未收到有效的单步操作，请检查模型支持情况"))
         }
         .await;
@@ -714,6 +745,45 @@ fn drive(
     Err("已达 12 轮上限，未核实整个任务".into())
 }
 
+pub(in crate::native) fn workbook_visible(
+    pid: i32,
+    file: &std::path::Path,
+    cancel: &Cancel,
+) -> bool {
+    let Ok(path) = file.canonicalize() else {
+        return false;
+    };
+    if !unsafe { ax_ready() } {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && cancel.check().is_ok() {
+        let visible = objc2::rc::autoreleasepool(|_| unsafe {
+            let Ok((_app, window)) = target(pid) else {
+                return false;
+            };
+            let url = string(window.0, "AXDocument");
+            if !url.is_empty() {
+                return reqwest::Url::parse(&url)
+                    .ok()
+                    .and_then(|u| u.to_file_path().ok())
+                    .unwrap_or_else(|| std::path::PathBuf::from(url))
+                    .canonicalize()
+                    .is_ok_and(|p| p == path);
+            }
+            let title = string(window.0, "AXTitle");
+            !title.is_empty()
+                && (file.file_name() == Some(title.as_ref())
+                    || file.file_stem() == Some(title.as_ref()))
+        });
+        if visible {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
 // Only run a non-mutating selection check inside the isolated test document.
 pub(in crate::native) unsafe fn verify_editor(pid: i32, file: &std::path::Path) {
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -729,6 +799,8 @@ pub(in crate::native) unsafe fn verify_editor(pid: i32, file: &std::path::Path) 
             && string_value(field.0, "AXValue").as_deref() == Some(crate::document::SAMPLE)
         {
             println!("TextEdit AXDocument and editor contents match temporary file");
+            let token = Cancel::default();
+            let prior = observe::read(pid, &token, true).unwrap();
             let mut approved = false;
             let result = drive(
                 pid,
@@ -754,6 +826,8 @@ pub(in crate::native) unsafe fn verify_editor(pid: i32, file: &std::path::Path) 
                     assert!(after.is_some());
                     assert_eq!(history.len(), 1);
                     assert!(history[0].contains("cmd+a"));
+                    let (view, _) = observe::after(pid, &token, Some(&prior), true, None).unwrap();
+                    assert!(view.matches_text(crate::document::SAMPLE));
                     assert_eq!(
                         string_value(field.0, "AXSelectedText").as_deref(),
                         Some(crate::document::SAMPLE)

@@ -44,7 +44,7 @@ pub(in crate::native) fn tooltip() -> Option<String> {
 
     let (w, h) = dimensions(pixel);
     Some(format!(
-        "点击关闭感知 · {w} × {h}\n采集更新 {rate:.1} 帧/秒 · 距上帧 {} ms（静止时可为零帧）{}",
+        "停止任务并关闭屏幕感知 · {w} × {h}\n采集更新 {rate:.1} 帧/秒 · 距上帧 {} ms（静止时可为零帧）{}",
         received.elapsed().as_millis(),
         m.detail
     ))

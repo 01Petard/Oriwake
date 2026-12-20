@@ -2,8 +2,6 @@
 // assistant's prose may authorize an action.
 use crate::task::{Op, Plan};
 
-pub const CHAT: &str = "你是 WaLi，运行在 Mac 上的桌面助手。用用户的语言简洁回答。WaLi 可以在桌面新建、写入并打开可编辑的文本文档，打开常用目录和网址，打开或切换应用、用百度搜索、定位控件，直接点击、勾选或填写文本。用户开启屏幕感知后可在本机圈出文字。用户可直接说「打开我的浏览器」。解释能力时以整个 WaLi 为准。如果本轮包含明确的操作请求，请使用提供的工具而非只给操作说明；需要观察界面时提出 screen_task。可以参考最近对话和已完成桌面任务的结果回答追问；只有本轮用户明确要求时才发起操作。尚未收到本轮屏幕或执行回执时，不要编造屏幕内容、执行结果或权限状态。操作未触发时给出一条可直接使用的指令，避免笼统否认桌面能力。当前任务执行期间用户说的话可能只是附和声或语气词（嗯、好的、谢谢）：只需回应，不要因此改变或放弃原任务；若是改口或补充，按新要求继续并在完成时如实说明。";
-
 pub const PLANNER: &str = r#"你是 WaLi 桌面操作规划器。把本次明确的操作请求转成最多六步 JSON 数组，只输出数组。
 每步包含 op 和 label，带文字的步骤再包含 text。第一步可用 open 打开或 switch 切换到运行中的应用，label 复制用户说出的应用名，泛指用来上网的浏览器时填“默认浏览器”。
 后续可用 find 定位、wait 等待、press 点击、enable 勾选、disable 取消勾选，label 使用用户指定的控件原名；type 向字段填写文字，label 是字段名，text 原样复制用户给出的文字。
@@ -37,9 +35,26 @@ pub fn wants_action(goal: &str) -> bool {
             "举例",
             "输入",
             "填写",
-            "搜索",
             "不能",
             "不需要",
+        ]
+        .iter()
+        .any(|w| s.contains(w))
+    {
+        return false;
+    }
+    // A bare "搜索…" stays in chat; when the search clause is followed by
+    // another explicit action ("搜索 smart 车系，打开 excel …") it is a task.
+    let search_clause = ["搜索", "搜一下", "搜下", "查一下"]
+        .iter()
+        .any(|w| s.starts_with(w));
+    if search_clause
+        && !s.contains(['，', ',', '；', ';'])
+        && !s.contains("然后")
+        && !s.contains("接着")
+        && ![
+            "打开", "启动", "点击", "勾选", "保存", "生成", "制作", "汇总", "整理", "写入", "创建",
+            "新建",
         ]
         .iter()
         .any(|w| s.contains(w))
@@ -57,25 +72,26 @@ pub fn wants_action(goal: &str) -> bool {
     if messaging {
         return true;
     }
-    let request = [
-        "请",
-        "麻烦",
-        "帮我",
-        "给我",
-        "替我",
-        "我想",
-        "我要",
-        "能帮我",
-        "你帮我",
-        "你能帮我",
-        "调出",
-        "切到",
-        "点一下",
-        "把",
-        "让我们",
-    ]
-    .iter()
-    .any(|p| s.starts_with(p));
+    let request = search_clause
+        || [
+            "请",
+            "麻烦",
+            "帮我",
+            "给我",
+            "替我",
+            "我想",
+            "我要",
+            "能帮我",
+            "你帮我",
+            "你能帮我",
+            "调出",
+            "切到",
+            "点一下",
+            "把",
+            "让我们",
+        ]
+        .iter()
+        .any(|p| s.starts_with(p));
     request
         && [
             "打开",
@@ -167,6 +183,8 @@ mod tests {
             "现在就操作，直接给这个好友小白发个消息",
             "打开微信，找到用户小白，给他发一个消息，你好",
             "回复小白：好的",
+            "搜索 smart 车系，打开 excel 汇总成图表数据。",
+            "搜一下新能源销量，然后打开 Excel 整理成图表",
         ] {
             assert!(wants_action(s), "{s}");
         }
@@ -180,6 +198,8 @@ mod tests {
             "帮我写代码打开浏览器",
             "我发了消息给他",
             "这个消息是什么意思",
+            "搜索 smart 车系销量",
+            "搜索一下今天的天气",
         ] {
             assert!(!wants_action(s), "{s}");
         }

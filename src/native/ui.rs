@@ -93,13 +93,8 @@ pub unsafe fn build() -> App {
     let profile = settings::load();
     let settings = settings::Settings::build(w, d, &profile);
     hide(settings.view, true);
-    let model = flat(chat, d, "", 3, rect(16., 410., 235., 42.));
-    let _: () = msg_send![model,setAlignment:0isize];
-    typeface(model, 15., 0.38);
-    glyph(model, "chevron.down", "切换模型", 11., ink());
-    let _: () = msg_send![model,setImagePosition:3usize];
-    let cell: Obj = msg_send![model, cell];
-    let _: () = msg_send![cell,setLineBreakMode:4usize];
+    let title = label(chat, "WaLi", rect(24., 416., 210., 28.), 16., true);
+    tint(title, ink());
     icon(
         chat,
         d,
@@ -174,11 +169,9 @@ pub unsafe fn build() -> App {
     let _: () = msg_send![log,setMaxSize:NSSize::new(500.,1e7)];
     let status = label(chat, "", rect(24., 120., 487., 20.), 12., false);
     let _: () = msg_send![status,setLineBreakMode:4usize];
-    let tray = group(chat, rect(336., 115., 184., 32.));
-    let yield_button = flat(tray, d, "暂停", 17, rect(0., 0., 62., 32.));
-    let confirm = pill(tray, d, "确认操作", 10, rect(65., 1., 112., 30.), true);
+    let confirm = pill(chat, d, "确认操作", 10, rect(396., 116., 112., 30.), true);
     let _: () = msg_send![confirm,setEnabled:Bool::NO];
-    hide(tray, true);
+
     card(chat, rect(16., 15., 504., 95.), paper(), 20., true);
     let entry = plain(
         chat,
@@ -192,33 +185,22 @@ pub unsafe fn build() -> App {
     let _: () = msg_send![entry,setAction:sel!(act:)];
     let _: () = msg_send![entry,setTag:1isize];
     let _: () = msg_send![w,setInitialFirstResponder:entry];
-    let video_button = icon(
-        chat,
-        d,
-        "屏幕感知",
-        5,
-        rect(25., 23., 36., 36.),
-        "rectangle.dashed.badge.record",
-    );
-    let task = flat(chat, d, "桌面任务", 13, rect(68., 23., 86., 36.));
-    glyph(
-        task,
-        "cursorarrow.click.2",
-        "用模型规划输入框中的任务",
-        13.,
-        muted(),
-    );
-    let _: () = msg_send![task,setImagePosition:2usize];
-    let _: () = msg_send![task,setTitle:&*ns(" 桌面任务")];
-    let _: () = msg_send![task,setToolTip:&*ns("把输入框的内容作为桌面任务执行")];
-    let _: () = msg_send![task,setAccessibilityLabel:&*ns("桌面任务")];
-    let pilot = flat(chat, d, "看屏协作", 37, rect(162., 23., 96., 36.));
-    glyph(pilot, "viewfinder", "看屏协作", 13., muted());
-    let _: () = msg_send![pilot,setImagePosition:2usize];
-    let _: () = msg_send![pilot,setTitle:&*ns(" 看屏协作")];
-    let _: () = msg_send![pilot,setToolTip:&*ns("让模型看屏并协作操作当前窗口")];
-    let stop = icon(chat, d, "停止", 2, rect(381., 23., 36., 36.), "stop.circle");
-    hide(stop, true);
+    let picker = |tag: isize, title: &str, frame: NSRect| {
+        let pop: Retained<AnyObject> = msg_send![class!(NSPopUpButton), new];
+        let v = add(chat, Retained::as_ptr(&pop) as Obj, frame);
+        let _: () = msg_send![v,setBordered:Bool::NO];
+        let _: () = msg_send![v,setTarget:d];
+        let _: () = msg_send![v,setAction:sel!(act:)];
+        let _: () = msg_send![v,setTag:tag];
+        let _: () = msg_send![v,setAccessibilityLabel:&*ns(title)];
+        let _: () = msg_send![v,setToolTip:&*ns(title)];
+        let cell: Obj = msg_send![v, cell];
+        let _: () = msg_send![cell,setLineBreakMode:4isize];
+        typeface(v, 13., 0.22);
+        v
+    };
+    let effort = picker(43, "推理强度", rect(32., 26., 116., 30.));
+    let model = picker(42, "切换模型", rect(166., 26., 246., 30.));
     let listen_button = icon(chat, d, "语音", 4, rect(421., 23., 36., 36.), "mic.fill");
     card(chat, rect(469., 24., 34., 34.), ink(), 17., false);
     let send = flat(chat, d, "发送", 1, rect(469., 24., 34., 34.));
@@ -273,13 +255,14 @@ pub unsafe fn build() -> App {
         welcome,
         scroll,
         model,
-        tray,
+        last_stopping: None,
+        effort,
         mini_mic,
         mini_mic_bg,
         mini_status,
         mini_stop,
         mini_hint,
-        stop,
+        send,
         bars,
         meter: 0.,
         rest: (0., 0.),
@@ -324,6 +307,7 @@ pub unsafe fn build() -> App {
     };
     let mut app = App {
         headless: false,
+        archive: archive::Archive::build(chat, d),
         demo,
         compact: false,
         island,
@@ -357,13 +341,11 @@ pub unsafe fn build() -> App {
         job: None,
         suspended: None,
         switching: None,
-        yield_button,
         motion: None,
         http: None,
         streaming: false,
         confirm,
         listen_button,
-        video_button,
         last_label: None,
         last_action: None,
         last_search: None,
@@ -382,6 +364,9 @@ pub unsafe fn build() -> App {
         run_prompt: 0,
         run_completion: 0,
     };
+    if let Err(e) = app.init_archive() {
+        app.history_error(&e)
+    }
     app.refresh_surface();
     let used: bool = {
         let key = ns("useIsland");

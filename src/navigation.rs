@@ -70,6 +70,18 @@ fn app_slot(name: &str) -> &str {
     loop {
         let next = target.trim_start();
         let next = [
+            "我电脑上的",
+            "我电脑里的",
+            "本地安装的",
+            "本地的",
+            "这台电脑上的",
+            "一个新的",
+            "一个",
+            "电脑上安装的",
+            "本机上的",
+            "本机的",
+            "电脑上面的",
+            "电脑里安装的",
             "一下我的",
             "一下",
             "我的",
@@ -77,6 +89,7 @@ fn app_slot(name: &str) -> &str {
             "电脑里的",
             "电脑中的",
             "电脑的",
+            "电脑上",
         ]
         .into_iter()
         .find_map(|prefix| next.strip_prefix(prefix))
@@ -153,9 +166,20 @@ pub(crate) fn continues(prev: &str, next: &str) -> bool {
 pub(crate) fn app_label(name: &str) -> &str {
     let name = name.trim();
     let target = app_slot(name);
+    let target = ["这个应用", "这个软件", "应用程序", "软件"]
+        .into_iter()
+        .find_map(|suffix| target.strip_suffix(suffix))
+        .map(str::trim_end)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(target);
     let key = app_key(target);
     if browser_alias(&key) {
         return DEFAULT_BROWSER;
+    }
+    if target != name
+        && (!name.starts_with("我的") || name.starts_with("我的电脑") || target.is_ascii())
+    {
+        return target;
     }
     match key.as_str() {
         _ if app_query(target).is_some_and(|q| {
@@ -254,7 +278,7 @@ pub(crate) fn baidu_request(s: &str) -> Option<(&'static str, &str)> {
         if let Some(rest) = opened.strip_prefix("百度") {
             let rest = rest.trim_start();
             if let Some(query) = rest.strip_prefix("搜索") {
-                return Some(("浏览器", query.trim_start()));
+                return Some(("浏览器", clause_cut(trim_query(query))));
             }
             let rest = rest
                 .trim_end_matches(['。', '！', '!', '吧', '啊', '呀', '哦', '呢'])
@@ -270,7 +294,7 @@ pub(crate) fn baidu_request(s: &str) -> Option<(&'static str, &str)> {
                 .map(str::trim_start)
                 .and_then(|q| q.strip_prefix("搜索"))
             {
-                return Some(("浏览器", trim_query(query)));
+                return Some(("浏览器", clause_cut(trim_query(query))));
             }
             if browser_alias(&app_key(name)) {
                 return Some(("浏览器", ""));
@@ -456,6 +480,18 @@ pub fn app_query(name: &str) -> Option<String> {
         "safari" | "safari浏览器" | "苹果浏览器" => Some("com.apple.safari".into()),
         _ if browser_alias(&key) => Some(DEFAULT_BROWSER.into()),
         "文本编辑" | "文本编辑器" | "textedit" => Some("com.apple.textedit".into()),
+        // Preview is commonly referred to by its localized name in Chinese
+        // dictation, while Launch Services exposes the English bundle name.
+        // Keep both forms grounded to the same system application.
+        "预览" | "preview" | "预览.app" => Some("com.apple.preview".into()),
+        "快速查看" | "quicklook" => Some("com.apple.quicklookui".into()),
+        "活动监视器" | "activitymonitor" => Some("com.apple.activitymonitor".into()),
+        "终端" | "terminal" => Some("com.apple.terminal".into()),
+        "visualstudio code" | "vscode" | "code" => Some("com.microsoft.vscode".into()),
+        "webstorm" => Some("com.jetbrains.webstorm".into()),
+        "微软excel" | "微软表格" => Some("excel".into()),
+        "微软word" => Some("word".into()),
+        "微软powerpoint" | "ppt" => Some("powerpoint".into()),
         "计算器" => Some("calculator".into()),
         "备忘录" => Some("notes".into()),
         "日历" => Some("calendar".into()),
@@ -472,6 +508,7 @@ pub fn app_query(name: &str) -> Option<String> {
 pub(crate) enum AppRank {
     Contains,
     Prefix,
+    Product,
     Exact,
     Bundle,
 }
@@ -479,7 +516,16 @@ pub(crate) enum AppRank {
 pub(crate) fn known_bundle(query: &str) -> bool {
     matches!(
         query,
-        "com.google.chrome" | "com.apple.safari" | "com.apple.finder" | "com.apple.textedit"
+        "com.google.chrome"
+            | "com.apple.safari"
+            | "com.apple.finder"
+            | "com.apple.textedit"
+            | "com.apple.preview"
+            | "com.apple.quicklookui"
+            | "com.apple.activitymonitor"
+            | "com.apple.terminal"
+            | "com.microsoft.vscode"
+            | "com.jetbrains.webstorm"
     )
 }
 
@@ -517,6 +563,19 @@ pub(crate) fn rank_app(query: &str, bundle: &str, names: &[&str]) -> Option<AppR
     let long_enough = query.chars().count() >= if query.is_ascii() { 3 } else { 2 };
     if !long_enough || query.contains('.') {
         return None;
+    }
+    // A full product token corroborated by its bundle ID outranks a viewer or helper.
+    if query.is_ascii()
+        && bundle
+            .rsplit('.')
+            .next()
+            .is_some_and(|id| id.eq_ignore_ascii_case(query))
+        && names.iter().any(|name| {
+            name.split(|c: char| !c.is_alphanumeric())
+                .any(|word| word.eq_ignore_ascii_case(query))
+        })
+    {
+        return Some(AppRank::Product);
     }
     let keys: Vec<String> = names.iter().map(|name| app_key(name)).collect();
     if keys.iter().any(|name| loose_prefix(name, query)) {
@@ -561,6 +620,17 @@ mod tests {
     }
 
     #[test]
+    fn common_localized_apps_resolve_to_stable_bundles() {
+        assert_eq!(app_query("预览").as_deref(), Some("com.apple.preview"));
+        assert_eq!(app_query("Preview").as_deref(), Some("com.apple.preview"));
+        assert_eq!(
+            app_query("VS Code").as_deref(),
+            Some("com.microsoft.vscode")
+        );
+        assert_eq!(app_query("终端").as_deref(), Some("com.apple.terminal"));
+    }
+
+    #[test]
     fn generic_search_verbs_stay_commands() {
         assert_eq!(
             baidu_request("打开一下我的浏览器，搜索一下小富歌技术博客"),
@@ -572,6 +642,10 @@ mod tests {
         assert_eq!(
             baidu_request("打开百度浏览器搜索天气"),
             Some(("浏览器", "天气"))
+        );
+        assert_eq!(
+            baidu_request("打开百度搜索技术up主小付哥，把检索结果整理到桌面"),
+            Some(("浏览器", "技术up主小付哥"))
         );
         assert_eq!(route("打开百度浏览器"), Route::Sequence);
         assert_eq!(baidu_request("搜索一下"), None);
@@ -667,7 +741,7 @@ mod tests {
         assert_eq!(rank_app("v", "", &["Visual Studio Code"]), None);
         assert_eq!(
             rank_app("excel", "com.microsoft.Excel", &["Microsoft Excel"]),
-            Some(AppRank::Contains)
+            Some(AppRank::Product)
         );
         assert_eq!(
             rank_app("微信", "com.tencent.xinWeChat", &["WeChat", "微信"]),
@@ -692,6 +766,23 @@ mod tests {
             ]),
             Ok(Some("Excel Viewer"))
         );
+    }
+    #[test]
+    fn local_product_names() {
+        for (command, name) in [
+            ("打开电脑上的 excel", "excel"),
+            ("打开我电脑上的 Excel 软件", "Excel"),
+            ("打开一个新的 Word", "Word"),
+            ("打开我的电脑上的 PowerPoint", "PowerPoint"),
+            ("启动本机上的 WebStorm", "WebStorm"),
+        ] {
+            let plan = crate::task::Plan::local(command).unwrap();
+            assert_eq!(plan.single_open(), Some(name));
+        }
+        assert_eq!(app_label("我的世界"), "我的世界");
+        let product = rank_app("studio", "org.example.Studio", &["Example Studio"]).unwrap();
+        let viewer = rank_app("studio", "org.viewer", &["Studio Viewer"]).unwrap();
+        assert!(product > viewer);
     }
     #[test]
     fn launch_intent() {

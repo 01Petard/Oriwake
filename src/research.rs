@@ -28,6 +28,38 @@ const PUT_WORDS: [&str; 8] = [
 ];
 const FOLLOW_UP_WORDS: [&str; 7] = ["搜索", "搜到", "搜的", "查", "刚才", "内容", "资料"];
 
+// Search is a planning task even when a local grammar could open its page.
+// Preserve the complete utterance for the LLM, including delivery requirements.
+pub fn needs_planning(goal: &str) -> bool {
+    crate::navigation::baidu_request(command_body(goal)).is_some() || digest_intent(goal).is_some()
+}
+
+// Reject an unsplit tool argument and let the LLM correct it from the full
+// request. Do not silently shorten legitimate queries containing punctuation.
+pub fn validate_query(query: &str) -> Result<(), String> {
+    let delivery = ["桌面", "文档", "文件", "Markdown", "markdown", "MD", "md"];
+    let action = ["整理", "汇总", "保存", "放到", "放在", "写入", "存到"];
+    if delivery.iter().any(|w| query.contains(w))
+        && action.iter().any(|w| query.contains(w))
+        && [
+            "，",
+            ",",
+            "之后",
+            "然后",
+            "接着",
+            "并把",
+            "把结果",
+            "把检索",
+            "把搜索",
+        ]
+        .iter()
+        .any(|w| query.contains(w))
+    {
+        return Err("搜索未执行：query 混入了后续操作。请从用户完整请求提取搜索主题，单独调用搜索工具；整理、保存和文件格式要求留到后续步骤执行。".into());
+    }
+    Ok(())
+}
+
 // Recognise a request whose goal is "search something, then put an organised
 // summary on the desktop". A request without its own keyword is a follow-up
 // to the last search and leaves query as None.
@@ -75,7 +107,11 @@ pub fn digest_intent(raw: &str) -> Option<Intent> {
     if !wants_digest || !wants_desktop {
         return None;
     }
-    let query = command_query(s);
+    let query = crate::navigation::baidu_request(s)
+        .map(|(_, query)| query)
+        .filter(|query| !query.is_empty())
+        .map(str::to_owned)
+        .or_else(|| command_query(s));
     if query.is_none() && !FOLLOW_UP_WORDS.iter().any(|w| s.contains(w)) {
         return None;
     }
@@ -467,6 +503,25 @@ pub async fn digest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spoken_search_delivery_uses_planner_and_rejects_unsplit_queries() {
+        let goal = "打开百度搜索技术U主小富歌的编程项目课程之后呢，整理一下，放到我的电脑桌面";
+        assert!(needs_planning(goal));
+        assert!(needs_planning("打开百度搜索 Rust"));
+        assert!(needs_planning("搜索一下今天的天气"));
+        assert!(!needs_planning("打开计算器"));
+        assert!(!needs_planning("在 搜索框 输入 测试文字"));
+        let intent = digest_intent(goal).unwrap();
+        assert_eq!(intent.query.as_deref(), Some("技术U主小富歌的编程项目课程"));
+        assert!(
+            validate_query("技术U主小富歌的编程项目课程之后呢，整理一下，放到我的电脑桌面")
+                .is_err()
+        );
+        assert!(validate_query("技术U主小富歌的编程项目课程").is_ok());
+        assert!(validate_query("Rust，Java 对比").is_ok());
+        assert!(validate_query("如何把 Markdown 文件保存到桌面").is_ok());
+    }
 
     #[test]
     fn compound_search_then_digest_parses() {

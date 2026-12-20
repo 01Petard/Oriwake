@@ -35,17 +35,28 @@ unsafe extern "C-unwind" fn hover(_: &AnyObject, _: Sel, event: Obj) {
         return;
     }
     let data: Obj = msg_send![tracking, userInfo];
+    let ty: usize = msg_send![event, type];
+    if copy_hover(data, ty == 8) {
+        return;
+    }
     let reference: Obj = msg_send![data,objectForKey:&*ns("button")];
     if reference.is_null() {
         return;
     }
     let v: Obj = msg_send![reference, nonretainedObjectValue];
-    let ty: usize = msg_send![event, type];
     let enabled: Bool = msg_send![v, isEnabled];
     let layer: Obj = msg_send![v, layer];
     let col: Obj = msg_send![class!(NSColor),colorWithSRGBRed:0.5f64,green:0.51f64,blue:0.56f64,alpha:if ty==8 && enabled.as_bool(){0.14f64}else{0.0f64}];
     let cg: *mut CGColor = msg_send![col, CGColor];
     let _: () = msg_send![layer,setBackgroundColor:cg];
+}
+pub(super) unsafe fn copy_hover(data: Obj, entered: bool) -> bool {
+    let button: Obj = msg_send![data,objectForKey:&*ns("messageCopy")];
+    if button.is_null() {
+        return false;
+    }
+    hide(button, !entered);
+    true
 }
 pub unsafe fn register_hover(b: &mut ClassBuilder) {
     b.add_method(
@@ -536,13 +547,14 @@ pub struct Island {
     pub welcome: Obj,
     pub scroll: Obj,
     pub model: Obj,
-    pub tray: Obj,
+    pub last_stopping: Option<bool>,
+    pub effort: Obj,
     pub mini_mic: Obj,
     pub mini_mic_bg: Obj,
     pub mini_status: Obj,
     pub mini_stop: Obj,
     pub bars: Vec<Obj>,
-    pub stop: Obj,
+    pub send: Obj,
     pub mini_hint: Obj,
     pub meter: f64,
     pub activity: Instant,
@@ -610,6 +622,7 @@ impl App {
         self.draw_transition(1.)
     }
     pub(super) unsafe fn switch_surface(&mut self, to: Surface) {
+        self.archive.close();
         self.finish_transition();
         let from = self.island.state;
         if from == to {
@@ -700,8 +713,8 @@ impl App {
         if self.island.state == Surface::Config {
             return;
         }
-        if !self.compact && (self.job.is_some() || self.suspended.is_some() || self.demo.active) {
-            return set(self.status, "请先结束当前任务或退出练习");
+        if !self.compact && self.demo.active {
+            return set(self.status, "请先退出练习");
         }
         self.switch_surface(if self.compact {
             Surface::Chat
@@ -722,25 +735,32 @@ impl App {
             || self.query.is_some();
         let empty: usize = msg_send![msg_send_string(self.log), length];
         let landing = empty == 0 && !self.demo.active && idle;
+        let stopping = !idle
+            || self.session.busy
+            || self.resume_voice.is_some()
+            || self.query.is_some()
+            || self.video.is_some()
+            || self.video_pending;
+        self.refresh_options(stopping);
         let ui = &mut self.island;
         hide(ui.welcome, !landing || self.access.visible);
         hide(ui.scroll, landing || self.access.visible);
-        hide(ui.tray, idle);
+        if ui.last_stopping != Some(stopping) {
+            ui.last_stopping = Some(stopping);
+            let (symbol, title, tag, pt) = if stopping {
+                ("stop.fill", "停止", 2isize, 14.)
+            } else {
+                ("arrow.up", "发送", 1isize, 17.)
+            };
+            let _: () = msg_send![ui.send,setTag:tag];
+            glyph(ui.send, symbol, title, pt, paper());
+        }
         let enabled: Bool = msg_send![self.confirm, isEnabled];
         let holder: Obj = msg_send![self.confirm, superview];
         hide(holder, !enabled.as_bool());
-        hide(ui.stop, !busy);
+
         hide(self.status, false);
-        let _: () = msg_send![self.status,setFrame:if idle{rect(24.,120.,487.,20.)}else{rect(24.,120.,310.,20.)}];
-        if ui.last_title != self.profile.model {
-            ui.last_title = self.profile.model.clone();
-            let _: () = msg_send![ui.model,setTitle:&*ns(&self.profile.model)];
-            let _: () = msg_send![ui.model,setToolTip:&*ns(&self.profile.model)];
-            let _: () = msg_send![ui.model, sizeToFit];
-            let size: NSRect = msg_send![ui.model, frame];
-            let _: () =
-                msg_send![ui.model,setFrame:rect(22.,410.,(size.size.width+9.).min(292.),42.)];
-        }
+        let _: () = msg_send![self.status,setFrame:if enabled.as_bool(){rect(24.,120.,360.,20.)}else{rect(24.,120.,487.,20.)}];
         let icons = (
             self.mic_on,
             self.resume_voice.is_some(),
@@ -755,6 +775,7 @@ impl App {
             } else {
                 ("mic.fill", "语音")
             };
+            hide(self.listen_button, self.resume_voice.is_some());
             glyph(
                 self.listen_button,
                 mic.0,
@@ -787,26 +808,11 @@ impl App {
                 }
             ];
             paint_wave(&ui.bars, self.mic_on);
-            glyph(
-                self.video_button,
-                "rectangle.dashed.badge.record",
-                if self.video.is_some() {
-                    "关闭感知"
-                } else {
-                    "屏幕感知"
-                },
-                15.,
-                if self.video.is_some() {
-                    rgb(50, 116, 240)
-                } else {
-                    ink()
-                },
-            );
         }
         if self.video.is_some()
             && let Some(tip) = video::tooltip()
         {
-            let _: () = msg_send![self.video_button,setToolTip:&*ns(&tip)];
+            let _: () = msg_send![ui.send,setToolTip:&*ns(&tip)];
         }
         if self.compact {
             hide(ui.mini_stop, !busy);
@@ -937,23 +943,57 @@ impl App {
         self.transcript.borrow_mut().finish_local(&model, 0.02);
         self.refresh_surface();
         export(self.island.chat, &format!("{dir}/greeting.png"));
-        self.clear_log();
+        self.handle(9);
+        set(self.status, "");
         self.refresh_surface();
+        let message = "打开一个新的 Excel，做一个漂亮的图表，比如 smart 电车的内容。";
+        self.add("你", message);
+        self.begin_job();
+
+        self.refresh_surface();
+        set(self.status, "正在打开 Microsoft Excel…");
+        self.transcript.borrow().preview_hover(message, true);
+        export(self.island.chat, &format!("{dir}/hover.png"));
+        self.transcript.borrow().preview_hover(message, false);
+        let stop_tag: isize = msg_send![self.island.send, tag];
+        assert_eq!(stop_tag, 2);
+        self.handle(stop_tag);
+        self.refresh_surface();
+        assert!(self.job.is_none());
+        let send_tag: isize = msg_send![self.island.send, tag];
+        assert_eq!(send_tag, 1);
+        self.handle(9);
+        set(self.status, "");
         self.add("你", "打开浏览器搜索小傅哥");
-        self.transcript.borrow_mut().start_busy("deepseek-flash");
+        self.begin_job();
         for tool in ["browser_search", "web_search"] {
             self.add("智能体 · 调用", &format!("{tool} {{}}"));
             self.add("智能体 · 结果", "搜索完成");
         }
         self.refresh_surface();
         export(self.island.chat, &format!("{dir}/running.png"));
+        self.job = None;
         self.add("WaLi", "已在默认浏览器打开搜索「小傅哥」的结果页面。");
         self.transcript
             .borrow_mut()
             .finish_answer("deepseek-flash", 5300, 130, 1.4);
         self.refresh_surface();
         export(self.island.chat, &format!("{dir}/steps.png"));
-        self.clear_log();
+        self.session.remember("打开浏览器搜索小傅哥", "已完成搜索");
+        self.remember_item(Item::Usage("deepseek-flash".into(), 5300, 130, 1.4));
+        self.handle(50);
+        assert!(self.archive.visible);
+        export(self.island.chat, &format!("{dir}/history.png"));
+        self.handle(70);
+        export(self.island.chat, &format!("{dir}/manage.png"));
+        self.handle(56);
+        self.handle(60);
+        assert!(!self.archive.visible && self.session.recent(1).contains("已完成搜索"));
+        self.handle(50);
+        self.handle(61);
+        assert!(self.session.recent(1).is_empty() && self.job.is_none());
+        self.handle(9);
+        set(self.status, "");
         self.show_access(None);
         export(self.island.chat, &format!("{dir}/access.png"));
         video::check_encoding(&format!("{dir}/access.png"));

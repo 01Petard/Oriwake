@@ -126,6 +126,15 @@ impl Plan {
         }
         Ok(Self(steps))
     }
+    // Models often expand "excel" to "Microsoft Excel". Grounding still holds
+    // when the product name itself appears in the request.
+    fn vendor_stripped(label: &str) -> Option<String> {
+        let key = crate::navigation::app_key(label);
+        let short = ["microsoft", "微软", "google", "谷歌", "apple", "苹果"]
+            .into_iter()
+            .find_map(|prefix| key.strip_prefix(prefix))?;
+        (short.chars().count() >= 2).then(|| short.to_owned())
+    }
     // Generated cross-app plans must be grounded in this request and
     // separately confirmed in the UI. Only one initial app change is allowed.
     // Model plans may fill text and search, mirroring the local grammar; the
@@ -167,7 +176,10 @@ impl Plan {
                             .iter()
                             .any(|n| request.contains(n))
                     } else {
-                        app_query(label).is_some() && request.contains(&app_key(label))
+                        app_query(label).is_some()
+                            && (request.contains(&app_key(label))
+                                || Self::vendor_stripped(label)
+                                    .is_some_and(|short| request.contains(&short)))
                     };
                     if !grounded {
                         return Err("请明确要打开的应用，未执行模型猜测的目标".into());
@@ -492,6 +504,22 @@ impl Cancel {
         } else {
             Ok(())
         }
+    }
+    // Sequential agent tools each run a new zero-based plan. Never clear a
+    // concurrent stop or reuse a reservation with an uncertain outcome.
+    pub fn begin_tool_plan(&self) -> Result<(), String> {
+        self.0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                (v & (CLOSED | IN_FLIGHT) == 0).then_some(0)
+            })
+            .map(|_| ())
+            .map_err(|v| {
+                if v & CLOSED != 0 {
+                    "已取消".into()
+                } else {
+                    "上次操作结果待核对，已停止".into()
+                }
+            })
     }
     fn change(&self, from: usize, to: usize) -> Result<(), String> {
         self.0
@@ -823,6 +851,16 @@ mod tests {
         }
     }
     #[test]
+    fn independent_find_then_click() {
+        let mut desktop = Fake::default();
+        let cancel = Cancel::default();
+        for cmd in ["定位 保存", "点击 保存"] {
+            cancel.begin_tool_plan().unwrap();
+            run(&mut desktop, plan(cmd), &cancel, approve).unwrap();
+        }
+        assert_eq!(desktop.presses, 1);
+    }
+    #[test]
     fn no_side_effect_for_read() {
         let mut d = Fake::default();
         run(
@@ -950,6 +988,23 @@ mod tests {
                 "{raw}"
             );
         }
+    }
+    #[test]
+    fn vendor_expanded_app_names_stay_grounded() {
+        let p = Plan::parse_for(
+            r#"[{"op":"open","label":"Microsoft Excel"}]"#,
+            "打开 excel 汇总成图表数据",
+        )
+        .unwrap();
+        assert_eq!(p.opening(), Some("Microsoft Excel"));
+        assert!(
+            Plan::parse_for(
+                r#"[{"op":"open","label":"Microsoft Word"}]"#,
+                "打开 excel 汇总成图表数据"
+            )
+            .is_err(),
+            "a different product is still ungrounded"
+        );
     }
     #[test]
     fn model_plan_can_hand_off_to_the_screen_agent() {
@@ -1166,6 +1221,18 @@ mod tests {
         assert!(c.interrupt(&plan("点击 A")).is_err());
         assert!(c.check().is_err());
         assert!(c.change(IN_FLIGHT, 1).is_err());
+    }
+    #[test]
+    fn sequential_tools_keep_stop_and_uncertain_actions() {
+        let c = Cancel::default();
+        c.change(0, 1).unwrap();
+        c.begin_tool_plan().unwrap();
+        c.change(0, IN_FLIGHT).unwrap();
+        assert!(c.begin_tool_plan().is_err());
+        c.change(IN_FLIGHT, 1).unwrap();
+        c.stop();
+        assert!(c.begin_tool_plan().is_err());
+        assert!(c.check().is_err());
     }
     #[test]
     fn stop_prevents_reservation() {

@@ -1,5 +1,6 @@
 // Only the worker owns AX references. No Cocoa objects cross the channel.
 use super::*;
+pub(super) mod observe;
 pub(super) mod pilot;
 pub(super) unsafe fn own_event(e: Obj) -> bool {
     let cg: Obj = msg_send![e, CGEvent];
@@ -236,6 +237,37 @@ unsafe fn attr(o: Obj, k: &str) -> Option<Owned> {
         None
     }
 }
+// A modal sheet owns interaction until dismissed. Never guess which of
+// multiple windows should receive an action when the focus is unavailable.
+unsafe fn current_window(app: Obj) -> Result<Option<Owned>, String> {
+    unsafe fn unique(list: Owned) -> Result<Option<Owned>, String> {
+        if CFGetTypeID(list.0) != CFArrayGetTypeID() {
+            return Err("无法核实窗口列表".into());
+        }
+        let count: usize = msg_send![list.0, count];
+        match count {
+            0 => Ok(None),
+            1 => {
+                let node: Obj = msg_send![list.0,objectAtIndex:0usize];
+                Ok((!node.is_null()).then(|| Owned(CFRetain(node))))
+            }
+            _ => Err("存在多个窗口，无法核实当前焦点，请先选中目标窗口".into()),
+        }
+    }
+    let mut window = attr(app, "AXFocusedWindow");
+    if window.is_none()
+        && let Some(list) = attr(app, "AXWindows")
+    {
+        window = unique(list)?;
+    }
+    if let Some(w) = &window
+        && let Some(sheets) = attr(w.0, "AXSheets")
+        && let Some(sheet) = unique(sheets)?
+    {
+        return Ok(Some(sheet));
+    }
+    Ok(window)
+}
 unsafe fn string(o: Obj, k: &str) -> String {
     string_value(o, k).unwrap_or_default()
 }
@@ -337,13 +369,13 @@ impl Ax {
         AXUIElementSetMessagingTimeout(app.0, 0.08);
         // Right after launch the target app may not have built its window tree
         // yet; give AXFocusedWindow a short grace period before giving up.
-        let mut window = attr(app.0, "AXFocusedWindow");
+        let mut window = current_window(app.0)?;
         if window.is_none() {
             let start = Instant::now();
             while start.elapsed() < Duration::from_millis(900) {
                 cancel.check()?;
                 std::thread::sleep(Duration::from_millis(45));
-                window = attr(app.0, "AXFocusedWindow");
+                window = current_window(app.0)?;
                 if window.is_some() {
                     break;
                 }
@@ -584,7 +616,7 @@ impl Desktop for Ax {
                     content: step.text.clone().ok_or("缺少正文")?,
                 }
                 .validate()?;
-                let root = if std::env::args().nth(1).as_deref() == Some("--check-document") {
+                let root = if launch_args().get(1).map(String::as_str) == Some("--check-document") {
                     std::env::temp_dir().join(format!("wali-doc-check-{}", std::process::id()))
                 } else {
                     home.join("Desktop")

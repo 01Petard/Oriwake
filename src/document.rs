@@ -216,14 +216,25 @@ impl Draft {
             "md" | "markdown" => "md",
             _ => "txt",
         };
-        for i in 1..=999 {
-            let suffix = if i == 1 {
-                String::new()
-            } else {
-                format!(" {i}")
-            };
-            let path = root.join(format!("{}{suffix}.{ext}", self.title));
-            let mut file = match OpenOptions::new()
+        create_verified(root, &self.title, ext, self.content.as_bytes())
+    }
+}
+
+pub(crate) fn create_verified(
+    root: &Path,
+    title: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    for i in 1..=999 {
+        let suffix = if i == 1 {
+            String::new()
+        } else {
+            format!(" {i}")
+        };
+        let path = root.join(format!("{title}{suffix}.{ext}"));
+        let mut file =
+            match OpenOptions::new()
                 .create_new(true)
                 .read(true)
                 .write(true)
@@ -236,21 +247,20 @@ impl Draft {
                     "桌面写入未获授权。请在「电脑权限」中打开“文件与文件夹”，允许访问桌面后重试"
                         .into(),
                 ),
-                Err(e) => return Err(format!("无法在桌面新建文本文件 · {e}")),
+                Err(e) => return Err(format!("无法在桌面新建文件 · {e}")),
             };
-            let mut got = String::new();
-            file.write_all(self.content.as_bytes())
-                .and_then(|_| file.sync_all())
-                .and_then(|_| file.rewind())
-                .and_then(|_| file.read_to_string(&mut got))
-                .map_err(|e| format!("{} 已创建，写入或核对失败 · {e}", path.display()))?;
-            if got != self.content {
-                return Err(format!("{} 内容未通过核对，请检查文件", path.display()));
-            }
-            return Ok(path);
+        let mut got = Vec::new();
+        file.write_all(bytes)
+            .and_then(|_| file.sync_all())
+            .and_then(|_| file.rewind())
+            .and_then(|_| file.read_to_end(&mut got))
+            .map_err(|e| format!("{} 已创建，写入或核对失败 · {e}", path.display()))?;
+        if got != bytes {
+            return Err(format!("{} 内容未通过核对，请检查文件", path.display()));
         }
-        Err("同名文件过多，请换一个文件名".into())
+        return Ok(path);
     }
+    Err("同名文件过多，请换一个文件名".into())
 }
 
 #[cfg(test)]

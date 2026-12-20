@@ -7,6 +7,8 @@ use std::path::PathBuf;
 pub(super) type Reply = Sender<Result<i32, String>>;
 pub(super) enum Resource {
     Document(PathBuf),
+    Workbook(PathBuf),
+    File(PathBuf),
     Folder(PathBuf),
     Web(String),
 }
@@ -63,6 +65,7 @@ unsafe fn bundle_rank(
     let display = string(display);
     let local_name = value("CFBundleDisplayName");
     let bundle_name = value("CFBundleName");
+    let executable = value("CFBundleExecutable");
     let names = [
         path.file_stem()
             .and_then(|stem| stem.to_str())
@@ -70,6 +73,7 @@ unsafe fn bundle_rank(
         display.as_str(),
         local_name.as_str(),
         bundle_name.as_str(),
+        executable.as_str(),
         running_name,
     ];
     rank_app(key, &id, &names).max(rank_app(literal, &id, &names))
@@ -100,7 +104,24 @@ pub(super) unsafe fn installed(name: &str) -> Result<PathBuf, &'static str> {
     if name == DEFAULT_BROWSER {
         return default_browser();
     }
-    let key = app_query(name).ok_or("请输入应用名称")?;
+    select_app(candidates(name)?)?.ok_or(MISSING)
+}
+pub(super) fn installed_names(keyword: &str) -> Vec<String> {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let mut matches = candidates(crate::navigation::app_label(keyword)).unwrap_or_default();
+        matches.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        matches
+            .into_iter()
+            .filter_map(|(_, p)| p.file_stem()?.to_str().map(str::to_owned))
+            .collect()
+    })
+}
+unsafe fn candidates(name: &str) -> Result<Vec<(AppRank, PathBuf)>, &'static str> {
+    let key = if name.is_empty() {
+        String::new()
+    } else {
+        app_query(name).ok_or("请输入应用名称")?
+    };
     let literal = app_key(name);
     let mut folders = vec![
         PathBuf::from("/Applications"),
@@ -119,7 +140,11 @@ pub(super) unsafe fn installed(name: &str) -> Result<PathBuf, &'static str> {
         }
         if let Ok(path) = path.canonicalize()
             && seen.insert(path.clone())
-            && let Some(rank) = bundle_rank(&path, &key, &literal, "")
+            && let Some(rank) = if key.is_empty() {
+                Some(AppRank::Contains)
+            } else {
+                bundle_rank(&path, &key, &literal, "")
+            }
         {
             matches.push((rank, path));
         }
@@ -132,6 +157,12 @@ pub(super) unsafe fn installed(name: &str) -> Result<PathBuf, &'static str> {
             "com.apple.textedit" => "com.apple.TextEdit",
             "com.tencent.xinwechat" => "com.tencent.xinWeChat",
             "com.tencent.weworkmac" => "com.tencent.WeWorkMac",
+            "com.apple.preview" => "com.apple.Preview",
+            "com.apple.quicklookui" => "com.apple.quicklook.ui.helper",
+            "com.apple.activitymonitor" => "com.apple.ActivityMonitor",
+            "com.apple.terminal" => "com.apple.Terminal",
+            "com.microsoft.vscode" => "com.microsoft.VSCode",
+            "com.jetbrains.webstorm" => "com.jetbrains.WebStorm",
             _ => name.trim(),
         };
         let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
@@ -146,16 +177,26 @@ pub(super) unsafe fn installed(name: &str) -> Result<PathBuf, &'static str> {
     if key == "com.apple.finder" {
         consider(PathBuf::from("/System/Library/CoreServices/Finder.app"));
     }
+    // Inspect one level of vendor folders. Never descend into an app package.
     for root in folders {
-        for dir in [root.join("Utilities"), root] {
-            if let Ok(items) = std::fs::read_dir(dir) {
-                for item in items.flatten() {
-                    consider(item.path());
+        let Ok(items) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for item in items.flatten() {
+            let path = item.path();
+            if path.extension().is_some_and(|e| e == "app") {
+                consider(path);
+            } else if item.file_type().is_ok_and(|t| t.is_dir())
+                && !item.file_name().to_string_lossy().starts_with('.')
+                && let Ok(children) = std::fs::read_dir(path)
+            {
+                for child in children.flatten() {
+                    consider(child.path())
                 }
             }
         }
     }
-    select_app(matches)?.ok_or(MISSING)
+    Ok(matches)
 }
 impl App {
     pub(super) unsafe fn local_route(&mut self, goal: &str) -> bool {
@@ -247,15 +288,28 @@ impl App {
         resource: Resource,
         reply: Reply,
     ) -> Result<(), &'static str> {
+        let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
         let (path, page): (PathBuf, Obj) = match resource {
             Resource::Web(address) => (
                 default_browser()?,
                 msg_send![class!(NSURL),URLWithString:&*ns(&address)],
             ),
+            Resource::Workbook(file) => (
+                installed("Microsoft Excel")?,
+                msg_send![class!(NSURL),fileURLWithPath:&*ns(file.to_str().ok_or("无法读取文件名")?),isDirectory:Bool::NO],
+            ),
             Resource::Document(file) => (
                 installed("文本编辑")?,
                 msg_send![class!(NSURL),fileURLWithPath:&*ns(file.to_str().ok_or("无法读取文件名")?),isDirectory:Bool::NO],
             ),
+            Resource::File(file) => {
+                if !file.is_file() {
+                    return Err("文件不存在或不是普通文件");
+                }
+                let url: Obj = msg_send![class!(NSURL),fileURLWithPath:&*ns(file.to_str().ok_or("无法读取文件名")?),isDirectory:Bool::NO];
+                let app: Obj = msg_send![ws,URLForApplicationToOpenURL:url];
+                (browser_path(app)?, url)
+            }
             Resource::Folder(folder) => (
                 installed("访达")?,
                 msg_send![class!(NSURL),fileURLWithPath:&*ns(folder.to_str().ok_or("无法读取目录名")?),isDirectory:Bool::YES],
@@ -460,16 +514,29 @@ impl App {
     }
 }
 
+pub(super) fn chart_check() -> bool {
+    std::env::args().nth(1).as_deref() == Some("--check-excel-chart")
+}
+pub(super) fn test_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("wali-doc-check-{}", std::process::id()))
+}
+pub(super) fn test_chart_title() -> String {
+    format!("上半年各渠道销量-{}", std::process::id())
+}
 // Use an isolated temporary Desktop so tests never alter the user's files.
 pub(super) unsafe fn check_document(a: &mut App) {
-    let dir = std::env::temp_dir().join(format!("wali-doc-check-{}", std::process::id()));
+    let dir = test_dir();
     std::fs::create_dir(&dir).unwrap();
     a.headless = true;
     a.demo.active = false;
     a.settings.speak_enabled = false;
     set(
         a.entry,
-        "在我的电脑桌面打开一个能编辑的文件吧，在里边写一些内容，你随意写就行",
+        if chart_check() {
+            "打开 excel 做个漂亮的图表，任意数据"
+        } else {
+            "在我的电脑桌面打开一个能编辑的文件吧，在里边写一些内容，你随意写就行"
+        },
     );
     a.handle(1);
     assert!(a.http.is_none() && a.job.is_some());
@@ -479,6 +546,24 @@ pub(super) unsafe fn check_document(a: &mut App) {
         let until: Obj = msg_send![class!(NSDate),dateWithTimeIntervalSinceNow:0.01f64];
         let _: () = msg_send![run,runUntilDate:until];
         a.tick();
+    }
+    if chart_check() {
+        let file = dir.join(format!("{}.xlsx", test_chart_title()));
+        println!(
+            "{} · {:?} · {} ms",
+            file.display(),
+            a.last_action,
+            start.elapsed().as_millis()
+        );
+        assert!(
+            file.is_file()
+                && a.job.is_none()
+                && a.last_action
+                    .as_deref()
+                    .is_some_and(|s| s.contains("已在 Microsoft Excel 打开")
+                        || (!controls::ax_ready() && s.contains("已提交给 Microsoft Excel")))
+        );
+        return;
     }
     let file = dir.join("WaLi 随笔.txt");
     assert_eq!(
@@ -493,12 +578,33 @@ pub(super) unsafe fn check_document(a: &mut App) {
     println!("{} · {}", file.display(), text(a.status));
     if controls::ax_ready() {
         controls::pilot::verify_editor(a.pid, &file);
+        let view = controls::observe::read(a.pid, &crate::task::Cancel::default(), true).unwrap();
+        assert!(view.matches_text(crate::document::SAMPLE));
+        assert!(!view.summary.contains("给未来的自己"));
+        println!("TextEdit: focused field verified locally, value absent from model input");
     }
 }
 
 // Explicit integration check. Exercise the same action as Return in the composer.
 pub(super) unsafe fn check_open(a: &mut App, kind: &str) {
     let (command, name, expected) = match kind {
+        "--check-open-excel" => {
+            for (short, full) in [
+                ("excel", "Microsoft Excel"),
+                ("Word", "Microsoft Word"),
+                ("PowerPoint", "Microsoft PowerPoint"),
+                ("WebStorm", "WebStorm"),
+            ] {
+                if PathBuf::from(format!("/Applications/{full}.app")).exists() {
+                    assert_eq!(installed(short).unwrap(), installed(full).unwrap());
+                    assert_eq!(
+                        installed_names(short).first().map(String::as_str),
+                        Some(full)
+                    );
+                }
+            }
+            ("打开 excel", "Excel", Some("com.microsoft.excel"))
+        }
         "--check-open-chrome" => (
             "打开 Google 浏览器",
             "Google 浏览器",
@@ -531,6 +637,9 @@ pub(super) unsafe fn check_open(a: &mut App, kind: &str) {
     assert!(a.job.is_some() && !a.session.busy && a.http.is_none());
     let start = Instant::now();
     while a.job.is_some() && start.elapsed().as_secs() < 12 {
+        if kind == "--check-open-excel" {
+            a.moving(10., 0.);
+        }
         let run: Obj = msg_send![class!(NSRunLoop), currentRunLoop];
         let until: Obj = msg_send![class!(NSDate),dateWithTimeIntervalSinceNow:0.01f64];
         let _: () = msg_send![run,runUntilDate:until];

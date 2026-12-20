@@ -55,6 +55,7 @@ enum State {
 
 struct UserBlock {
     view: Obj,
+    copy: Obj,
     bubble: Obj,
     gradient: Obj,
     label: Obj,
@@ -66,7 +67,7 @@ struct UserBlock {
 struct AssistantBlock {
     view: Obj,
     label: Obj,
-    footer: Obj,
+    footer: Vec<Obj>,
     copy: Obj,
     text: String,
     meta: bool,
@@ -92,7 +93,7 @@ struct ActivityBlock {
     header: Obj,
     dot: Obj,
     steps: Vec<Step>,
-    started: Instant,
+    started: Option<Instant>,
     running: bool,
     interrupted: bool,
     expanded: bool,
@@ -115,6 +116,7 @@ enum Block {
 
 pub struct Transcript {
     pub scroll: Obj,
+    pub(super) replaying: bool,
     doc: Obj,
     delegate: Obj,
     model: String,
@@ -631,7 +633,7 @@ unsafe fn copy_button(view: Obj, delegate: Obj, index: usize) -> Obj {
     let _: () = msg_send![copy, setTag: index as isize];
     let _: () = msg_send![copy, setBordered: Bool::NO];
     let _: () = msg_send![copy, setFocusRingType: 1usize];
-    let _: () = msg_send![copy, setAlignment: 0isize];
+    let _: () = msg_send![copy, setAlignment: 1isize];
     let _: () = msg_send![copy, setFont: sys_font(META_SIZE, 0.26)];
     let _: () = msg_send![copy, setImagePosition: 2usize];
     let _: () = msg_send![copy, setImageScaling: 0usize];
@@ -736,6 +738,12 @@ fn tool_view(name: &str, args: &str) -> ToolView {
         ),
         "open_url" => ("link", "打开网页".into(), short_url(&arg(args, "url"))),
         "read_page" => ("doc.text", "读取网页".into(), short_url(&arg(args, "url"))),
+        crate::workbook::TOOL => (
+            "chart.bar",
+            "生成 Excel 图表".into(),
+            clip(&arg(args, "title"), 20),
+        ),
+        "screen_task" => ("display", "看屏操作".into(), clip(&arg(args, "goal"), 24)),
         "write_desktop_file" => {
             let ext = if arg(args, "ext") == "md" { ".md" } else { "" };
             (
@@ -749,6 +757,7 @@ fn tool_view(name: &str, args: &str) -> ToolView {
             "查找应用".into(),
             clip(&arg(args, "keyword"), 20),
         ),
+        "ui_inspect" => ("eye", "观察窗口".into(), String::new()),
         "ui_find" => ("scope", "定位".into(), clip(&arg(args, "label"), 20)),
         "ui_click" => (
             "cursorarrow.click",
@@ -836,6 +845,44 @@ unsafe fn restyle_step(step: &Step) {
     let _: () = msg_send![step.icon, setContentTintColor: color];
 }
 
+impl AssistantBlock {
+    unsafe fn set_tags(&mut self, tags: &[String]) {
+        for tag in self.footer.drain(..) {
+            let _: () = msg_send![tag, removeFromSuperview];
+        }
+        let mut x = 0.;
+        let mut widths: Vec<_> = tags
+            .iter()
+            .map(|s| {
+                measure_attr(&plain_attr(s, META_SIZE, 0.18, text_muted(), 0.), 9999.).width + 18.
+            })
+            .collect();
+        let gap = 5.;
+        let available = CONTENT_W - COPY_W - 10. - gap * (tags.len() - 1) as f64;
+        if widths.len() == 3 {
+            widths[1] = widths[1].min((available - widths[0] - widths[2]).max(42.));
+        }
+        for (i, (title, w)) in tags.iter().zip(widths).enumerate() {
+            let tag = flip(self.view, rect(x, 0., w, COPY_H));
+            let (bg, fg) = if i == 0 {
+                (rgb(232, 243, 255), rgb(43, 96, 174))
+            } else if i == 1 && tags.len() == 3 {
+                (rgb(241, 238, 255), rgb(100, 78, 165))
+            } else {
+                (rgb(241, 244, 248), rgb(81, 98, 122))
+            };
+            chip_style(tag, bg, bg);
+            let label = make_label(tag, title, META_SIZE, 0.18, fg, true);
+            let _: () = msg_send![label,setFrame:rect(7.,3.5,w-14.,15.)];
+            let _: () = msg_send![label,setToolTip:&*ns(title)];
+            self.footer.push(tag);
+            x += w + gap;
+        }
+        let _: () = msg_send![self.copy,setHidden:Bool::NO];
+        self.meta = true;
+    }
+}
+
 impl Transcript {
     pub unsafe fn build(chat: Obj, delegate: Obj) -> Self {
         let scroll: Retained<AnyObject> = msg_send![class!(NSScrollView), new];
@@ -853,6 +900,7 @@ impl Transcript {
         let _: () = msg_send![scroll, setDocumentView: doc];
         Self {
             scroll,
+            replaying: false,
             doc,
             delegate,
             model: String::new(),
@@ -955,28 +1003,21 @@ impl Transcript {
         self.session_completion += completion;
         self.session_secs += secs;
         let follow = self.at_bottom();
-        let idx = match self.blocks.last() {
-            Some(Block::Assistant(a)) if !a.text.trim().is_empty() => self.blocks.len() - 1,
-            _ => usize::MAX,
-        };
-        if idx != usize::MAX {
-            let mut meta = format!("已处理 {}", format_elapsed(secs));
+        if let Some(Block::Assistant(a)) = self.blocks.last_mut()
+            && !a.text.trim().is_empty()
+        {
+            let mut tags = vec![format!("耗时 {}", format_elapsed(secs))];
             if prompt + completion > 0 {
                 if !self.model.is_empty() {
-                    meta.push_str(&format!("  ·  {}", self.model));
+                    tags.push(self.model.clone());
                 }
-                meta.push_str(&format!(
-                    "  ·  输入 {} · 输出 {} tokens",
+                tags.push(format!(
+                    "输入 {}  ·  输出 {} tokens",
                     format_tokens(prompt),
                     format_tokens(completion)
                 ));
             }
-            if let Some(Block::Assistant(a)) = self.blocks.get_mut(idx) {
-                let _: () = msg_send![a.footer, setStringValue: &*ns(&meta)];
-                let _: () = msg_send![a.footer, setHidden: Bool::NO];
-                let _: () = msg_send![a.copy, setHidden: Bool::NO];
-                a.meta = true;
-            }
+            a.set_tags(&tags);
         }
         self.update_summary();
         self.relayout(follow);
@@ -984,27 +1025,58 @@ impl Transcript {
     pub unsafe fn finish_local(&mut self, model: &str, secs: f64) {
         self.finish_answer(model, 0, 0, secs);
     }
+    pub(super) unsafe fn check_answer_visible(&self, expected: &str) {
+        let Some(Block::Assistant(answer)) = self.blocks.last() else {
+            panic!("missing persistent task answer");
+        };
+        assert_eq!(answer.text, expected);
+        assert_eq!(text(answer.label).trim_end(), expected);
+        assert!(answer.h > 20.);
+    }
+    fn copy_target(&self, index: usize) -> Option<(Obj, &str)> {
+        match self.blocks.get(index)? {
+            Block::User(u) => Some((u.copy, &u.text)),
+            Block::Assistant(a) => Some((a.copy, &a.text)),
+            _ => None,
+        }
+    }
+    // Exercise the same tracking data and copy payload without touching the system clipboard.
+    pub(super) unsafe fn preview_hover(&self, expected: &str, entered: bool) {
+        let Some(Block::User(u)) = self.blocks.first() else {
+            panic!("missing preview message")
+        };
+        let areas: Obj = msg_send![u.view, trackingAreas];
+        let area: Obj = msg_send![areas, firstObject];
+        let info: Obj = msg_send![area, userInfo];
+        assert!(island::copy_hover(info, entered));
+        let hidden: Bool = msg_send![u.copy, isHidden];
+        assert_ne!(hidden.as_bool(), entered);
+        let index: isize = msg_send![u.copy, tag];
+        assert_eq!(self.copy_target(index as usize), Some((u.copy, expected)));
+        let button: NSRect = msg_send![u.copy, frame];
+        let bubble: NSRect = msg_send![u.bubble, frame];
+        assert!(button.origin.x + button.size.width < bubble.origin.x);
+    }
     pub unsafe fn copy_answer(&mut self, index: usize) {
-        let Some(Block::Assistant(a)) = self.blocks.get(index) else {
+        let Some((button, text)) = self.copy_target(index) else {
             return;
         };
-        if a.text.trim().is_empty() {
+        if text.trim().is_empty() {
             return;
         }
-        let text = a.text.clone();
         let pb: Obj = msg_send![class!(NSPasteboard), generalPasteboard];
         let _: () = msg_send![pb, clearContents];
         let ok: Bool = msg_send![
             pb,
-            setString: &*ns(&text),
+            setString: &*ns(text),
             forType: &*ns("public.utf8-plain-text")
         ];
         if !ok.as_bool() {
             return;
         }
-        let _: () = msg_send![a.copy, setTitle: &*ns("已复制")];
-        button_icon(a.copy, "checkmark", 9., success());
-        chip_style(a.copy, rgb(235, 248, 241), rgb(198, 232, 214));
+        let _: () = msg_send![button, setTitle: &*ns("已复制")];
+        button_icon(button, "checkmark", 9., success());
+        chip_style(button, rgb(235, 248, 241), rgb(198, 232, 214));
         let block = block2::RcBlock::new(move |timer: Obj| {
             let _: () = msg_send![timer, invalidate];
             super::dispatch(|app| app.reset_copy(index as isize));
@@ -1017,10 +1089,10 @@ impl Transcript {
         ];
     }
     pub unsafe fn reset_copy(&mut self, index: usize) {
-        if let Some(Block::Assistant(a)) = self.blocks.get(index) {
-            let _: () = msg_send![a.copy, setTitle: &*ns("复制")];
-            button_icon(a.copy, "doc.on.doc", 9., text_muted());
-            chip_style(a.copy, wash_fill(), hairline());
+        if let Some((button, _)) = self.copy_target(index) {
+            let _: () = msg_send![button, setTitle: &*ns("复制")];
+            button_icon(button, "doc.on.doc", 9., text_muted());
+            chip_style(button, wash_fill(), hairline());
         }
     }
     unsafe fn at_bottom(&self) -> bool {
@@ -1095,7 +1167,7 @@ impl Transcript {
             header,
             dot,
             steps: Vec::new(),
-            started: Instant::now(),
+            started: (!self.replaying).then(Instant::now),
             running: true,
             interrupted: false,
             expanded: true,
@@ -1150,11 +1222,19 @@ impl Transcript {
                 .iter()
                 .filter(|s| s.state == State::Failed)
                 .count();
-            let secs = act.started.elapsed().as_secs_f64();
+
             if failed > 0 {
                 format!("已执行 {} 步 · {} 项失败", act.steps.len(), failed)
             } else {
-                format!("已完成 {} 步 · {:.1} 秒", act.steps.len(), secs)
+                if let Some(started) = act.started {
+                    format!(
+                        "已完成 {} 步 · {:.1} 秒",
+                        act.steps.len(),
+                        started.elapsed().as_secs_f64()
+                    )
+                } else {
+                    format!("已完成 {} 步", act.steps.len())
+                }
             }
         };
         let _: () = msg_send![act.header, setTitle: &*ns(&format!("  {title}"))];
@@ -1245,7 +1325,17 @@ impl Transcript {
         self.stop_busy();
         self.relayout(follow);
     }
+    pub(super) unsafe fn finish_replayed_activity(&mut self) {
+        self.finish_activity();
+    }
+    pub(super) unsafe fn finish_replay(&mut self) {
+        self.replaying = false;
+        self.relayout(true);
+    }
     unsafe fn relayout(&mut self, follow: bool) {
+        if self.replaying {
+            return;
+        }
         let mut y = 2.;
         let mut prev: Option<u8> = None; // 0 user, 1 assistant, 2 activity
         for i in 0..self.blocks.len() {
@@ -1282,8 +1372,10 @@ impl Transcript {
                     let ts = measure_attr(&attr, max_text);
                     let bw = (ts.width + 28. + 2.).min(max_bubble).max(40.);
                     let bh = (ts.height + 17.).max(32.);
-                    let bx = (CONTENT_W - bw).max(0.);
-                    let _: () = msg_send![u.view, setFrame: rect(PAD_X, y, CONTENT_W, bh)];
+                    // Keep the bubble, gap and copy button in one tracking area.
+                    let bx = COPY_W + 8.;
+                    let _: () = msg_send![u.view,setFrame:rect(PAD_X+CONTENT_W-bw-bx,y,bw+bx,bh)];
+                    let _: () = msg_send![u.copy,setFrame:rect(0.,(bh-COPY_H)/2.,COPY_W,COPY_H)];
                     let _: () = msg_send![u.bubble, setFrame: rect(bx, 0., bw, bh)];
                     let _: () = msg_send![u.gradient, setFrame: rect(0., 0., bw, bh)];
                     let _: () = msg_send![u.label, setFrame: rect(bx + 14., 8.5, bw - 28. + 2., ts.height + 2.)];
@@ -1299,9 +1391,8 @@ impl Transcript {
                         measure_attr(&attr, CONTENT_W)
                     };
                     let top = 0.;
-                    // The measured markdown block already ends with a blank
-                    // line from its trailing newline; tuck the meta row there.
-                    let meta_y = top + ts.height - 14.;
+                    // Markdown already includes a trailing line. Leave space above the tags.
+                    let meta_y = top + ts.height - 5.;
                     let h = if a.meta {
                         meta_y + 24.
                     } else {
@@ -1311,18 +1402,14 @@ impl Transcript {
                     let _: () =
                         msg_send![a.label, setFrame: rect(0., top, CONTENT_W, ts.height + 4.)];
                     if a.meta {
-                        let _: () = msg_send![
-                            a.footer,
-                            setFrame: rect(
-                                0.,
-                                meta_y + 1.,
-                                (CONTENT_W - COPY_W - 8.).max(40.),
-                                15.
-                            )
-                        ];
+                        for tag in &a.footer {
+                            let frame: NSRect = msg_send![*tag, frame];
+                            let _: () =
+                                msg_send![*tag,setFrameOrigin:NSPoint::new(frame.origin.x,meta_y)];
+                        }
                         let _: () = msg_send![
                             a.copy,
-                            setFrame: rect(CONTENT_W - COPY_W, meta_y - 1., COPY_W, COPY_H)
+                            setFrame: rect(CONTENT_W - COPY_W, meta_y, COPY_W, COPY_H)
                         ];
                     }
                     if !a.text.trim().is_empty() {
@@ -1399,15 +1486,13 @@ impl Transcript {
         self.ensure_header();
         let view = flip(self.doc, rect(PAD_X, 0., CONTENT_W, 40.));
         let label = make_label(view, "", BODY, 0., ink(), false);
-        let footer = make_label(view, "", META_SIZE, 0.0, text_faint(), true);
-        let _: () = msg_send![footer, setHidden: Bool::YES];
         let index = self.blocks.len();
         let copy = copy_button(view, self.delegate, index);
         let _: () = msg_send![copy, setHidden: Bool::YES];
         self.blocks.push(Block::Assistant(AssistantBlock {
             view,
             label,
-            footer,
+            footer: Vec::new(),
             copy,
             text,
             meta: false,
@@ -1428,8 +1513,17 @@ impl Transcript {
                 let view = flip(self.doc, rect(PAD_X, 0., CONTENT_W, 40.));
                 let (b, g) = bubble(view);
                 let l = make_label(view, msg, BODY, 0., rgb(255, 255, 255), false);
+                let copy = copy_button(view, self.delegate, self.blocks.len());
+                let _: () = msg_send![copy,setHidden:Bool::YES];
+                let _: () = msg_send![copy,setToolTip:&*ns("复制发送的消息")];
+                let _: () = msg_send![copy,setAccessibilityLabel:&*ns("复制发送的消息")];
+                let info: Obj = msg_send![class!(NSDictionary),dictionaryWithObject:copy,forKey:&*ns("messageCopy")];
+                let area: Allocated<AnyObject> = msg_send![class!(NSTrackingArea), alloc];
+                let area: Retained<AnyObject> = msg_send![area,initWithRect:NSRect::default(),options:0x281usize,owner:self.delegate,userInfo:info];
+                let _: () = msg_send![view,addTrackingArea:&*area];
                 self.blocks.push(Block::User(UserBlock {
                     view,
+                    copy,
                     bubble: b,
                     gradient: g,
                     label: l,
@@ -1599,10 +1693,7 @@ impl Transcript {
             a.streaming = false;
             a.text.push_str(&format!("\n\n_{note}_"));
             if !a.meta {
-                let _: () = msg_send![a.footer, setStringValue: &*ns("已停止")];
-                let _: () = msg_send![a.footer, setHidden: Bool::NO];
-                let _: () = msg_send![a.copy, setHidden: Bool::NO];
-                a.meta = true;
+                a.set_tags(&["已停止".to_owned()]);
             }
         }
         self.relayout(follow);

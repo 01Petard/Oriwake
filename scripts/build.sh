@@ -42,6 +42,9 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp resources/Info.plist "$app/Contents/"
 cp resources/logo/AppIcon.icns "$app/Contents/Resources/"
 cp target/release/wali-skydive "$app/Contents/MacOS/"
+# Record the compiler output before codesign changes the Mach-O signature.
+# This allows a rebuild to be checked against the installed app bundle.
+shasum -a 256 target/release/wali-skydive > "$app/Contents/Resources/build-source.sha256"
 codesign --force --sign "$identity" --timestamp=none "$app/Contents/MacOS/wali-skydive"
 for lib in "$app/Contents/Frameworks/"*.dylib; do
     [[ -f "$lib" ]] && codesign --force --sign "$identity" --timestamp=none "$lib"
@@ -61,3 +64,5 @@ if ! mv "$app" "$destination"; then
     exit 1
 fi
 rm -rf "$stage"
+echo "Installed current build: $destination"
+cat "$destination/Contents/Resources/build-source.sha256"

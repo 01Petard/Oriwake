@@ -41,6 +41,10 @@ impl Profile {
         }
         Ok(())
     }
+    // Read a saved key for an account; missing or unreadable entries are None.
+    pub fn stored_key(account: &str) -> Option<String> {
+        String::from_utf8(get_generic_password(ID, account).ok()?).ok()
+    }
 }
 fn parse_models(json: Value) -> Result<Vec<String>, String> {
     let list = json["data"]
@@ -72,15 +76,6 @@ fn parse_models(json: Value) -> Result<Vec<String>, String> {
         return Err("暂无可用模型，请手动填写".into());
     }
     Ok(names)
-}
-fn payload(model: &str, history: Vec<(String, String)>, prompt: String) -> Value {
-    let mut messages = vec![json!({"role":"system","content":crate::agent::CHAT})];
-    for (q, a) in history {
-        messages.push(json!({"role":"user","content":q}));
-        messages.push(json!({"role":"assistant","content":a}));
-    }
-    messages.push(json!({"role":"user","content":prompt}));
-    json!({"model":model,"messages":messages})
 }
 use std::sync::OnceLock;
 use tokio::{runtime::Runtime, task::AbortHandle};
@@ -136,11 +131,24 @@ fn plan_body(model: &str, goal: &str, missing: Option<&str>, context: Option<&st
     json!({"model":model,"messages":messages})
 }
 impl Profile {
+    fn with_effort(&self, mut body: Value) -> Value {
+        let effort = self.effort_value();
+        if !effort.is_empty() {
+            body["reasoning_effort"] = json!(effort);
+            if self.model.to_ascii_lowercase().contains("deepseek")
+                || self.url.host_str() == Some("api.deepseek.com")
+            {
+                body["thinking"] = json!({"type":"enabled"});
+            }
+        }
+        body
+    }
     pub(crate) async fn request(
         &self,
         body: Value,
         key: Option<String>,
     ) -> Result<reqwest::Response, String> {
+        let body = self.with_effort(body);
         self.send(
             client(local(&self.url))?.post(self.url.clone()).json(&body),
             key,
@@ -187,6 +195,7 @@ impl Profile {
             let code = res.status().as_u16();
             let reason = match code {
                 401 | 403 => "核对密钥和访问权限",
+                400 | 422 if self.effort != 0 => "请检查模型是否支持所选推理强度，或切回默认",
                 400 => "检查模型名称和请求格式",
                 404 | 405 => "检查 API Host 和请求路径",
                 429 => "请求受限，请检查额度或稍后重试",
@@ -263,6 +272,21 @@ impl Profile {
         let usage = turn_usage(&v, &input, &output);
         Ok((turn, usage))
     }
+    // Plain answer without tools, used to summarize partial results when the
+    // agent step budget runs out.
+    pub async fn answer(&self, system: &str, user: &str) -> Result<(String, Usage), String> {
+        let messages = json!([
+            {"role": "system", "content": system},
+            {"role": "user", "content": user}
+        ]);
+        let body = json!({"model": self.model, "messages": messages});
+        let raw = message(self.request(body, None).await?).await?;
+        let usage = Usage {
+            prompt: estimate_tokens(system) + estimate_tokens(user),
+            completion: estimate_tokens(&raw),
+        };
+        Ok((raw, usage))
+    }
     // Read the fetched search results and draft a plain-text desktop document.
     pub async fn summarize(
         &self,
@@ -317,134 +341,6 @@ impl Profile {
         }
         Ok(plan)
     }
-    pub async fn stream(
-        &self,
-        history: Vec<(String, String)>,
-        prompt: String,
-        emit: impl FnMut(String),
-    ) -> Result<(Chat, Usage), String> {
-        let mut body = payload(&self.model, history, prompt.clone());
-        body["stream"] = json!(true);
-        body["stream_options"] = json!({"include_usage": true});
-        body["tools"] = json!([
-            {"type":"function","function":{"name":"screen_task","description":"本轮要求在当前应用实际操作、查看屏幕或展示位置时，提出看屏协作请求，由用户决定是否共享屏幕文字。无需转述原话。普通问答不用调用。","parameters":{"type":"object","properties":{},"additionalProperties":false}}},
-            {"type":"function","function":{"name":"desktop_document","description":"用户明确要求在桌面新建并写入文本文件时提供文件名和完整正文，用户确认后保存并打开。","parameters":{"type":"object","properties":{"title":{"type":"string"},"content":{"type":"string"}},"required":["title","content"],"additionalProperties":false}}},
-            {"type":"function","function":{"name":"desktop_plan","description":"用户本轮明确要求操作电脑时提出步骤，首步可 open 或 switch 应用，随后用 find、wait、press、enable、disable 操作窗口，type 向字段填写文字（label 为字段名，text 为用户原文），需要自由界面操作或搜索时最后一步可用 baidu 或 assist（label 为「看屏操作」，text 为用户原话）；用户要求把搜索内容整理保存到桌面时，最后两步用 baidu 加 digest（label 为文档主题，text 为搜索关键词）。复制用户给出的名称。","parameters":{"type":"object","properties":{"steps":{"type":"array","items":{"type":"object","properties":{"op":{"type":"string"},"label":{"type":"string"},"text":{"type":"string"}},"required":["op","label"]}}},"required":["steps"]}}}
-        ]);
-        let res = match self.request(body.clone(), None).await {
-            Err(e) if e.contains("HTTP 400") || e.contains("HTTP 422") => {
-                let obj = body.as_object_mut().unwrap();
-                obj.remove("tools");
-                obj.remove("stream_options");
-                self.request(body.clone(), None).await?
-            }
-            r => r?,
-        };
-        let input = body["messages"].to_string();
-        let (chat, mut usage) = decode_stream(res, emit, &prompt).await?;
-        if usage.prompt == 0 && usage.completion == 0 {
-            let output = match &chat {
-                Chat::Answer(text) => text.clone(),
-                Chat::Proposal(_) => String::new(),
-            };
-            usage = Usage {
-                prompt: estimate_tokens(&input),
-                completion: estimate_tokens(&output),
-            };
-        }
-        Ok((chat, usage))
-    }
-}
-#[derive(Debug)]
-pub enum Chat {
-    Answer(String),
-    Proposal(crate::task::Plan),
-}
-
-#[derive(Default)]
-struct Tool {
-    name: String,
-    args: String,
-    finished: bool,
-}
-impl Tool {
-    fn collect(&mut self, value: &Value) -> Result<(), String> {
-        let Some(items) = value.as_array() else {
-            return Ok(());
-        };
-        if items.is_empty() {
-            return Ok(());
-        }
-        if items.len() != 1 || items[0]["index"].as_u64().unwrap_or(0) != 0 {
-            return Err("一次只能提出一个操作计划".into());
-        }
-        let f = &items[0]["function"];
-        self.name.push_str(f["name"].as_str().unwrap_or_default());
-        self.args
-            .push_str(f["arguments"].as_str().unwrap_or_default());
-        if self.args.len() > 160_000 || self.name.len() > 64 {
-            return Err("工具请求过长".into());
-        }
-        Ok(())
-    }
-    fn proposal(self, goal: &str) -> Result<Chat, String> {
-        use crate::task::Plan;
-        if !self.finished {
-            return Err("工具调用未完成，未执行".into());
-        }
-        let v: Value = serde_json::from_str(&self.args).map_err(|_| "工具参数无效")?;
-        let plan = match self.name.as_str() {
-            "screen_task" if v == json!({}) => Plan::assist(goal, false)?,
-            "desktop_document" if goal.contains("桌面") => {
-                Plan::document(serde_json::from_value(v).map_err(|_| "文档格式错误")?)?
-            }
-            "desktop_plan" => Plan::parse_for(&v["steps"].to_string(), goal)?,
-            _ => return Err("未授权的工具请求".into()),
-        };
-        Ok(Chat::Proposal(plan))
-    }
-}
-async fn decode_stream(
-    mut res: reqwest::Response,
-    mut emit: impl FnMut(String),
-    goal: &str,
-) -> Result<(Chat, Usage), String> {
-    if res
-        .headers()
-        .get("content-type")
-        .and_then(|h| h.to_str().ok())
-        .is_some_and(|s| s.contains("application/json"))
-    {
-        let v: Value = res.json().await.map_err(|_| "无法解析回复")?;
-        let usage = reported_usage(&v).unwrap_or_default();
-        return Ok((json_chat(&v["choices"][0], goal)?, usage));
-    }
-    let mut s = StreamDecoder::default();
-    while let Some(bytes) = res.chunk().await.map_err(|_| "连接中断，回复不完整")? {
-        s.push(&bytes, &mut emit)?;
-        if s.done {
-            break;
-        }
-    }
-    s.push(b"\n", &mut emit)?;
-    let usage = Usage {
-        prompt: s.prompt,
-        completion: s.completion,
-    };
-    Ok((s.finish(goal)?, usage))
-}
-fn json_chat(choice: &Value, goal: &str) -> Result<Chat, String> {
-    let mut tool = Tool::default();
-    tool.collect(&choice["message"]["tool_calls"])?;
-    tool.finished = choice["finish_reason"] == "tool_calls";
-    if !tool.name.is_empty() || tool.finished {
-        return tool.proposal(goal);
-    }
-    choice["message"]["content"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty() && choice["finish_reason"] != "length")
-        .map(|s| Chat::Answer(s.into()))
-        .ok_or("回复不完整".into())
 }
 pub(crate) async fn message(res: reqwest::Response) -> Result<String, String> {
     let v: Value = res.json().await.map_err(|_| "无法解析模型响应")?;
@@ -454,88 +350,9 @@ pub(crate) async fn message(res: reqwest::Response) -> Result<String, String> {
         .map(String::from)
         .ok_or("未收到完整回复".into())
 }
-#[derive(Default)]
-struct StreamDecoder {
-    tool: Tool,
-    buf: Vec<u8>,
-    answer: String,
-    done: bool,
-    prompt: u64,
-    completion: u64,
-}
-impl StreamDecoder {
-    fn push(&mut self, chunk: &[u8], emit: &mut impl FnMut(String)) -> Result<(), String> {
-        for &b in chunk {
-            if self.done {
-                break;
-            }
-            if b != b'\n' {
-                self.buf.push(b);
-                if self.buf.len() > 1_000_000 {
-                    return Err("模型事件过长".into());
-                }
-                continue;
-            }
-            let line = std::str::from_utf8(&self.buf)
-                .map_err(|_| "回复编码错误")?
-                .trim();
-            if let Some(data) = line.strip_prefix("data:").map(str::trim) {
-                if data == "[DONE]" {
-                    self.done = true;
-                    break;
-                }
-                let v: Value = serde_json::from_str(data).map_err(|_| "流式响应格式错误")?;
-                if v.get("error").is_some() {
-                    return Err("模型返回错误".into());
-                }
-                if let Some(usage) = reported_usage(&v) {
-                    self.prompt = usage.prompt;
-                    self.completion = usage.completion;
-                }
-                let choice = &v["choices"][0];
-                self.tool.collect(&choice["delta"]["tool_calls"])?;
-                if let Some(text) = choice["delta"]["content"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                {
-                    if self.answer.len() + text.len() > 512_000 {
-                        return Err("回复超过本地长度限制".into());
-                    }
-                    self.answer.push_str(text);
-                    emit(text.into());
-                }
-                if let Some(reason) = choice["finish_reason"].as_str() {
-                    self.tool.finished = reason == "tool_calls";
-                    if reason != "stop" && !self.tool.finished {
-                        return Err(format!("回复未完成 · {reason}"));
-                    }
-                    self.done = true;
-                }
-            }
-            self.buf.clear()
-        }
-        Ok(())
-    }
-    fn finish(self, goal: &str) -> Result<Chat, String> {
-        if !self.tool.name.is_empty() || self.tool.finished {
-            return self.tool.proposal(goal);
-        }
-        if self.done && !self.answer.trim().is_empty() {
-            Ok(Chat::Answer(self.answer))
-        } else {
-            Err("未收到完整回复".into())
-        }
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn only_text() {
-        let v = payload("test", vec![("A".into(), "B".into())], "C".into());
-        assert_eq!(v["messages"][3]["content"], "C");
-        assert!(!v.to_string().contains("image"));
-    }
     #[test]
     fn empty_plan_can_only_offer_screen_review_for_an_action() {
         let p = Profile::validate_plan("[ ]", "帮我找到工具栏并点一下", None).unwrap();
@@ -578,53 +395,6 @@ mod tests {
         assert_eq!(corrected.single_open(), Some("默认浏览器"));
     }
     #[test]
-    fn tools_require_complete_response_and_valid_plan() {
-        let goal = "替我调出常用浏览器";
-        let mut s = StreamDecoder::default();
-        let args = json!({"steps":[{"op":"open","label":"默认浏览器"}]}).to_string();
-        for (name, chunk) in [("desktop_plan", &args[..3]), ("", &args[3..])] {
-            let v = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":name,"arguments":chunk}}]}}]});
-            s.push(format!("data: {v}\n").as_bytes(), &mut |_| {})
-                .unwrap();
-        }
-        s.push(
-            b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n",
-            &mut |_| {},
-        )
-        .unwrap();
-        assert!(
-            matches!(s.finish(goal).unwrap(),Chat::Proposal(p) if p.single_open()==Some("默认浏览器"))
-        );
-        let mut v = json!({"message":{"tool_calls":[{"function":{"name":"screen_task","arguments":"{}"}}]},"finish_reason":"length"});
-        assert!(json_chat(&v, goal).is_err());
-        v["finish_reason"] = json!("tool_calls");
-        assert!(matches!(json_chat(&v,goal),Ok(Chat::Proposal(p)) if p.pilot()));
-        v["message"]["tool_calls"][0]["function"]["name"] = json!("shell");
-        assert!(json_chat(&v, goal).is_err());
-    }
-    #[test]
-    fn split_utf8() {
-        let mut s = StreamDecoder::default();
-        let mut out = String::new();
-        let bytes = ": ping\r\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hidden\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\r\n\ndata: [DONE]\n";
-        for b in bytes.as_bytes() {
-            s.push(&[*b], &mut |t| out.push_str(&t)).unwrap()
-        }
-        assert_eq!(out, "你好");
-        assert!(matches!(s.finish("").unwrap(),Chat::Answer(text) if text==out));
-    }
-    #[test]
-    fn truncated_is_not_success() {
-        let mut s = StreamDecoder::default();
-        s.push(
-            b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n",
-            &mut |_| {},
-        )
-        .unwrap();
-        assert!(s.finish("").is_err());
-    }
-
-    #[test]
     #[ignore = "requires the optional local gateway and a token on stdin"]
     fn local_gateway_live() {
         let mut token = String::new();
@@ -648,21 +418,32 @@ mod tests {
                     .expect("connection test");
                 assert!(!reply.trim().is_empty());
                 println!("POST JSON OK, {} ms", start.elapsed().as_millis());
-                let mut body = payload(&profile.model, vec![], "仅回复 OK".into());
-                body["stream"] = json!(true);
+                let body = json!({"model":&profile.model,"messages":[{"role":"user","content":"仅回复 OK"}]});
                 let res = profile
                     .request(body, Some(key.into()))
                     .await
                     .expect("chat request");
-                let mut events = 0;
-                let (answer, _usage) = decode_stream(res, |_| events += 1, "仅回复 OK")
-                    .await
-                    .expect("chat response");
-                assert!(matches!(answer,Chat::Answer(s) if !s.trim().is_empty()));
-                println!("chat OK, streamed text events: {events}");
+                let answer = message(res).await.expect("chat response");
+                assert!(!answer.trim().is_empty());
+                println!("chat OK: {answer}");
             });
     }
 
+    #[test]
+    fn effort_applies_to_chat_and_tools() {
+        let mut p = Profile::preset(1);
+        let body = json!({"messages":[],"tools":[]});
+        assert_eq!(p.with_effort(body.clone()), body);
+        p.effort = 3;
+        let deep = p.with_effort(body.clone());
+        assert_eq!(deep["reasoning_effort"], "max");
+        assert_eq!(deep["thinking"]["type"], "enabled");
+        let mut p = Profile::preset(0);
+        p.effort = 2;
+        let open = p.with_effort(body);
+        assert_eq!(open["reasoning_effort"], "medium");
+        assert!(open.get("thinking").is_none());
+    }
     #[test]
     fn model_lists() {
         assert_eq!(

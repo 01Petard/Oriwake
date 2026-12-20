@@ -12,6 +12,16 @@ pub struct Session {
     queue: VecDeque<(String, String)>,
 }
 impl Session {
+    pub fn checkpoint(&self) -> String {
+        serde_json::to_string(&(&self.history, &self.notes)).unwrap_or_default()
+    }
+    pub fn restore_checkpoint(&mut self, raw: &str) {
+        self.reset();
+        if let Ok((history, notes)) = serde_json::from_str(raw) {
+            self.history = history;
+            self.notes = notes;
+        }
+    }
     pub fn begin(&mut self, text: String) -> (u64, Vec<(String, String)>) {
         self.interrupt();
         self.pending = text;

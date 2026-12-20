@@ -20,6 +20,8 @@ pub(super) struct Settings {
     preset: Obj,
     pub host: Obj,
     key: Obj,
+    eye: Obj,
+    key_shown: bool,
     model: Obj,
     preview: Obj,
     tip: Obj,
@@ -41,7 +43,11 @@ unsafe fn saved_text(key: &str) -> Option<String> {
 }
 pub(super) unsafe fn load() -> Profile {
     let index: isize = msg_send![defaults(),integerForKey:&*ns("provider")];
-    Profile::restore(index, saved_text("apiHost"), saved_text("model"))
+    restore_effort(Profile::restore(
+        index,
+        saved_text("apiHost"),
+        saved_text("model"),
+    ))
 }
 unsafe fn symbol(w: Obj, name: &str, frame: NSRect, tint: Obj) {
     let image: Obj = msg_send![class!(NSImage),imageWithSystemSymbolName:&*ns(name),accessibilityDescription:NIL];
@@ -164,8 +170,17 @@ impl Settings {
             w,
             "API Key",
             "留空沿用此地址的钥匙串密钥",
-            rect(131., 376., 360., 22.),
-            true,
+            rect(131., 376., 294., 22.),
+            false,
+        );
+        let eye = icon(w, d, "查看密钥", 44, rect(429., 374., 30., 25.), "eye");
+        icon(
+            w,
+            d,
+            "复制密钥",
+            45,
+            rect(459., 374., 30., 25.),
+            "doc.on.doc",
         );
         let model = plain(
             w,
@@ -325,6 +340,8 @@ impl Settings {
             preset,
             host,
             key,
+            eye,
+            key_shown: false,
             model,
             preview,
             tip,
@@ -464,7 +481,7 @@ impl Settings {
         }
         if sender == self.host {
             if !text(self.key).is_empty() {
-                set(self.key, "");
+                self.refresh_key();
                 self.feedback(
                     "地址已修改，请重新填写密钥",
                     msg_send![class!(NSColor), secondaryLabelColor],
@@ -473,12 +490,81 @@ impl Settings {
             self.update_preview()
         }
     }
+    // Keychain lookup for the current host, mirroring Profile::account().
+    unsafe fn stored_key(&self) -> Option<String> {
+        let url = endpoint(&text(self.host)).ok()?;
+        let i = Profile::preset_id(&url);
+        let account = if i < 3 {
+            PROVIDERS[i].0.to_owned()
+        } else {
+            format!("chat:{url}")
+        };
+        Profile::stored_key(&account)
+    }
+    // Mask the saved key as "***" (empty when nothing is stored yet).
+    unsafe fn refresh_key(&mut self) {
+        self.key_shown = false;
+        glyph(self.eye, "eye", "查看密钥", 16., ink());
+        set(
+            self.key,
+            if self.stored_key().is_some() {
+                "***"
+            } else {
+                ""
+            },
+        );
+    }
+    unsafe fn toggle_key(&mut self) {
+        if self.key_shown {
+            return self.refresh_key();
+        }
+        match self.stored_key() {
+            Some(secret) => {
+                self.key_shown = true;
+                set(self.key, &secret);
+                glyph(self.eye, "eye.slash", "隐藏密钥", 16., ink());
+            }
+            None => self.feedback(
+                "钥匙串中没有已保存的密钥",
+                msg_send![class!(NSColor), systemOrangeColor],
+            ),
+        }
+    }
+    unsafe fn copy_key(&mut self) {
+        let typed = text(self.key).trim().to_owned();
+        let secret = if typed.is_empty() || typed == "***" {
+            self.stored_key().unwrap_or_default()
+        } else {
+            typed
+        };
+        if secret.is_empty() {
+            return self.feedback(
+                "暂无可复制的密钥",
+                msg_send![class!(NSColor), systemOrangeColor],
+            );
+        }
+        let pb: Obj = msg_send![class!(NSPasteboard), generalPasteboard];
+        let _: () = msg_send![pb, clearContents];
+        let ok: Bool = msg_send![
+            pb,
+            setString:&*ns(&secret),
+            forType:&*ns("public.utf8-plain-text")
+        ];
+        self.feedback(
+            if ok.as_bool() {
+                "密钥已复制"
+            } else {
+                "复制失败"
+            },
+            msg_send![class!(NSColor), systemGreenColor],
+        );
+    }
     unsafe fn fill(&mut self, host: &str, model: &str) {
         self.invalidate();
         self.close_list();
-        set(self.key, "");
         set(self.host, host);
         set(self.model, model);
+        self.refresh_key();
         self.last_model = model.into();
         self.update_preview()
     }
@@ -560,6 +646,8 @@ impl App {
                 }
                 return;
             }
+            44 => return form.toggle_key(),
+            45 => return form.copy_key(),
             _ => {}
         }
         form.invalidate();
@@ -569,7 +657,11 @@ impl App {
             Ok(p) => p,
             Err(e) => return form.finish(id, Err(e)),
         };
-        let key = text(form.key).trim().to_owned();
+        // "***" only masks the stored key on screen; treat it as empty.
+        let key = match text(form.key).trim() {
+            "***" => String::new(),
+            typed => typed.to_owned(),
+        };
         if key.chars().any(char::is_control) {
             return form.finish(id, Err("请检查 API Key 格式".into()));
         }
@@ -616,14 +708,23 @@ impl App {
         let duplex: isize = msg_send![form.duplex, state];
         form.speak_enabled = speak == 1;
         form.duplex_enabled = duplex == 1;
-        if self.profile.url != p.url || self.profile.model != p.model {
+        let changed = self.profile.url != p.url;
+        if changed {
             self.cancel_request();
             self.session.reset();
+            self.last_action = None;
+            self.last_search = None;
+            self.last_utterance = None;
+            self.unmatched_app = None;
             self.last_label = None;
             self.clear_log();
         }
-        self.profile = p;
-        set(self.settings.key, "");
+        self.profile = restore_effort(p);
+        if changed && let Err(e) = self.restore_archive() {
+            return self.history_error(&e);
+        }
+        self.island.last_title.clear();
+        self.settings.refresh_key();
         self.settings.close_list();
         let _: () = msg_send![d,setBool:Bool::YES,forKey:&*ns("useIsland")];
         self.switch_surface(Surface::Mini);
@@ -647,11 +748,12 @@ impl Settings {
         set(self.key, "dummy");
         set(self.host, "https://gateway.example/v1");
         self.edited(self.host);
-        assert!(text(self.key).is_empty());
+        // The key now shows the "***" mask (or stays empty) for the host.
+        assert!(matches!(text(self.key).as_str(), "" | "***"));
         let old = self.revision;
         set(self.key, "temporary-demo-key");
         self.fill("https://gateway.example/v1", "test");
-        assert_eq!(text(self.key), "");
+        assert!(matches!(text(self.key).as_str(), "" | "***"));
         self.finish(old, Ok("stale".into()));
         assert!(text(self.tip).is_empty());
         assert_eq!(
@@ -677,6 +779,23 @@ impl Settings {
         assert!(self.showing_auth());
         self.show_tab(0);
         assert!(!self.showing_auth());
+        // Eye icon: nothing stored for the demo host, so it only reports back.
+        self.toggle_key();
+        assert!(!self.key_shown);
+        assert_eq!(text(self.tip), "钥匙串中没有已保存的密钥");
+        // Copy falls back to the field when typed text is present.
+        set(self.key, "typed-secret");
+        self.copy_key();
+        assert_eq!(text(self.tip), "密钥已复制");
+        // The "***" mask never leaks into a saved key.
+        set(self.key, "***");
+        assert_eq!(
+            match text(self.key).trim() {
+                "***" => String::new(),
+                typed => typed.to_owned(),
+            },
+            String::new()
+        );
         println!("settings: paging, search, selection, scoped key and stale response verified");
     }
     pub unsafe fn example(&mut self, show: bool) {
@@ -697,5 +816,104 @@ impl Settings {
                 .collect()),
             );
         }
+    }
+}
+
+fn effort_key(p: &Profile) -> String {
+    format!("effort:{}:{}", p.url, p.model)
+}
+unsafe fn restore_effort(mut p: Profile) -> Profile {
+    let saved = saved_text(&effort_key(&p));
+    p.effort = p
+        .efforts()
+        .iter()
+        .position(|e| Some(e.1) == saved.as_deref())
+        .unwrap_or(0);
+    p
+}
+impl Settings {
+    pub(super) unsafe fn cache_models(&self, id: u64, result: &Result<Vec<String>, String>) {
+        if id != self.revision {
+            return;
+        }
+        if let Ok(models) = result
+            && let Ok(url) = endpoint(&text(self.host))
+            && let Ok(json) = serde_json::to_string(models)
+        {
+            let _: () =
+                msg_send![defaults(),setObject:&*ns(&json),forKey:&*ns(&format!("models:{url}"))];
+        }
+    }
+}
+impl App {
+    pub(super) unsafe fn refresh_options(&mut self, locked: bool) {
+        let ui = &mut self.island;
+        let p = &self.profile;
+        let _: () = msg_send![ui.model,setEnabled:Bool::new(!locked)];
+        let _: () = msg_send![ui.effort,setEnabled:Bool::new(!locked)];
+        if ui.last_title == p.model {
+            return;
+        }
+        ui.last_title = p.model.clone();
+        let _: () = msg_send![ui.effort, removeAllItems];
+        for (title, _) in p.efforts() {
+            let _: () = msg_send![ui.effort,addItemWithTitle:&*ns(title)];
+        }
+        let _: () = msg_send![ui.effort,selectItemAtIndex:p.effort as isize];
+        let _: () = msg_send![ui.model, removeAllItems];
+        let _: () = msg_send![ui.model,addItemWithTitle:&*ns(&p.model)];
+        let models = saved_text(&format!("models:{}", p.url))
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_default();
+        for name in models {
+            if name != p.model && name != "模型设置…" && name != "拉取模型…" {
+                let _: () = msg_send![ui.model,addItemWithTitle:&*ns(&name)];
+            }
+        }
+        for name in ["拉取模型…", "模型设置…"] {
+            let _: () = msg_send![ui.model,addItemWithTitle:&*ns(name)];
+        }
+        let _: () = msg_send![ui.model,selectItemAtIndex:0isize];
+        let _: () = msg_send![ui.model,setToolTip:&*ns(&p.model)];
+        let _: () = msg_send![ui.model, sizeToFit];
+        let f: NSRect = msg_send![ui.model, frame];
+        let w = f.size.width.clamp(92., 246.);
+        let _: () = msg_send![ui.model,setFrame:rect(412.-w,26.,w,30.)];
+        let _: () = msg_send![ui.effort,setFrame:rect(296.-w,26.,108.,30.)];
+    }
+
+    pub(super) unsafe fn choose_option(&mut self, tag: isize) {
+        if tag == 43 {
+            let index: isize = msg_send![self.island.effort, indexOfSelectedItem];
+            if let Some((_, value)) = self.profile.efforts().get(index as usize) {
+                self.profile.effort = index as usize;
+                let _: () = msg_send![defaults(),setObject:&*ns(value),forKey:&*ns(&effort_key(&self.profile))];
+            }
+            return;
+        }
+        let menu = self.island.model;
+        let index: isize = msg_send![menu, indexOfSelectedItem];
+        let count: isize = msg_send![menu, numberOfItems];
+        if index <= 0 {
+            return;
+        }
+        if index >= count - 2 {
+            let _: () = msg_send![menu,selectItemAtIndex:0isize];
+            self.handle(3);
+            if index == count - 2 {
+                self.configure(21);
+            }
+            return;
+        }
+        let title: *const NSString = msg_send![menu, titleOfSelectedItem];
+        if title.is_null() {
+            return;
+        }
+        let Ok(p) = Profile::new(&self.profile.host, &(*title).to_string()) else {
+            return;
+        };
+        let _: () = msg_send![defaults(),setObject:&*ns(&p.model),forKey:&*ns("model")];
+        self.profile = restore_effort(p);
+        self.refresh_surface();
     }
 }
