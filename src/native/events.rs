@@ -60,7 +60,7 @@ pub(super) unsafe fn bench(mut a: App) {
             let micros = begin.elapsed().as_micros();
             dispatch(|a| {
                 assert!(text(a.status).contains("已核实 1 步"));
-                let _: () = msg_send![a.log,setString:&*ns("")];
+                a.clear_log();
             });
             if i >= 5 {
                 samples.push(micros)

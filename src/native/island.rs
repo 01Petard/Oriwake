@@ -3,8 +3,17 @@ use super::*;
 pub const WIDTH: f64 = 536.;
 pub const CHAT: f64 = 462.;
 pub const CONFIG: f64 = 556.;
-pub const MINI: f64 = 66.;
-pub const MW: f64 = 430.;
+// Settings adds a 140pt sidebar on the left of the original form column.
+pub const CONFIG_W: f64 = 676.;
+pub const MINI: f64 = 40.;
+pub const MW: f64 = 300.;
+// Distance between the top of the visible screen and the docked island.
+pub const DOCK_GAP: f64 = 6.;
+// Compact bar geometry shared by the builder (ui.rs) and the meter tick.
+pub const BAR_X: f64 = 14.;
+pub const BAR_W: f64 = 2.4;
+pub const BAR_GAP: f64 = 3.4;
+pub const BAR_HEIGHTS: [f64; 5] = [5., 10., 16., 9., 6.];
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Surface {
     Chat,
@@ -15,7 +24,7 @@ impl Surface {
     pub fn size(self) -> (f64, f64) {
         match self {
             Self::Chat => (WIDTH, CHAT),
-            Self::Config => (WIDTH, CONFIG),
+            Self::Config => (CONFIG_W, CONFIG),
             Self::Mini => (MW, MINI),
         }
     }
@@ -35,7 +44,7 @@ unsafe extern "C-unwind" fn hover(_: &AnyObject, _: Sel, event: Obj) {
     let enabled: Bool = msg_send![v, isEnabled];
     let layer: Obj = msg_send![v, layer];
     let col: Obj = msg_send![class!(NSColor),colorWithSRGBRed:0.5f64,green:0.51f64,blue:0.56f64,alpha:if ty==8 && enabled.as_bool(){0.14f64}else{0.0f64}];
-    let cg: Obj = msg_send![col, CGColor];
+    let cg: *mut CGColor = msg_send![col, CGColor];
     let _: () = msg_send![layer,setBackgroundColor:cg];
 }
 pub unsafe fn register_hover(b: &mut ClassBuilder) {
@@ -73,12 +82,11 @@ pub unsafe fn window() -> Obj {
     let cls = cls.register();
     let a: Allocated<AnyObject> = msg_send![cls, alloc];
     let s = visible();
-    let frame = rect(
-        s.origin.x + (s.size.width - WIDTH) * 0.5,
-        s.origin.y + (s.size.height - CHAT).clamp(0., 52.),
-        WIDTH,
-        CHAT,
-    );
+    let (w, h) = Surface::Mini.size();
+    let origin = saved_origin()
+        .map(|p| clamp_origin(p, (w, h), s, 0.))
+        .unwrap_or_else(|| dock_point(s, (w, h)));
+    let frame = rect(origin.x, origin.y, w, h);
     let w: Retained<AnyObject> =
         msg_send![a,initWithContentRect:frame,styleMask:0usize,backing:2usize,defer:Bool::NO];
     let w = Retained::into_raw(w);
@@ -98,17 +106,134 @@ unsafe fn visible() -> NSRect {
     let s: Obj = msg_send![class!(NSScreen), mainScreen];
     msg_send![s, visibleFrame]
 }
+unsafe fn screen_rect(win: Obj) -> NSRect {
+    let s: Obj = msg_send![win, screen];
+    if s.is_null() {
+        visible()
+    } else {
+        msg_send![s, visibleFrame]
+    }
+}
+// First-launch home: top centre of the visible screen, just below the menu bar.
+pub fn dock_point(available: NSRect, size: (f64, f64)) -> NSPoint {
+    let (w, h) = size;
+    NSPoint::new(
+        available.origin.x + (available.size.width - w) * 0.5,
+        available.origin.y + (available.size.height - h).max(0.) - DOCK_GAP,
+    )
+}
+// Keep the whole panel inside the visible screen area with an optional margin.
+pub fn clamp_origin(p: NSPoint, size: (f64, f64), available: NSRect, margin: f64) -> NSPoint {
+    let (w, h) = size;
+    let min_x = available.origin.x + margin;
+    let max_x = (available.origin.x + available.size.width - w - margin).max(min_x);
+    let min_y = available.origin.y + margin;
+    let max_y = (available.origin.y + available.size.height - h - margin).max(min_y);
+    NSPoint::new(p.x.clamp(min_x, max_x), p.y.clamp(min_y, max_y))
+}
+unsafe fn saved_origin() -> Option<NSPoint> {
+    let d = defaults();
+    let stored: Obj = msg_send![d, objectForKey: &*ns("islandX")];
+    if stored.is_null() {
+        return None;
+    }
+    let x: f64 = msg_send![d, doubleForKey: &*ns("islandX")];
+    let y: f64 = msg_send![d, doubleForKey: &*ns("islandY")];
+    Some(NSPoint::new(x, y))
+}
+unsafe fn remember_origin(p: NSPoint) {
+    let d = defaults();
+    let _: () = msg_send![d, setDouble: p.x, forKey: &*ns("islandX")];
+    let _: () = msg_send![d, setDouble: p.y, forKey: &*ns("islandY")];
+}
 pub fn target(from: NSRect, available: NSRect, state: Surface) -> NSRect {
     let (w, h) = state.size();
-    let x = (from.origin.x + (from.size.width - w) * 0.5).clamp(
+    let center = from.origin.x + from.size.width * 0.5;
+    let x = (center - w * 0.5).clamp(
         available.origin.x,
-        available.origin.x + (available.size.width - w).max(0.),
+        (available.origin.x + available.size.width - w).max(available.origin.x),
     );
-    let y = from.origin.y.clamp(
-        available.origin.y,
-        available.origin.y + (available.size.height - h).max(0.),
-    );
+    // A bar sitting on the top dock line opens downward and closes back onto
+    // the same line; anywhere else the bottom edge stays put instead.
+    let top = from.origin.y + from.size.height;
+    let edge = available.origin.y + available.size.height - DOCK_GAP;
+    let y = if (top - edge).abs() <= 2. {
+        edge - h
+    } else {
+        from.origin.y.clamp(
+            available.origin.y,
+            (available.origin.y + available.size.height - h).max(available.origin.y),
+        )
+    };
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+}
+// Dragging the compact bar anywhere that is not a control moves the panel.
+thread_local! {
+    static DRAG: std::cell::Cell<Option<(NSPoint, NSPoint)>> = const { std::cell::Cell::new(None) };
+}
+fn grip_class() -> &'static objc2::runtime::AnyClass {
+    static CLS: std::sync::OnceLock<&'static objc2::runtime::AnyClass> = std::sync::OnceLock::new();
+    let cls: &'static objc2::runtime::AnyClass = CLS.get_or_init(|| {
+        let mut b = ClassBuilder::new(c"WaliGripView", class!(NSView)).unwrap();
+        unsafe {
+            b.add_method(
+                sel!(mouseDown:),
+                grip_down as unsafe extern "C-unwind" fn(_, _, _),
+            );
+            b.add_method(
+                sel!(mouseDragged:),
+                grip_drag as unsafe extern "C-unwind" fn(_, _, _),
+            );
+            b.add_method(
+                sel!(mouseUp:),
+                grip_up as unsafe extern "C-unwind" fn(_, _, _),
+            );
+            b.add_method(
+                sel!(acceptsFirstMouse:),
+                grip_first as unsafe extern "C-unwind" fn(_, _, _) -> _,
+            );
+            b.register()
+        }
+    });
+    cls
+}
+unsafe extern "C-unwind" fn grip_first(_: &AnyObject, _: Sel, _: Obj) -> Bool {
+    Bool::YES
+}
+fn pointer() -> NSPoint {
+    unsafe { msg_send![class!(NSEvent), mouseLocation] }
+}
+unsafe extern "C-unwind" fn grip_down(view: &AnyObject, _: Sel, event: Obj) {
+    let win: Obj = msg_send![view, window];
+    if win.is_null() {
+        return;
+    }
+    let clicks: isize = msg_send![event, clickCount];
+    if clicks >= 2 {
+        DRAG.set(None);
+        dispatch(|a| a.dock_island());
+        return;
+    }
+    let frame: NSRect = msg_send![win, frame];
+    DRAG.set(Some((pointer(), frame.origin)));
+}
+unsafe extern "C-unwind" fn grip_drag(view: &AnyObject, _: Sel, _: Obj) {
+    let Some((start, origin)) = DRAG.get() else {
+        return;
+    };
+    let win: Obj = msg_send![view, window];
+    if win.is_null() {
+        return;
+    }
+    let now = pointer();
+    let p = NSPoint::new(origin.x + now.x - start.x, origin.y + now.y - start.y);
+    let p = clamp_origin(p, Surface::Mini.size(), screen_rect(win), 0.);
+    let _: () = msg_send![win, setFrameOrigin: p];
+}
+unsafe extern "C-unwind" fn grip_up(_: &AnyObject, _: Sel, _: Obj) {
+    if DRAG.take().is_some() {
+        dispatch(|a| a.remember_position());
+    }
 }
 pub unsafe fn hide(v: Obj, hidden: bool) {
     let _: () = msg_send![v,setHidden:Bool::new(hidden)];
@@ -119,6 +244,13 @@ pub unsafe fn group(parent: Obj, f: NSRect) -> Obj {
 }
 pub unsafe fn rgb(r: u8, g: u8, b: u8) -> Obj {
     msg_send![class!(NSColor),colorWithSRGBRed:r as f64/255.,green:g as f64/255.,blue:b as f64/255.,alpha:1f64]
+}
+pub unsafe fn alpha(r: u8, g: u8, b: u8, a: f64) -> Obj {
+    msg_send![class!(NSColor),colorWithSRGBRed:r as f64/255.,green:g as f64/255.,blue:b as f64/255.,alpha:a]
+}
+// Stratos navy used by the compact bar (same family as the app icon).
+pub unsafe fn mini_fill() -> Obj {
+    rgb(12, 17, 34)
 }
 pub unsafe fn ink() -> Obj {
     msg_send![class!(NSColor), labelColor]
@@ -146,17 +278,83 @@ pub unsafe fn card(w: Obj, f: NSRect, color: Obj, r: f64, border: bool) -> Obj {
     let _: () = msg_send![b,setBorderWidth:if border{0.65f64}else{0f64}];
     b
 }
+unsafe fn add_gradient(layer: Obj, f: NSRect, stops: &[(Obj, f64)], start: NSPoint, end: NSPoint) {
+    let g: Retained<AnyObject> = msg_send![class!(CAGradientLayer), new];
+    let _: () = msg_send![&*g, setFrame: f];
+    let cs: Vec<*mut CGColor> = stops
+        .iter()
+        .map(|(c, _)| {
+            let col: &AnyObject = &**c;
+            msg_send![col, CGColor]
+        })
+        .collect();
+    let arr: Obj = msg_send![
+        class!(NSArray),
+        arrayWithObjects: cs.as_ptr() as *const Obj,
+        count: cs.len()
+    ];
+    let _: () = msg_send![&*g, setColors: arr];
+    let ls: Vec<Retained<AnyObject>> = stops
+        .iter()
+        .map(|(_, l)| msg_send![class!(NSNumber), numberWithDouble: *l])
+        .collect();
+    let larr: Obj = msg_send![
+        class!(NSArray),
+        arrayWithObjects: ls.as_ptr() as *const Obj,
+        count: ls.len()
+    ];
+    let _: () = msg_send![&*g, setLocations: larr];
+    let _: () = msg_send![&*g, setStartPoint: start];
+    let _: () = msg_send![&*g, setEndPoint: end];
+    let _: () = msg_send![&*g, setCornerRadius: f.size.height / 2.];
+    let _: () = msg_send![&*g, setMasksToBounds: Bool::YES];
+    let _: () = msg_send![layer, addSublayer: &*g];
+}
+// The compact bar: one capsule that is also the drag handle. Deep navy glass
+// with a cyan rim light, a hairline border and a soft drop shadow.
+unsafe fn mini_plate(parent: Obj, f: NSRect) {
+    let g: Retained<AnyObject> = msg_send![grip_class(), new];
+    let g = add(parent, Retained::as_ptr(&g) as Obj, f);
+    let _: () = msg_send![g, setWantsLayer: Bool::YES];
+    let layer: Obj = msg_send![g, layer];
+    let _: () = msg_send![layer, setCornerRadius: f.size.height / 2.];
+    let _: () = msg_send![layer, setMasksToBounds: Bool::YES];
+    let _: () = msg_send![layer, setBorderWidth: 0.6f64];
+    let border: *mut CGColor = msg_send![alpha(150, 190, 255, 0.15), CGColor];
+    let _: () = msg_send![layer, setBorderColor: border];
+    let fill: *mut CGColor = msg_send![mini_fill(), CGColor];
+    let _: () = msg_send![layer, setBackgroundColor: fill];
+    add_gradient(
+        layer,
+        f,
+        &[
+            (rgb(25, 35, 66), 0.),
+            (rgb(15, 22, 44), 0.55),
+            (rgb(9, 13, 27), 1.),
+        ],
+        NSPoint::new(0.5, 1.),
+        NSPoint::new(0.5, 0.),
+    );
+    add_gradient(
+        layer,
+        f,
+        &[
+            (alpha(64, 214, 246, 0.24), 0.),
+            (alpha(86, 140, 255, 0.07), 0.5),
+            (alpha(86, 140, 255, 0.), 1.),
+        ],
+        NSPoint::new(0., 0.55),
+        NSPoint::new(0.52, 0.45),
+    );
+}
 pub unsafe fn base(w: Obj, state: Surface) -> Obj {
     let (wid, h) = state.size();
     let v = group(w, rect(0., 0., wid, h));
-    let mini = state == Surface::Mini;
-    card(
-        v,
-        rect(0., 0., wid, h),
-        if mini { rgb(26, 26, 29) } else { paper() },
-        if mini { h / 2. } else { 25. },
-        true,
-    );
+    if state == Surface::Mini {
+        mini_plate(v, rect(0., 0., wid, h));
+    } else {
+        card(v, rect(0., 0., wid, h), paper(), 25., true);
+    }
     v
 }
 pub unsafe fn typeface(v: Obj, pt: f64, weight: f64) {
@@ -174,24 +372,42 @@ pub unsafe fn flat(w: Obj, d: Obj, title: &str, tag: isize, f: NSRect) -> Obj {
     let _: () = msg_send![v,setBordered:Bool::NO];
     let _: () = msg_send![v,setFocusRingType:1usize];
     let _: () = msg_send![v,setAccessibilityLabel:&*ns(title)];
+    let _: () = msg_send![v,setToolTip:&*ns(title)];
     typeface(v, 13., 0.23);
     let _: () = msg_send![v,setContentTintColor:ink()];
     track(v, d, f);
     v
 }
 pub unsafe fn pill(w: Obj, d: Obj, title: &str, tag: isize, f: NSRect, primary: bool) -> Obj {
-    let g = group(w, f);
-    let f = rect(0., 0., f.size.width, f.size.height);
-    card(
-        g,
+    pill_tone(
+        w,
+        d,
+        title,
+        tag,
         f,
         if primary { ink() } else { paper() },
-        f.size.height / 2.,
-        !primary,
-    );
+        if primary { paper() } else { ink() },
+    )
+    .1
+}
+// Pill with an explicit fill / label colour. Returns (group, button) so the
+// whole control (rounded card included) can be hidden or moved as one unit.
+pub unsafe fn pill_tone(
+    w: Obj,
+    d: Obj,
+    title: &str,
+    tag: isize,
+    f: NSRect,
+    bg: Obj,
+    fg: Obj,
+) -> (Obj, Obj) {
+    let g = group(w, f);
+    let f = rect(0., 0., f.size.width, f.size.height);
+    let primary: Bool = msg_send![bg, isEqual: ink()];
+    card(g, f, bg, f.size.height / 2., !primary.as_bool());
     let v = flat(g, d, title, tag, f);
-    let _: () = msg_send![v,setContentTintColor:if primary{paper()}else{ink()}];
-    v
+    let _: () = msg_send![v,setContentTintColor:fg];
+    (g, v)
 }
 pub unsafe fn glyph(v: Obj, name: &str, title: &str, pt: f64, color: Obj) {
     let image: Obj = msg_send![class!(NSImage),imageWithSystemSymbolName:&*ns(name),accessibilityDescription:&*ns(title)];
@@ -243,6 +459,45 @@ pub unsafe fn wave(w: Obj, x: f64, y: f64, scale: f64) -> Vec<Obj> {
         })
         .collect()
 }
+// Cyan → sky → violet, the icon's glow; brighter while the microphone is live.
+pub unsafe fn wave_rgb(t: f64, active: bool) -> Obj {
+    let (a, b, c) = if active {
+        ((128, 231, 255), (120, 178, 255), (178, 150, 255))
+    } else {
+        ((52, 198, 242), (88, 152, 255), (146, 108, 250))
+    };
+    let (from, to, k) = if t < 0.5 {
+        (a, b, t / 0.5)
+    } else {
+        (b, c, (t - 0.5) / 0.5)
+    };
+    let mix = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * k).round() as u8;
+    rgb(mix(from.0, to.0), mix(from.1, to.1), mix(from.2, to.2))
+}
+pub unsafe fn wave_mini(w: Obj, x: f64, cy: f64) -> Vec<Obj> {
+    let n = BAR_HEIGHTS.len();
+    BAR_HEIGHTS
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let t = i as f64 / (n - 1) as f64;
+            card(
+                w,
+                rect(x + i as f64 * (BAR_W + BAR_GAP), cy - h / 2., BAR_W, *h),
+                wave_rgb(t, false),
+                BAR_W / 2.,
+                false,
+            )
+        })
+        .collect()
+}
+pub unsafe fn paint_wave(bars: &[Obj], active: bool) {
+    let n = bars.len().max(2) - 1;
+    for (i, &bar) in bars.iter().enumerate() {
+        let t = i as f64 / n as f64;
+        let _: () = msg_send![bar, setFillColor: wave_rgb(t, active)];
+    }
+}
 #[derive(Clone, Copy)]
 pub struct Transition {
     start: Instant,
@@ -283,6 +538,7 @@ pub struct Island {
     pub model: Obj,
     pub tray: Obj,
     pub mini_mic: Obj,
+    pub mini_mic_bg: Obj,
     pub mini_status: Obj,
     pub mini_stop: Obj,
     pub bars: Vec<Obj>,
@@ -290,6 +546,8 @@ pub struct Island {
     pub mini_hint: Obj,
     pub meter: f64,
     pub activity: Instant,
+    pub rest: (f64, f64),
+    pub moved_at: Option<Instant>,
     pub last_icons: Option<(bool, bool, bool)>,
     pub last_title: String,
 }
@@ -321,7 +579,7 @@ impl App {
             let blend = ease((t - 0.16) / 0.62);
             let color = |s| {
                 if s == Surface::Mini {
-                    rgb(26, 26, 29)
+                    mini_fill()
                 } else {
                     paper()
                 }
@@ -332,7 +590,8 @@ impl App {
                 let _: () = msg_send![shell,setFillColor:fill];
             }
             let _: () = msg_send![shell,setFrame:rect(0.,0.,frame.size.width,frame.size.height)];
-            let radius = 25. + 8. * ((CHAT - frame.size.height) / (CHAT - MINI)).clamp(0., 1.);
+            let k = ((frame.size.height - MINI) / (CHAT - MINI)).clamp(0., 1.);
+            let radius = MINI / 2. + (25. - MINI / 2.) * k;
             let _: () = msg_send![shell,setCornerRadius:radius];
             hide(shell, false);
             for (view, alpha, width) in [
@@ -378,24 +637,25 @@ impl App {
             };
             let _: () = msg_send![root,addSubview:self.entry];
             let f = if self.compact {
-                rect(70., 25., 233., 25.)
+                rect(48., 17., 152., 16.)
             } else {
                 rect(36., 74., 462., 25.)
             };
             let _: () = msg_send![self.entry,setFrame:f];
+            typeface(self.entry, if self.compact { 11.5 } else { 15. }, 0.);
             let appearance: Obj =
                 msg_send![class!(NSAppearance),appearanceNamed:&*ns("NSAppearanceNameDarkAqua")];
             let _: () = msg_send![self.entry,setAppearance:if self.compact{appearance}else{NIL}];
             tint(
                 self.entry,
                 if self.compact {
-                    rgb(250, 250, 252)
+                    rgb(244, 248, 255)
                 } else {
                     ink()
                 },
             );
             let attrs: Obj = msg_send![class!(NSMutableDictionary), dictionary];
-            let _: () = msg_send![attrs,setObject:if self.compact{rgb(202,202,212)}else{muted()},forKey:&*ns("NSColor")];
+            let _: () = msg_send![attrs,setObject:if self.compact{rgb(156,170,202)}else{muted()},forKey:&*ns("NSColor")];
             let font: Obj = msg_send![self.entry, font];
             let _: () = msg_send![attrs,setObject:font,forKey:&*ns("NSFont")];
             let a: Allocated<AnyObject> = msg_send![class!(NSAttributedString), alloc];
@@ -462,9 +722,12 @@ impl App {
             || self.query.is_some();
         let empty: usize = msg_send![msg_send_string(self.log), length];
         let landing = empty == 0 && !self.demo.active && idle;
+        self.transcript
+            .borrow_mut()
+            .set_covered(self.access.visible);
         let ui = &mut self.island;
-        hide(ui.welcome, !landing);
-        hide(ui.scroll, landing);
+        hide(ui.welcome, !landing || self.access.visible);
+        hide(ui.scroll, landing || self.access.visible);
         hide(ui.tray, idle);
         let enabled: Bool = msg_send![self.confirm, isEnabled];
         let holder: Obj = msg_send![self.confirm, superview];
@@ -479,7 +742,7 @@ impl App {
             let _: () = msg_send![ui.model, sizeToFit];
             let size: NSRect = msg_send![ui.model, frame];
             let _: () =
-                msg_send![ui.model,setFrame:rect(22.,410.,(size.size.width+9.).min(318.),42.)];
+                msg_send![ui.model,setFrame:rect(22.,410.,(size.size.width+9.).min(292.),42.)];
         }
         let icons = (
             self.mic_on,
@@ -506,17 +769,27 @@ impl App {
                     ink()
                 },
             );
+            let live = self.mic_on || self.resume_voice.is_some();
             glyph(
                 ui.mini_mic,
                 mic.0,
                 mic.1,
-                17.,
-                if self.mic_on {
-                    rgb(73, 96, 215)
+                11.5,
+                if live {
+                    rgb(255, 255, 255)
                 } else {
-                    rgb(25, 25, 28)
+                    rgb(13, 18, 36)
                 },
             );
+            let _: () = msg_send![
+                ui.mini_mic_bg,
+                setFillColor: if live {
+                    rgb(58, 132, 255)
+                } else {
+                    rgb(244, 247, 255)
+                }
+            ];
+            paint_wave(&ui.bars, self.mic_on);
             glyph(
                 self.video_button,
                 "rectangle.dashed.badge.record",
@@ -546,8 +819,51 @@ impl App {
                 self.profile.model.clone()
             };
             set(ui.mini_status, &hint);
+            tint(
+                ui.mini_status,
+                if busy {
+                    rgb(126, 218, 250)
+                } else {
+                    rgb(143, 157, 194)
+                },
+            );
             let _: () = msg_send![ui.mini_status,setToolTip:&*ns(&hint)];
         }
+    }
+    // Any drag path (grip view or window background) settles into a saved spot.
+    pub(super) unsafe fn track_position(&mut self) {
+        if self.island.state != Surface::Mini || self.island.transition.is_some() {
+            return;
+        }
+        let frame: NSRect = msg_send![self.w, frame];
+        let ui = &mut self.island;
+        if (frame.origin.x - ui.rest.0).abs() > 0.01 || (frame.origin.y - ui.rest.1).abs() > 0.01 {
+            ui.rest = (frame.origin.x, frame.origin.y);
+            ui.moved_at = Some(Instant::now());
+        } else if ui.moved_at.is_some_and(|t| t.elapsed().as_millis() >= 450) {
+            ui.moved_at = None;
+            remember_origin(NSPoint::new(ui.rest.0, ui.rest.1));
+        }
+    }
+    // Double-click on the bar re-docks it at the top centre of the screen.
+    pub(super) unsafe fn dock_island(&mut self) {
+        if self.island.state != Surface::Mini {
+            return;
+        }
+        let p = dock_point(screen_rect(self.w), Surface::Mini.size());
+        let _: () = msg_send![self.w, setFrameOrigin: p];
+        self.island.rest = (p.x, p.y);
+        self.island.moved_at = None;
+        remember_origin(p);
+    }
+    pub(super) unsafe fn remember_position(&mut self) {
+        if self.island.state != Surface::Mini {
+            return;
+        }
+        let frame: NSRect = msg_send![self.w, frame];
+        self.island.rest = (frame.origin.x, frame.origin.y);
+        self.island.moved_at = None;
+        remember_origin(frame.origin);
     }
     pub(super) unsafe fn meter_tick(&mut self) {
         if !self.compact {
@@ -562,12 +878,28 @@ impl App {
         }
         let t = ui.activity.elapsed().as_secs_f64();
         for (i, &bar) in ui.bars.iter().enumerate() {
-            let base = [7., 14., 24., 15., 31., 40., 25., 17., 28., 18., 9.][i] * 0.60;
+            let base = BAR_HEIGHTS[i];
             let h =
-                base + (35. - base) * ui.meter * (0.65 + 0.35 * (t * 17. + i as f64 * 1.7).sin());
-            let _: () = msg_send![bar,setFrame:rect(19.+i as f64*3.72,33.-h/2.,2.4,h)];
+                base + (23. - base) * ui.meter * (0.65 + 0.35 * (t * 17. + i as f64 * 1.7).sin());
+            let _: () = msg_send![
+                bar,
+                setFrame: rect(
+                    BAR_X + i as f64 * (BAR_W + BAR_GAP),
+                    MINI / 2. - h / 2.,
+                    BAR_W,
+                    h
+                )
+            ];
         }
     }
+}
+#[repr(C)]
+pub struct CGColor {
+    _private: (),
+}
+unsafe impl objc2::encode::RefEncode for CGColor {
+    const ENCODING_REF: objc2::encode::Encoding =
+        objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGColor", &[]));
 }
 unsafe fn msg_send_workspace() -> Obj {
     msg_send![class!(NSWorkspace), sharedWorkspace]
@@ -594,11 +926,22 @@ impl App {
         self.profile = Profile::preset(3);
         self.refresh_surface();
         export(self.island.chat, &format!("{dir}/chat.png"));
+        self.show_access(None);
+        export(self.island.chat, &format!("{dir}/access.png"));
+        video::check_encoding(&format!("{dir}/access.png"));
+        self.close_access();
         self.switch_surface(Surface::Config);
         self.settings.example(false);
         export(self.settings.view, &format!("{dir}/settings.png"));
         self.settings.example(true);
         export(self.settings.view, &format!("{dir}/models.png"));
+        self.settings.show_tab(1);
+        self.access.recheck();
+        if let Some(s) = self.access.probe() {
+            self.settings.apply_access(&s);
+        }
+        export(self.settings.view, &format!("{dir}/auth.png"));
+        self.settings.show_tab(0);
         self.switch_surface(Surface::Mini);
         export(self.island.mini, &format!("{dir}/voice.png"));
         self.switch_surface(Surface::Chat);
@@ -606,13 +949,56 @@ impl App {
         export(self.island.chat, &format!("{dir}/demo.png"));
         self.toggle_demo(false);
         set(self.status, "");
-        self.add("你", "帮我把这周的待办按优先级排一下。");
+        self.add(
+            "你",
+            "打开电脑浏览器，搜索小富哥技术博客，把相关的内容整理放到桌面，用 MD 文档保存",
+        );
+        self.add(
+            "智能体 · 调用",
+            r#"browser_search {"query":"小富哥技术博客"}"#,
+        );
+        self.add(
+            "智能体 · 结果",
+            "已在默认浏览器打开百度搜索「小富哥技术博客」的页面",
+        );
+        self.add(
+            "智能体 · 调用",
+            r#"web_search {"query":"小傅哥 bugstack 博客"}"#,
+        );
+        self.add(
+            "智能体 · 结果",
+            "关键词「小傅哥 bugstack」的搜索结果：1. 小傅哥 bugstack 虫洞栈…",
+        );
+        self.add(
+            "智能体 · 调用",
+            r#"read_page {"url":"https://bugstack.cn/md/about/me/about-me.html"}"#,
+        );
+        self.add(
+            "智能体 · 结果",
+            "工具执行失败：页面不可用（HTTP 404），请换搜索结果中的其他链接或该站首页",
+        );
+        self.add(
+            "智能体 · 调用",
+            r##"write_desktop_file {"title":"小傅哥技术博客","content":"# 小傅哥技术博客…","ext":"md"}"##,
+        );
+        self.add(
+            "智能体 · 结果",
+            "已保存到桌面：小傅哥技术博客.md，并用文本编辑打开",
+        );
         self.add(
             "WaLi",
-            "先把待办发给我吧。你可以直接粘贴清单，也可以用语音告诉我哪些任务已经有截止时间。",
+            "已整理并保存到桌面 **小傅哥技术博客.md**。\n\n## 整理内容\n- 博主：小傅哥（bugstack 虫洞栈）\n- 博客：bugstack.cn，覆盖 Java、面经、源码与编程路书\n- 代表作：手写 Spring、重学 Java 设计模式\n\n> 来源：bugstack.cn",
         );
+        self.transcript
+            .borrow_mut()
+            .finish_answer("deepseek-flash", 1860, 420, 863.0);
         self.refresh_surface();
         export(self.island.chat, &format!("{dir}/dialogue.png"));
+        let scroll = self.transcript.borrow().scroll;
+        let clip: Obj = msg_send![scroll, contentView];
+        let _: () = msg_send![clip, scrollToPoint: NSPoint::new(0., 0.)];
+        let _: () = msg_send![scroll, reflectScrolledClipView: clip];
+        export(self.island.chat, &format!("{dir}/dialogue_top.png"));
     }
 }
 #[test]
@@ -622,15 +1008,52 @@ fn anchor_preserved() {
     let compact = target(from, screen, Surface::Mini);
     assert_eq!(compact.origin.y, from.origin.y);
     assert_eq!(target(compact, screen, Surface::Chat), from);
-    let edge = NSRect::new(NSPoint::new(1008., 825.), NSSize::new(MW, MINI));
+    let edge = NSRect::new(NSPoint::new(1008., 795.), NSSize::new(MW, MINI));
     let config = target(edge, screen, Surface::Config);
     assert!(config.origin.y + CONFIG <= 900. && config.origin.x + WIDTH <= 1440.);
 }
 
 #[test]
+fn docked_bar_opens_downward_and_returns() {
+    let screen = NSRect::new(NSPoint::new(0., 0.), NSSize::new(1440., 875.));
+    let d = dock_point(screen, Surface::Mini.size());
+    assert_eq!(d.x, (1440. - MW) / 2.);
+    assert_eq!(d.y + MINI, 875. - DOCK_GAP);
+    let mini = NSRect::new(d, NSSize::new(MW, MINI));
+    let chat = target(mini, screen, Surface::Chat);
+    assert_eq!(chat.origin.y + CHAT, 875. - DOCK_GAP);
+    assert_eq!(chat.origin.x + WIDTH / 2., 720.);
+    assert_eq!(target(chat, screen, Surface::Mini), mini);
+}
+
+#[test]
+fn drag_stays_on_screen() {
+    let screen = NSRect::new(NSPoint::new(0., 0.), NSSize::new(1440., 875.));
+    let top_left = clamp_origin(NSPoint::new(-200., 5000.), Surface::Mini.size(), screen, 0.);
+    assert_eq!(top_left.x, 0.);
+    assert_eq!(top_left.y, 875. - MINI);
+    let moved = clamp_origin(NSPoint::new(1200., 300.), Surface::Mini.size(), screen, 0.);
+    assert_eq!(moved.x, 1440. - MW);
+    assert_eq!(moved.y, 300.);
+    assert_eq!(
+        target(
+            NSRect::new(moved, NSSize::new(MW, MINI)),
+            screen,
+            Surface::Chat
+        )
+        .origin
+        .y,
+        300.
+    );
+}
+
+#[test]
 fn transition_stays_centered() {
-    let from = NSRect::new(NSPoint::new(232., 50.), NSSize::new(WIDTH, CONFIG));
-    let to = NSRect::new(NSPoint::new(285., 50.), NSSize::new(MW, MINI));
+    let from = NSRect::new(
+        NSPoint::new(500. - CONFIG_W / 2., 50.),
+        NSSize::new(CONFIG_W, CONFIG),
+    );
+    let to = NSRect::new(NSPoint::new(500. - MW / 2., 50.), NSSize::new(MW, MINI));
     let m = Transition {
         start: Instant::now(),
         from,

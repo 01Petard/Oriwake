@@ -1,14 +1,30 @@
 // Only the worker owns AX references. No Cocoa objects cross the channel.
 use super::*;
+pub(super) mod pilot;
+pub(super) unsafe fn own_event(e: Obj) -> bool {
+    let cg: Obj = msg_send![e, CGEvent];
+    unsafe extern "C" {
+        fn CGEventGetIntegerValueField(e: Obj, k: u32) -> i64;
+    }
+    !cg.is_null() && CGEventGetIntegerValueField(cg, 42) == pilot::EVENT_TAG
+}
 use crate::scene::{self, Region};
 use crate::task::{Bounds, Cancel, Desktop, Op, Step};
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: Obj) -> bool;
+    static kAXTrustedCheckOptionPrompt: Obj;
     fn AXUIElementCreateApplication(pid: i32) -> Obj;
     fn AXUIElementCopyAttributeValue(el: Obj, k: Obj, v: *mut Obj) -> i32;
+    fn AXUIElementIsAttributeSettable(el: Obj, k: Obj, result: *mut u8) -> i32;
+    fn AXUIElementSetAttributeValue(el: Obj, k: Obj, value: Obj) -> i32;
     fn AXUIElementPerformAction(el: Obj, k: Obj) -> i32;
+    fn AXUIElementCopyActionNames(el: Obj, names: *mut Obj) -> i32;
     fn AXValueGetValue(el: Obj, t: u32, v: *mut c_void) -> bool;
     fn AXValueGetTypeID() -> usize;
     fn AXUIElementSetMessagingTimeout(el: Obj, t: f32) -> i32;
@@ -20,6 +36,189 @@ unsafe extern "C" {
     fn CFRelease(o: Obj);
     fn CFRetain(o: Obj) -> Obj;
     fn CFEqual(a: Obj, b: Obj) -> bool;
+}
+pub(super) unsafe fn trusted() -> bool {
+    AXIsProcessTrusted()
+}
+pub(super) unsafe fn ax_ready() -> bool {
+    trusted() || usable()
+}
+// Live probe for the permission panel: a long-running process may keep the old
+// cached answer after the toggle is flipped. A system-wide read that fails
+// only with kAXErrorAPIDisabled (-25211) means Accessibility is usable now.
+pub(super) unsafe fn usable() -> bool {
+    if AXIsProcessTrusted() {
+        return true;
+    }
+    unsafe extern "C" {
+        fn AXUIElementCreateSystemWide() -> Obj;
+    }
+    let ptr = AXUIElementCreateSystemWide();
+    if ptr.is_null() {
+        return false;
+    }
+    let system = Owned(ptr);
+    AXUIElementSetMessagingTimeout(system.0, 0.2);
+    let mut probe = NIL;
+    let err = AXUIElementCopyAttributeValue(
+        system.0,
+        Retained::as_ptr(&ns("AXFocusedApplication")) as Obj,
+        &mut probe,
+    );
+    // Without Accessibility the system-wide read fails: either
+    // kAXErrorAPIDisabled (-25211) or cannotComplete (-25204) when no
+    // focused application can be resolved. Only a real reply (err == 0 with
+    // an element) proves the permission is live.
+    let ok = err == 0 && !probe.is_null();
+    if !probe.is_null() {
+        CFRelease(probe);
+    }
+    ok
+}
+pub(super) unsafe fn accessibility_ready() -> bool {
+    static PROMPTED: AtomicBool = AtomicBool::new(false);
+    if AXIsProcessTrusted() {
+        return true;
+    }
+    if !PROMPTED.swap(true, Ordering::Relaxed) {
+        let yes: Obj = msg_send![class!(NSNumber),numberWithBool:Bool::YES];
+        let options: Obj = msg_send![class!(NSDictionary),dictionaryWithObject:yes,forKey:kAXTrustedCheckOptionPrompt];
+        return AXIsProcessTrustedWithOptions(options);
+    }
+    false
+}
+// Diagnostics: print the AX tree of another process. Used during development
+// to see how a third-party app exposes its controls.
+pub(super) unsafe fn dump_tree(pid: i32, limit: usize, needle: &str, out: Option<&str>) {
+    unsafe extern "C" {
+        fn AXUIElementCreateSystemWide() -> Obj;
+        fn CFArrayGetCount(a: Obj) -> isize;
+        fn CFArrayGetValueAtIndex(a: Obj, i: isize) -> Obj;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut summary = String::new();
+    let start = Instant::now();
+    if !ax_ready() {
+        summary = "AX not ready\n".into();
+    } else {
+        let ptr = AXUIElementCreateApplication(pid);
+        if ptr.is_null() {
+            summary = "no app\n".into();
+        } else {
+            let app = Owned(ptr);
+            AXUIElementSetMessagingTimeout(app.0, 0.15);
+            let mut stack: Vec<(Owned, usize)> = Vec::new();
+            let mut wininfo = String::new();
+            for key in [
+                "AXWindows",
+                "AXChildren",
+                "AXFocusedWindow",
+                "AXTitle",
+                "AXRole",
+            ] {
+                let mut probe = NIL;
+                let err = AXUIElementCopyAttributeValue(
+                    app.0,
+                    Retained::as_ptr(&ns(key)) as Obj,
+                    &mut probe,
+                );
+                let extra =
+                    if err == 0 && !probe.is_null() && CFGetTypeID(probe) == CFArrayGetTypeID() {
+                        format!(" count={}", CFArrayGetCount(probe))
+                    } else {
+                        String::new()
+                    };
+                wininfo.push_str(&format!("{key}: err={err}{extra}; "));
+                if !probe.is_null() {
+                    CFRelease(probe);
+                }
+            }
+            summary.push_str(&wininfo);
+            summary.push('\n');
+            let mut rooted = false;
+            if let Some(wins) = attr(app.0, "AXWindows")
+                && CFGetTypeID(wins.0) == CFArrayGetTypeID()
+            {
+                let count = CFArrayGetCount(wins.0);
+                for i in (0..count).rev() {
+                    let w = CFArrayGetValueAtIndex(wins.0, i);
+                    if !w.is_null() {
+                        stack.push((Owned(CFRetain(w)), 0));
+                        rooted = true;
+                    }
+                }
+            }
+            if !rooted
+                && let Some(kids) = attr(app.0, "AXChildren")
+                && CFGetTypeID(kids.0) == CFArrayGetTypeID()
+            {
+                let count = CFArrayGetCount(kids.0);
+                for i in (0..count).rev() {
+                    let w = CFArrayGetValueAtIndex(kids.0, i);
+                    if !w.is_null() {
+                        stack.push((Owned(CFRetain(w)), 0));
+                    }
+                }
+            }
+            let mut n = 0usize;
+            while let Some((node, depth)) = stack.pop() {
+                let node = node.0;
+                if n >= limit || start.elapsed().as_millis() > 5000 {
+                    break;
+                }
+                n += 1;
+                let role = string(node, "AXRole");
+                let title = string(node, "AXTitle");
+                let desc = string(node, "AXDescription");
+                let value = string_value(node, "AXValue").unwrap_or_default();
+                let placeholder = string(node, "AXPlaceholderValue");
+                let help = string(node, "AXHelp");
+                let mut f = NSRect::default();
+                if let Some(p) = attr(node, "AXPosition") {
+                    AXValueGetValue(p.0, 1, (&mut f.origin as *mut NSPoint).cast());
+                }
+                if let Some(s) = attr(node, "AXSize") {
+                    AXValueGetValue(s.0, 2, (&mut f.size as *mut NSSize).cast());
+                }
+                let line = format!(
+                    "{}[{role}] title={title:?} desc={desc:?} val={:?} ph={placeholder:?} help={help:?} @({:.0},{:.0} {:.0}x{:.0})",
+                    "  ".repeat(depth),
+                    value.chars().take(40).collect::<String>(),
+                    f.origin.x,
+                    f.origin.y,
+                    f.size.width,
+                    f.size.height
+                );
+                if needle.is_empty() || line.contains(needle) {
+                    lines.push(line);
+                }
+                if let Some(children) = attr(node, "AXChildren")
+                    && CFGetTypeID(children.0) == CFArrayGetTypeID()
+                {
+                    let count = CFArrayGetCount(children.0);
+                    for i in (0..count).rev() {
+                        let child = CFArrayGetValueAtIndex(children.0, i);
+                        if !child.is_null() {
+                            stack.push((Owned(CFRetain(child)), depth + 1));
+                        }
+                    }
+                }
+                let _ = AXUIElementCreateSystemWide;
+            }
+            summary.push_str(&format!("dumped {n} nodes in {:?}\n", start.elapsed()));
+        }
+    }
+    if let Some(path) = out {
+        let mut all = lines.join("\n");
+        all.push('\n');
+        all.push_str(&summary);
+        let _ = std::fs::write(path, all);
+    } else {
+        for line in &lines {
+            println!("{line}");
+        }
+        eprint!("{summary}");
+    }
 }
 struct Owned(Obj);
 impl Drop for Owned {
@@ -38,10 +237,12 @@ unsafe fn attr(o: Obj, k: &str) -> Option<Owned> {
     }
 }
 unsafe fn string(o: Obj, k: &str) -> String {
+    string_value(o, k).unwrap_or_default()
+}
+unsafe fn string_value(o: Obj, k: &str) -> Option<String> {
     attr(o, k)
         .filter(|v| CFGetTypeID(v.0) == CFStringGetTypeID())
         .map(|v| (&*(v.0 as *const NSString)).to_string())
-        .unwrap_or_default()
 }
 unsafe fn boolean(o: Obj, k: &str) -> Option<bool> {
     let v = attr(o, k)?;
@@ -61,6 +262,34 @@ pub struct Target {
     window: Owned,
     frame: NSRect,
     value: Option<bool>,
+    field: Option<Field>,
+}
+struct Field {
+    app: Owned,
+    focus: Option<Owned>,
+    value: String,
+}
+unsafe fn same_element(a: Option<&Owned>, b: Option<&Owned>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => CFEqual(a.0, b.0),
+        (None, None) => true,
+        _ => false,
+    }
+}
+unsafe fn has_action(o: Obj, wanted: &str) -> bool {
+    let mut arr = NIL;
+    if AXUIElementCopyActionNames(o, &mut arr) != 0 || arr.is_null() {
+        return false;
+    }
+    let owned = Owned(arr);
+    let count: usize = msg_send![owned.0, count];
+    (0..count).any(|i| {
+        let a: Obj = msg_send![owned.0, objectAtIndex: i];
+        CFGetTypeID(a) == CFStringGetTypeID() && (&*(a as *const NSString)).to_string() == wanted
+    })
+}
+fn text_role(role: &str) -> bool {
+    matches!(role, "AXTextField" | "AXSearchField" | "AXTextArea")
 }
 pub struct Ax {
     pid: i32,
@@ -88,16 +317,39 @@ impl Ax {
         if self.pid <= 0 || self.pid == std::process::id() as i32 {
             return Err("请先切换到目标应用，再唤起面板".into());
         }
-        if !AXIsProcessTrusted() {
-            return Err("请在隐私与安全性 → 辅助功能中授权".into());
-        }
         let ptr = AXUIElementCreateApplication(self.pid);
         if ptr.is_null() {
             return Err("目标应用已退出".into());
         }
         let app = Owned(ptr);
+        // AXIsProcessTrusted() can keep a stale "false" in a long-running
+        // process after the user flips the toggle. Use the same live probe as
+        // the permission panel (system-wide read is not -25211), never the
+        // target app's reply: a freshly launched app may still be building its
+        // window tree and return cannotComplete / timeout, which is not a
+        // permission problem.
+        if !ax_ready() {
+            accessibility_ready();
+            if !ax_ready() {
+                return Err("请在系统设置 → 隐私与安全性 → 辅助功能中启用 WaLi-Skydive；若已开启仍未生效，请点电脑权限里的「重启应用」".into());
+            }
+        }
         AXUIElementSetMessagingTimeout(app.0, 0.08);
-        let Some(window) = attr(app.0, "AXFocusedWindow") else {
+        // Right after launch the target app may not have built its window tree
+        // yet; give AXFocusedWindow a short grace period before giving up.
+        let mut window = attr(app.0, "AXFocusedWindow");
+        if window.is_none() {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(900) {
+                cancel.check()?;
+                std::thread::sleep(Duration::from_millis(45));
+                window = attr(app.0, "AXFocusedWindow");
+                if window.is_some() {
+                    break;
+                }
+            }
+        }
+        let Some(window) = window else {
             return Ok(None);
         };
         let mut nodes = vec![Owned(CFRetain(window.0))];
@@ -114,22 +366,35 @@ impl Ax {
         while let Some(node) = nodes.pop() {
             cancel.check()?;
             n += 1;
-            if n > 900 || start.elapsed().as_millis() > 700 {
+            if n > 4000 || start.elapsed().as_millis() > 3500 {
                 return Err("窗口过于复杂，无法确认唯一控件".into());
             }
             let role = string(node.0, "AXRole");
             let supported = match step.op {
                 Op::Enable | Op::Disable => role == "AXCheckBox",
-                Op::Press => role == "AXButton",
-                _ => matches!(
-                    role.as_str(),
-                    "AXButton"
-                        | "AXCheckBox"
-                        | "AXLink"
-                        | "AXRadioButton"
-                        | "AXPopUpButton"
-                        | "AXStaticText"
-                ),
+                Op::Type => text_role(&role),
+                Op::Press => {
+                    matches!(
+                        role.as_str(),
+                        "AXButton" | "AXLink" | "AXRadioButton" | "AXPopUpButton"
+                    ) || matches!(
+                        role.as_str(),
+                        "AXStaticText" | "AXImage" | "AXGroup" | "AXCell" | "AXRow" | "AXMenuItem"
+                    ) && has_action(node.0, "AXPress")
+                }
+                _ => {
+                    text_role(&role)
+                        || matches!(
+                            role.as_str(),
+                            "AXButton"
+                                | "AXCheckBox"
+                                | "AXLink"
+                                | "AXRadioButton"
+                                | "AXPopUpButton"
+                                | "AXStaticText"
+                                | "AXImage"
+                        )
+                }
             };
             let is_text = role == "AXStaticText";
             let can_anchor = anchor.is_some()
@@ -146,7 +411,19 @@ impl Ax {
                 } else {
                     String::new()
                 };
-                let named = |name: &str| title == name || desc == name || value == name;
+                let placeholder = if text_role(&role) {
+                    string(node.0, "AXPlaceholderValue")
+                } else {
+                    String::new()
+                };
+                let help = string(node.0, "AXHelp");
+                let named = |name: &str| {
+                    title.trim() == name
+                        || desc.trim() == name
+                        || value.trim() == name
+                        || placeholder.trim() == name
+                        || help.trim() == name
+                };
                 (
                     supported && named(label),
                     can_anchor && anchor.is_some_and(named),
@@ -196,7 +473,7 @@ impl Ax {
                     return Err("无法读取控件列表".into());
                 }
                 let count: usize = msg_send![children.0, count];
-                if count + nodes.len() > 900 {
+                if count + nodes.len() > 4000 {
                     return Err("控件过多，请缩小操作范围".into());
                 }
                 for i in 0..count {
@@ -222,12 +499,40 @@ impl Ax {
         } else {
             None
         };
+        let field = if step.op == Op::Type {
+            if string(node.0, "AXSubrole") == "AXSecureTextField"
+                || boolean(node.0, "AXProtectedContent") == Some(true)
+            {
+                return Err("该字段受保护，无法填写".into());
+            }
+            let key = ns("AXValue");
+            let mut settable = 0;
+            if boolean(node.0, "AXEnabled") != Some(true)
+                || AXUIElementIsAttributeSettable(
+                    node.0,
+                    Retained::as_ptr(&key) as Obj,
+                    &mut settable,
+                ) != 0
+                || settable == 0
+            {
+                return Err("该字段无法通过辅助功能填写".into());
+            }
+            let value = string_value(node.0, "AXValue").ok_or("无法读取字段，已停止")?;
+            Some(Field {
+                focus: attr(app.0, "AXFocusedUIElement"),
+                app,
+                value,
+            })
+        } else {
+            None
+        };
         Ok(Some((
             Target {
                 node,
                 frame,
                 window,
                 value,
+                field,
             },
             Bounds(
                 frame.origin.x,
@@ -237,15 +542,18 @@ impl Ax {
             ),
         )))
     }
-}
-impl Desktop for Ax {
-    type Target = Target;
-    fn switch(&mut self, name: &str, launch: bool, cancel: &Cancel) -> Result<(), String> {
+    fn activate(
+        &mut self,
+        name: &str,
+        launch: bool,
+        baidu_query: Option<String>,
+        cancel: &Cancel,
+    ) -> Result<(), String> {
         let (tx, rx) = mpsc::channel();
         let before = video::FRAMES.load(Ordering::Relaxed);
         cancel.check()?;
         self.tx
-            .send(Event::Switch(self.id, name.into(), launch, tx))
+            .send(Event::Switch(self.id, name.into(), launch, baidu_query, tx))
             .map_err(|_| "界面已退出")?;
         // Main thread enforces the activation deadline and drops the reply on takeover.
         let pid = rx.recv().map_err(|_| "已取消切换")??;
@@ -254,6 +562,82 @@ impl Desktop for Ax {
         }
         self.pid = pid;
         cancel.check()
+    }
+}
+impl Desktop for Ax {
+    type Target = Target;
+    fn switch(&mut self, name: &str, launch: bool, cancel: &Cancel) -> Result<(), String> {
+        self.activate(name, launch, None, cancel)
+    }
+    fn baidu(&mut self, browser: &str, query: &str, cancel: &Cancel) -> Result<(), String> {
+        self.activate(browser, true, Some(query.into()), cancel)
+    }
+    fn resource(&mut self, step: &Step, cancel: &Cancel) -> Result<String, String> {
+        use navigation::Resource;
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .ok_or("找不到个人目录")?;
+        let (resource, summary, created) = match step.op {
+            Op::Document => {
+                let draft = crate::document::Draft {
+                    title: step.label.clone(),
+                    content: step.text.clone().ok_or("缺少正文")?,
+                }
+                .validate()?;
+                let root = if std::env::args().nth(1).as_deref() == Some("--check-document") {
+                    std::env::temp_dir().join(format!("wali-doc-check-{}", std::process::id()))
+                } else {
+                    home.join("Desktop")
+                };
+                cancel.check()?;
+                let file = draft.create(&root)?;
+                let name = file.file_name().unwrap().to_string_lossy().into_owned();
+                (
+                    Resource::Document(file),
+                    format!(
+                        "已写入并核对「{name}」 · {} 字",
+                        draft.content.chars().count()
+                    ),
+                    true,
+                )
+            }
+            Op::Folder => {
+                let path = home.join(crate::navigation::folder(&step.label).ok_or("未识别目录")?);
+                if !path.is_dir() {
+                    return Err("没有找到这个文件夹".into());
+                }
+                (
+                    Resource::Folder(path),
+                    format!("已向访达提交打开「{}」的请求", step.label),
+                    false,
+                )
+            }
+            Op::Web => (
+                Resource::Web(step.text.clone().ok_or("缺少网址")?),
+                format!("浏览器已接收「{}」的访问请求", step.label),
+                false,
+            ),
+            _ => return Err("不支持的资源类型".into()),
+        };
+        let (tx, rx) = mpsc::channel();
+        cancel.check()?;
+        self.tx
+            .send(Event::Resource(self.id, resource, tx))
+            .map_err(|_| "界面已退出")?;
+        let result = rx.recv().map_err(|_| "已取消打开")?;
+        self.pid = result.map_err(|e| {
+            if created {
+                format!("{summary}，但打开失败。{e}")
+            } else {
+                e
+            }
+        })?;
+        cancel.check()?;
+        Ok(if created {
+            format!("{summary} · 文本编辑已激活")
+        } else {
+            summary
+        })
     }
     fn mark(&mut self, label: &str, cancel: &Cancel) -> Result<Bounds, String> {
         let start = Instant::now();
@@ -292,6 +676,10 @@ impl Desktop for Ax {
             if boolean(now.node.0, "AXEnabled") != Some(true) {
                 return Err("控件不可用".into());
             }
+            let front = active();
+            if front != self.pid && front != std::process::id() as i32 {
+                return Err("目标应用已离开前台，取消点击".into());
+            }
             cancel.check()?;
             self.after = video::FRAMES.load(Ordering::Relaxed);
             if AXUIElementPerformAction(now.node.0, Retained::as_ptr(&ns("AXPress")) as Obj) == 0 {
@@ -300,5 +688,62 @@ impl Desktop for Ax {
                 Err("未收到执行成功回执，不会自动重试".into())
             }
         }
+    }
+    fn fill(
+        &mut self,
+        step: &Step,
+        text: &str,
+        target: Target,
+        cancel: &Cancel,
+    ) -> Result<(), String> {
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let (now, _) = self.lookup(step, cancel)?.ok_or("原字段已消失")?;
+            let before = target.field.ok_or("原字段无法核对")?;
+            let field = now.field.ok_or("当前字段无法核对")?;
+            if !CFEqual(target.node.0, now.node.0)
+                || !CFEqual(target.window.0, now.window.0)
+                || target.frame != now.frame
+                || !same_element(before.focus.as_ref(), field.focus.as_ref())
+                || before.value != field.value
+            {
+                return Err("字段、焦点或字段内容已变化，已取消填写".into());
+            }
+            let front = active();
+            if front != self.pid && front != std::process::id() as i32 {
+                return Err("目标应用已离开前台，已取消填写".into());
+            }
+            let key = ns("AXValue");
+            let value = ns(text);
+            cancel.check()?;
+            if field.value == text {
+                return Ok(());
+            }
+            let result = AXUIElementSetAttributeValue(
+                now.node.0,
+                Retained::as_ptr(&key) as Obj,
+                Retained::as_ptr(&value) as Obj,
+            );
+            if result != 0 {
+                return Err("填写结果未知，已停止，请核对字段".into());
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                cancel.check()?;
+                let front = active();
+                let window = attr(field.app.0, "AXFocusedWindow");
+                if (front != self.pid && front != std::process::id() as i32)
+                    || !same_element(window.as_ref(), Some(&now.window))
+                {
+                    return Err("填写后目标窗口已变化，请核对字段".into());
+                }
+                if string_value(now.node.0, "AXValue").as_deref() == Some(text) {
+                    return cancel.check();
+                }
+                if Instant::now() >= deadline {
+                    return Err("未能读回预期文字，已停止，请核对字段".into());
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        })
     }
 }

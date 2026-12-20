@@ -1,5 +1,7 @@
 // The audio callback only quantizes PCM and enqueues bounded packets. A worker owns
 // the decoder for the lifetime of the microphone, including across dialogue turns.
+mod config;
+mod refine;
 use super::*;
 use std::{
     ffi::{CStr, CString, c_char, c_int},
@@ -178,10 +180,18 @@ pub(super) struct Stream {
 }
 impl Stream {
     pub fn start(tx: UiSender, id: u64, rate: f64) -> Result<Self, &'static str> {
+        Self::start_with_mode(tx, id, rate, 0)
+    }
+    pub fn start_with_mode(
+        tx: UiSender,
+        id: u64,
+        rate: f64,
+        mode: isize,
+    ) -> Result<Self, &'static str> {
         if !(8000.0..=192000.).contains(&rate) {
             return Err("请切换麦克风，当前采样率不可用");
         }
-        let (queue, rx) = sync_channel::<Packet>(128);
+        let (queue, rx) = sync_channel::<Packet>(((rate * 5.0 / 1024.).ceil() as usize).max(128));
         let failed = Arc::new(AtomicBool::new(false));
         let overflow = failed.clone();
         std::thread::Builder::new()
@@ -190,7 +200,10 @@ impl Stream {
                 let mut turn = id;
                 let run = || -> Result<(), &'static str> {
                     let mut decoder = Decoder::create(rate)?;
+                    let mut pass = refine::Pass::new(rate, mode);
                     let mut last = String::new();
+                    let max_leading_silence = (rate * 0.5) as usize;
+                    let mut leading_silence = Some(0);
                     let _ = tx.send(Event::Listening(id));
                     for p in rx {
                         if overflow.load(Ordering::Acquire) {
@@ -200,24 +213,45 @@ impl Stream {
                         // The caller has already invalidated the live speech generation.
                         if p.len == 0 {
                             if p.id == turn
-                                && let Ok(words) = decoder.finish()
+                                && let Ok(mut words) = decoder.finish()
                             {
+                                pass.finish(&mut words);
                                 let _ = tx.send(Event::StoppedDraft(turn + 1, words));
                             }
                             return Ok(());
                         }
                         if p.id != turn {
                             turn = p.id;
+                            pass.reset();
                             unsafe { (decoder.0.reset)(decoder.1) };
                             last.clear();
+                            leading_silence = Some(0);
                         }
-                        let (options, done) = decoder.feed(&p.samples[..p.len])?;
+                        let pcm = &p.samples[..p.len];
+                        if let Some(buffered) = leading_silence.as_mut() {
+                            if pcm.iter().all(|sample| sample.unsigned_abs() <= 8) {
+                                // Long quiet intros can add a spurious first word. Keep
+                                // some audio for context and leave in-utterance pauses intact.
+                                if *buffered >= max_leading_silence {
+                                    continue;
+                                }
+                                *buffered += pcm.len();
+                            } else {
+                                leading_silence = None;
+                            }
+                        }
+                        pass.push(pcm);
+                        let (mut options, done) = decoder.feed(pcm)?;
+                        if done {
+                            pass.finish(&mut options);
+                        }
                         let first = options.first().map(String::as_str).unwrap_or("");
                         if done {
                             if !first.is_empty() || !last.is_empty() {
                                 let _ = tx.send(Event::Speech(turn, options, true));
                             }
                             last.clear();
+                            leading_silence = Some(0);
                         } else if !first.is_empty() && first != last {
                             last = first.to_owned();
                             let _ = tx.send(Event::Speech(turn, options, false));
@@ -255,6 +289,58 @@ impl Stream {
             }
         }
     }
+}
+
+pub(in crate::native) fn check_command(path: &str, expected: Option<&str>) {
+    let bytes = std::fs::read(path).expect("无法读取测试 PCM");
+    assert!(!bytes.is_empty() && bytes.len().is_multiple_of(4));
+    let samples: Vec<_> = bytes
+        .chunks_exact(4)
+        .map(|word| f32::from_le_bytes(word.try_into().unwrap()))
+        .collect();
+    let (tx, rx) = UiSender::channel();
+    let stream = Stream::start(tx, 0, 48000.).expect("无法启动离线听写");
+    let timeout = std::time::Duration::from_secs(10);
+    assert!(matches!(rx.recv_timeout(timeout), Ok(Event::Listening(0))));
+    let mut partial = false;
+    for packet in std::iter::repeat_n(&[0.; 960][..], 15)
+        .chain(samples.chunks(960))
+        .chain(std::iter::repeat_n(&[0.; 960][..], 150))
+    {
+        stream.push(packet);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        for event in rx.try_iter() {
+            match event {
+                Event::Speech(0, options, true) => {
+                    let raw = options.first().expect("离线听写没有最终结果");
+                    let transcript = crate::navigation::spoken_app_name(raw);
+                    assert!(partial, "没有收到实时转写");
+                    let Some(expected) = expected else {
+                        println!("{transcript}");
+                        return;
+                    };
+                    assert_eq!(
+                        transcript, expected,
+                        "离线听写与预期不符，候选为 {options:?}"
+                    );
+                    let plan = crate::task::Plan::local(&transcript).expect("无法解析听写指令");
+                    assert_eq!(
+                        crate::navigation::route(&transcript),
+                        crate::navigation::Route::Sequence
+                    );
+                    if raw.as_str() != transcript {
+                        println!("原始听写「{raw}」");
+                    }
+                    println!("中文指令「{transcript}」 → {}", plan.summary());
+                    return;
+                }
+                Event::Speech(0, _, false) => partial = true,
+                Event::SpeechError(0, error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+    }
+    panic!("离线听写没有结束");
 }
 #[cfg(test)]
 mod tests {

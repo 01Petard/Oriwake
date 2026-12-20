@@ -5,6 +5,11 @@ pub struct Session {
     pub busy: bool,
     history: VecDeque<(String, String)>,
     pending: String,
+    // Corrections and unfinished items survive history trimming so long
+    // conversations keep what the user changed and what is still open.
+    notes: VecDeque<String>,
+    // Follow-ups waiting for their turn, in arrival order.
+    queue: VecDeque<(String, String)>,
 }
 impl Session {
     pub fn begin(&mut self, text: String) -> (u64, Vec<(String, String)>) {
@@ -23,16 +28,87 @@ impl Session {
             return false;
         }
         self.busy = false;
-        self.history
-            .push_back((std::mem::take(&mut self.pending), answer.into()));
+        let request = std::mem::take(&mut self.pending);
+        self.push_history(request, answer.into());
+        true
+    }
+    fn push_history(&mut self, request: String, answer: String) {
+        if answer.contains("未完成") || answer.contains("已中断") || answer.contains("没有执行")
+        {
+            self.pin(format!("未完成：{request}"));
+        } else {
+            let open = format!("未完成：{request}");
+            if let Some(i) = self.notes.iter().position(|n| *n == open) {
+                self.notes.remove(i);
+            }
+        }
+        self.history.push_back((request, answer));
         while self.history.len() > 20 {
             self.history.pop_front();
         }
-        true
+    }
+    fn pin(&mut self, note: String) {
+        if note.trim().is_empty() || self.notes.contains(&note) {
+            return;
+        }
+        self.notes.push_back(note);
+        while self.notes.len() > 8 {
+            self.notes.pop_front();
+        }
+    }
+    // Record a completed desktop task so later turns can refer back to it.
+    pub fn remember(&mut self, request: &str, outcome: &str) {
+        self.push_history(request.into(), outcome.into());
+    }
+    // A correction replaces the running goal; keep it in the conversation
+    // context even after the old turns fall out of the window.
+    pub fn note_correction(&mut self, old: &str, utterance: &str) {
+        let old = old.trim();
+        if !old.is_empty() {
+            self.pin(format!("用户改口：原目标「{old}」；用户说「{utterance}」"));
+        }
+    }
+    pub fn enqueue(&mut self, shown: String, text: String) {
+        if self.queue.len() < 16 {
+            self.queue.push_back((shown, text));
+        }
+    }
+    pub fn next_queued(&mut self) -> Option<(String, String)> {
+        self.queue.pop_front()
+    }
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
+    pub fn has_queued(&self) -> bool {
+        !self.queue.is_empty()
+    }
+    pub fn clear_queue(&mut self) {
+        self.queue.clear();
+    }
+    pub fn recent(&self, count: usize) -> String {
+        let skip = self.history.len().saturating_sub(count);
+        let mut lines: Vec<String> = self
+            .history
+            .iter()
+            .skip(skip)
+            .map(|(q, a)| format!("用户：{q}\n结果：{a}"))
+            .collect();
+        if !self.notes.is_empty() {
+            lines.insert(
+                0,
+                format!(
+                    "重要记录（近期改口与未决事项，优先遵守）：{}",
+                    self.notes.iter().cloned().collect::<Vec<_>>().join("；")
+                ),
+            );
+        }
+        lines.join("\n")
     }
     pub fn reset(&mut self) {
         self.interrupt();
         self.history.clear();
+        self.notes.clear();
+        self.queue.clear();
     }
 }
 #[derive(Debug, PartialEq)]
@@ -74,6 +150,54 @@ mod tests {
         assert!(s.finish(b, "好"));
         assert!(!s.finish(b, "重复"));
         assert_eq!(s.begin("继续".into()).1, vec![("新".into(), "好".into())]);
+    }
+    #[test]
+    fn remembers_desktop_tasks_for_later_turns() {
+        let mut s = Session::default();
+        let (id, _) = s.begin("你好".into()).clone();
+        assert!(s.finish(id, "你好"));
+        s.remember("打开浏览器搜索今天的天气", "[桌面任务] 已搜索");
+        assert_eq!(s.begin("继续".into()).1.len(), 2);
+        assert!(s.recent(1).contains("今天的天气"));
+    }
+    #[test]
+    fn queue_runs_in_order_and_clears() {
+        let mut s = Session::default();
+        s.enqueue("然后打开计算器".into(), "打开计算器".into());
+        s.enqueue("顺便查天气".into(), "查天气".into());
+        assert_eq!(s.queued(), 2);
+        assert_eq!(
+            s.next_queued(),
+            Some(("然后打开计算器".into(), "打开计算器".into()))
+        );
+        assert_eq!(s.queued(), 1);
+        s.clear_queue();
+        assert!(!s.has_queued());
+        s.enqueue("一".into(), "一".into());
+        s.reset();
+        assert!(!s.has_queued());
+    }
+    #[test]
+    fn corrections_and_unfinished_survive_trimming() {
+        let mut s = Session::default();
+        for i in 0..24 {
+            s.remember(
+                &format!("任务{i}"),
+                if i == 2 {
+                    "[桌面任务] 未完成：找不到控件"
+                } else {
+                    "[桌面任务] 已完成"
+                },
+            );
+        }
+        s.note_correction("打开浏览器", "等等，改成打开计算器");
+        let ctx = s.recent(3);
+        assert!(ctx.contains("重要记录"), "{ctx}");
+        assert!(ctx.contains("任务2"), "{ctx}");
+        assert!(ctx.contains("改成打开计算器"), "{ctx}");
+        // A later successful run of the same request clears its open note.
+        s.remember("任务2", "[桌面任务] 已完成");
+        assert!(!s.recent(20).contains("未完成：任务2"));
     }
     #[test]
     fn reset_invalidates() {

@@ -20,6 +20,7 @@ use std::{
 mod controls;
 mod events;
 mod navigation;
+mod permissions;
 use events::UiSender;
 mod practice;
 mod video;
@@ -56,7 +57,8 @@ unsafe extern "C" {}
 unsafe extern "C" {}
 use objc2::rc::Allocated;
 enum Event {
-    Switch(u64, String, bool, navigation::Reply),
+    Resource(u64, navigation::Resource, navigation::Reply),
+    Switch(u64, String, bool, Option<String>, navigation::Reply),
     Practice(practice::Request),
     Test(u64, Result<String, String>),
     Models(u64, Result<Vec<String>, String>),
@@ -66,11 +68,15 @@ enum Event {
     Auth(u64, bool),
     Listening(u64),
     SpeechError(u64, String),
+    Proposal(u64, i32, crate::task::Plan),
     Reply(u64, Result<String, String>),
     Plan(u64, Result<crate::task::Plan, String>),
     Notice(u64, crate::task::Notice),
     Completed(u64, Result<String, String>),
     Delta(u64, String),
+    AgentLog(u64, String, String),
+    AgentCapture(u64, navigation::Reply),
+    Usage(u64, u64, u64),
     Hot,
     Escape,
 }
@@ -78,6 +84,7 @@ mod island;
 use island::Surface;
 mod catalog;
 mod settings;
+mod transcript;
 mod ui;
 use ui::*;
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
@@ -85,10 +92,12 @@ struct App {
     headless: bool,
     w: Obj,
     log: Obj,
+    transcript: RefCell<transcript::Transcript>,
     entry: Obj,
     status: Obj,
 
     settings: settings::Settings,
+    access: permissions::Access,
     overlay: Obj,
     session: Session,
     tx: UiSender,
@@ -122,13 +131,22 @@ struct App {
     listen_button: Obj,
     video_button: Obj,
     last_label: Option<(i32, String)>,
+    last_action: Option<String>,
+    last_search: Option<String>,
+    last_utterance: Option<(String, Instant)>,
+    unmatched_app: Option<String>,
     mic_on: bool,
     last_input: Instant,
     video_pending: bool,
+    task_video: bool,
+    agent_capture: Option<navigation::Reply>,
     marker: Option<Instant>,
     esc: Option<Instant>,
     speaker: Obj,
     query: Option<Instant>,
+    agent_steps: usize,
+    run_prompt: u64,
+    run_completion: u64,
 }
 unsafe extern "C-unwind" fn action(_: &AnyObject, _: Sel, sender: Obj) {
     let tag: isize = msg_send![sender, tag];
@@ -155,6 +173,11 @@ impl App {
     unsafe fn add(&self, who: &str, msg: &str) {
         self.fragment(&format!("{who}\n"), true);
         self.append(&format!("{msg}\n\n"));
+        self.transcript.borrow_mut().push(who, msg);
+    }
+    pub(super) unsafe fn clear_log(&mut self) {
+        let _: () = msg_send![self.log,setString:&*ns("")];
+        self.transcript.borrow_mut().clear();
     }
     unsafe fn append(&self, msg: &str) {
         self.fragment(msg, false)
@@ -218,6 +241,7 @@ impl App {
     }
     unsafe fn stop(&mut self) {
         self.pause();
+        self.session.clear_queue();
         self.last_label = None;
         self.vid += 1;
         self.video_pending = false;
@@ -225,39 +249,240 @@ impl App {
         self.video = None;
         set(self.status, "已停止 · 保留本次对话");
     }
-    unsafe fn submit(&mut self, s: String) {
-        let trimmed = s.trim();
+    // Classify an utterance against what is running and route it: noise is
+    // dropped, follow-ups queue behind the active task, corrections replace it.
+    unsafe fn route_input(&mut self, shown: String, from_queue: bool) {
+        let trimmed = shown.trim().to_owned();
         if trimmed.is_empty() {
             return;
         }
-        self.last_input = Instant::now();
-        self.start = self.last_input;
-        match trimmed.trim_end_matches(['。', '！']) {
-            "继续" | "继续操作" if self.suspended.is_some() => {
-                self.resume();
-                return;
+        use crate::intent::{self, Act};
+        let act = intent::classify(&trimmed);
+        let task_active = self.job.is_some();
+        let busy = task_active || self.suspended.is_some();
+        let replying = self.session.busy && !busy;
+        match act {
+            Act::Filler => {
+                set(
+                    self.status,
+                    if busy || replying {
+                        "已忽略 · 杂音，任务继续"
+                    } else {
+                        "已忽略 · 杂音"
+                    },
+                );
             }
-            "暂停" | "停一下" if self.job.is_some() || self.suspended.is_some() => {
-                self.takeover(false);
-                return;
+            Act::Ack if busy || replying => {
+                set(self.status, "已忽略 · 附和声，任务继续");
             }
-            _ => {}
+            Act::Ack => {
+                self.last_input = Instant::now();
+                if !from_queue {
+                    self.add("你", &trimmed);
+                }
+                self.local_answer(if intent::is_greeting(&trimmed) {
+                    "你好，我是 WaLi。可以直接让我打开应用、操作窗口，或者提问。"
+                } else {
+                    "好的。"
+                });
+            }
+            Act::Stop => self.stop(),
+            Act::Pause => {
+                if busy {
+                    if !from_queue {
+                        self.add("你", &trimmed);
+                    }
+                    self.takeover(false);
+                    set(self.status, "已暂停 · 说“继续”或点继续后重新定位");
+                } else if replying {
+                    self.cancel_request();
+                    set(self.status, "已停止回答 · 可以继续提问");
+                } else {
+                    set(self.status, "当前没有正在进行的任务");
+                }
+            }
+            Act::Resume => {
+                if self.suspended.is_some() {
+                    if !from_queue {
+                        self.add("你", &trimmed);
+                    }
+                    self.resume();
+                    return;
+                }
+                if !busy && !replying && self.session.has_queued() {
+                    return;
+                }
+                if busy || replying {
+                    set(self.status, "正在处理，请稍候或说“停止”");
+                    return;
+                }
+                if !from_queue {
+                    self.add("你", &trimmed);
+                }
+                self.local_answer("当前没有需要继续的任务。");
+            }
+            Act::Correction(rest) => {
+                if busy || replying {
+                    let old = self
+                        .job
+                        .as_ref()
+                        .and_then(|j| j.goal.clone())
+                        .or_else(|| self.suspended.as_ref().map(|(_, p)| p.summary()));
+                    if let Some(old) = old {
+                        self.session.note_correction(&old, &trimmed);
+                    }
+                    self.session.clear_queue();
+                    if !from_queue {
+                        self.add("你", &trimmed);
+                    }
+                    self.cancel_request();
+                    self.suspended = None;
+                    if rest.trim().is_empty() {
+                        set(self.status, "已停止 · 请告诉我应该怎么改");
+                        return;
+                    }
+                    self.add("改口", &format!("按新要求执行：{}", rest.trim()));
+                    set(self.status, "已改口 · 正在按新要求执行");
+                    return self.dispatch(&rest, false);
+                }
+                if rest.trim().is_empty() {
+                    if !from_queue {
+                        self.add("你", &trimmed);
+                    }
+                    return self.dispatch(&trimmed, false);
+                }
+                if !from_queue {
+                    self.add("你", &trimmed);
+                }
+                self.dispatch(&rest, false);
+            }
+            Act::Next(text) => {
+                if task_active {
+                    let cleaned = intent::strip_connector(&text);
+                    self.session.enqueue(trimmed.clone(), cleaned.clone());
+                    if !from_queue {
+                        self.add("你", &trimmed);
+                    }
+                    self.add(
+                        "队列",
+                        &format!(
+                            "已排入第 {} 项 · 当前任务完成后按顺序执行：{}",
+                            self.session.queued(),
+                            cleaned
+                        ),
+                    );
+                    set(
+                        self.status,
+                        &format!("已加入队列 · 还有 {} 项待执行", self.session.queued()),
+                    );
+                    return;
+                }
+                if !from_queue {
+                    self.add("你", &trimmed);
+                }
+                let cleaned = intent::strip_connector(&text);
+                self.dispatch(&cleaned, false);
+            }
+            Act::Task(_) | Act::Chat(_) => {
+                if task_active {
+                    self.session.enqueue(trimmed.clone(), trimmed.clone());
+                    if !from_queue {
+                        self.add("你", &trimmed);
+                    }
+                    self.add(
+                        "队列",
+                        &format!(
+                            "已排入第 {} 项 · 当前任务完成后按顺序执行",
+                            self.session.queued()
+                        ),
+                    );
+                    set(
+                        self.status,
+                        &format!("已加入队列 · 还有 {} 项待执行", self.session.queued()),
+                    );
+                    return;
+                }
+                if !from_queue {
+                    self.add("你", &trimmed);
+                }
+                self.dispatch(&trimmed, false);
+            }
+        }
+    }
+    unsafe fn submit(&mut self, s: String) {
+        self.route_input(s, false);
+    }
+    // Run the next queued follow-up once nothing is running, replying or paused.
+    unsafe fn advance_queue(&mut self) {
+        if self.job.is_some()
+            || self.suspended.is_some()
+            || self.session.busy
+            || self.streaming
+            || self.island.state == Surface::Config
+        {
+            return;
+        }
+        let Some((_, text)) = self.session.next_queued() else {
+            return;
+        };
+        if crate::intent::is_ignorable(&text) {
+            return;
+        }
+        self.add("队列", &format!("接着执行：{text}"));
+        set(self.status, "正在执行队列中的下一项…");
+        self.route_input(text, true);
+    }
+    unsafe fn dispatch(&mut self, s: &str, announce: bool) {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return;
         }
         self.cancel_request();
         if self.compact && (!self.mic_on || !self.settings.speak_enabled) {
             self.switch_surface(Surface::Chat)
         }
-        self.add("你", trimmed);
+        // A spoken sentence may arrive in two pieces. Join the second piece to
+        // the previous turn when the result is still one clear desktop request.
+        let combined = self.last_utterance.as_ref().and_then(|(prev, at)| {
+            (at.elapsed().as_secs() < 40 && crate::navigation::continues(prev, trimmed))
+                .then(|| format!("{prev}{trimmed}"))
+        });
+        let usable = combined.filter(|text| {
+            !matches!(
+                crate::navigation::route(text),
+                crate::navigation::Route::Other
+            ) || crate::research::digest_intent(text).is_some()
+                || crate::agent::wants_action(text)
+        });
+        self.last_utterance = Some((
+            usable.clone().unwrap_or_else(|| trimmed.to_owned()),
+            Instant::now(),
+        ));
+        self.last_input = Instant::now();
+        self.start = self.last_input;
+        if announce {
+            self.add("你", trimmed);
+        }
+        let spoken = usable.as_deref().unwrap_or(trimmed);
         let (goal, plan) = if let Some(g) = ["任务：", "任务:", "任务 "]
             .iter()
-            .find_map(|k| trimmed.strip_prefix(k))
+            .find_map(|k| spoken.strip_prefix(k))
         {
             (g.trim_start_matches([' ', ':', '：']), true)
         } else {
-            (trimmed, false)
+            (spoken, false)
         };
         if goal.is_empty() {
             return set(self.status, "请先输入桌面任务");
+        }
+        if !self.demo.active
+            && crate::research::digest_intent(goal).is_some()
+            && !goal
+                .trim_end_matches(['。', '！', '!'])
+                .ends_with(['吗', '？', '?'])
+            && !goal.contains("有没有")
+        {
+            return self.start_agent(goal);
         }
         if matches!(
             goal.trim_end_matches('。'),
@@ -269,6 +494,38 @@ impl App {
                 return self.literal(crate::task::Op::Press, label);
             }
             return set(self.status, "请先定位按钮，或输入明确的按钮名");
+        }
+        if !self.demo.active && goal.trim_end_matches(['。', '！']) == "重新规划" {
+            if let Some(name) = self.unmatched_app.take() {
+                return self.retry_open(name);
+            }
+            return self.local_answer("没有待重新规划的应用启动请求。");
+        }
+        if !self.demo.active
+            && matches!(
+                goal.trim_end_matches('。'),
+                "电脑权限" | "权限设置" | "打开电脑权限" | "开启电脑控制"
+            )
+        {
+            return self.show_access(None);
+        }
+        if !self.demo.active {
+            for prefix in ["看屏操作", "看图操作", "看屏执行", "帮我看屏"] {
+                if let Some(task) = goal.strip_prefix(prefix) {
+                    return self.offer_assist(
+                        task.trim_start_matches([' ', ':', '：', '，', ',']),
+                        prefix == "看图操作",
+                    );
+                }
+            }
+        }
+        if !self.demo.active
+            && let Some(key) = controls::pilot::shortcut(goal)
+        {
+            return self.literal(crate::task::Op::Shortcut, key);
+        }
+        if !self.demo.active && crate::document::requested(goal) {
+            return self.new_document(goal);
         }
         if self.local_route(goal) {
             return;
@@ -289,26 +546,109 @@ impl App {
             {
                 self.desktop(goal, plan)
             }
+            _ if crate::agent::wants_action(goal) => self.desktop(goal, true),
             _ => {
-                let (id, h) = self.session.begin(s.clone());
+                // Keep desktop results local, out of the network chat history.
+                if crate::agent::asks_result(goal) {
+                    let answer = self
+                        .last_action
+                        .as_deref()
+                        .unwrap_or("当前对话还没有可核实的桌面任务结果。")
+                        .to_owned();
+                    return self.local_answer(&answer);
+                }
+                if let Some(answer) = crate::agent::introduction(goal) {
+                    return self.local_answer(answer);
+                }
+                let (id, mut h) = self.session.begin(trimmed.to_owned());
+                let tasks = self.session.recent(9);
+                if !tasks.is_empty() {
+                    h.push((
+                        "最近的桌面任务记录（系统提供，用于回答指代与是否完成）".into(),
+                        tasks,
+                    ));
+                }
+                let pid = self.pid;
                 let p = self.profile.clone();
                 let tx = self.tx.clone();
+                let prompt = trimmed.to_owned();
+                {
+                    let model = self.profile.model.clone();
+                    self.transcript.borrow_mut().start_busy(&model);
+                }
                 set(self.status, "正在回答…");
                 self.http = Some(crate::model::spawn(async move {
                     let result = p
-                        .stream(h, s, |delta| {
+                        .stream(h, prompt, |delta| {
                             let _ = tx.send(Event::Delta(id, delta));
                         })
                         .await;
-                    let _ = tx.send(Event::Reply(id, result));
+                    let _ = tx.send(match result {
+                        Ok((chat, usage)) => {
+                            let _ = tx.send(Event::Usage(id, usage.prompt, usage.completion));
+                            match chat {
+                                crate::model::Chat::Proposal(plan) => {
+                                    Event::Proposal(id, pid, plan)
+                                }
+                                crate::model::Chat::Answer(text) => Event::Reply(id, Ok(text)),
+                            }
+                        }
+                        Err(e) => Event::Reply(id, Err(e)),
+                    });
                 }));
             }
         }
     }
+    // Attach usage, model and elapsed time to the answer that just finished
+    // and refresh the session summary line.
+    unsafe fn finish_turn(&mut self) {
+        if self.demo.active {
+            self.transcript.borrow_mut().stop_busy();
+            return;
+        }
+        let prompt = std::mem::take(&mut self.run_prompt);
+        let completion = std::mem::take(&mut self.run_completion);
+        let secs = self.start.elapsed().as_secs_f64();
+        let model = self.profile.model.clone();
+        self.transcript
+            .borrow_mut()
+            .finish_answer(&model, prompt, completion, secs);
+    }
+    unsafe fn local_answer(&mut self, answer: &str) {
+        self.add("WaLi", answer);
+        if self.settings.speak_enabled {
+            self.playback.feed(answer, true)
+        }
+        set(self.status, "已回答 · 可以继续追问");
+    }
+    unsafe fn toggle_activity(&mut self, tag: isize) {
+        if tag >= 0 {
+            self.transcript.borrow_mut().toggle(tag as usize);
+        }
+    }
+    unsafe fn copy_answer(&mut self, tag: isize) {
+        if tag >= 0 {
+            self.transcript.borrow_mut().copy_answer(tag as usize);
+        }
+    }
+    unsafe fn reset_copy(&mut self, tag: isize) {
+        if tag >= 0 {
+            self.transcript.borrow_mut().reset_copy(tag as usize);
+        }
+    }
     unsafe fn handle(&mut self, tag: isize) {
         match tag {
-            1 | 13 => {
+            1 | 13 | 37 => {
                 let mut s = text(self.entry);
+                if tag == 37 {
+                    if s.trim().is_empty() {
+                        return set(
+                            self.status,
+                            "请在输入框描述目标，再点看屏协作。也可以说“看屏操作”加目标",
+                        );
+                    }
+                    s = format!("看屏操作：{s}");
+                }
                 if tag == 13 {
                     if s.trim().is_empty() {
                         set(self.status, "例如：勾选 自动保存，然后定位 完成");
@@ -324,6 +664,7 @@ impl App {
                 set(self.entry, "");
                 self.submit(s)
             }
+            30..=38 => self.access_action(tag),
             17 => {
                 if self.suspended.is_some() {
                     self.resume()
@@ -348,6 +689,9 @@ impl App {
                 self.switch_surface(Surface::Config);
             }
             4 => {
+                if !self.mic_on && permissions::mic_denied() {
+                    return self.show_access(Some(permissions::Pending::Mic));
+                }
                 if self.resume_voice.is_some() {
                     self.cancel_request();
                     if self.mic_on {
@@ -376,11 +720,18 @@ impl App {
                 }
             }
             5 => {
+                if self.video.is_none() && !self.video_pending && !video::allowed() {
+                    return self.show_access(Some(permissions::Pending::Video));
+                }
                 if self.demo.active {
                     return set(self.status, "请先退出练习，再开启屏幕感知");
                 }
                 if self.restart_after_read {
                     self.resume_mic();
+                }
+                if self.task_video {
+                    self.cancel_request();
+                    return set(self.status, "已停止看屏协作");
                 }
                 self.vid += 1;
                 self.cancel_request();
@@ -394,16 +745,20 @@ impl App {
                     set(self.status, "已停止感知")
                 }
             }
-            6..=8 | 18..=25 | 100..=103 => self.configure(tag),
+            6..=8 | 18..=25 | 40 | 41 | 100..=103 => self.configure(tag),
             9 => {
                 self.stop();
                 self.session.reset();
+                self.last_action = None;
+                self.last_search = None;
+                self.last_utterance = None;
+                self.unmatched_app = None;
                 self.last_label = None;
-                let _: () = msg_send![self.log,setString:&*ns("")];
+                self.clear_log();
                 set(self.entry, "");
                 set(self.status, "新对话")
             }
-            10 => self.confirm_step(),
+            10 => {}
             11 => {
                 self.stop();
                 let app: Obj = msg_send![class!(NSApplication), sharedApplication];
@@ -417,9 +772,18 @@ impl App {
         }
     }
     unsafe fn tick(&mut self) {
+        self.transcript
+            .borrow_mut()
+            .tick_busy(self.start.elapsed().as_secs_f64());
         if self.island.state == Surface::Config {
-            self.settings.sync_fields()
+            self.settings.sync_fields();
+            if self.settings.showing_auth()
+                && let Some(s) = self.access.probe()
+            {
+                self.settings.apply_access(&s);
+            }
         }
+        self.access.refresh();
         let pid = active();
         self.check_switch(pid);
         if self.switching.is_none()
@@ -429,7 +793,10 @@ impl App {
         {
             self.pid = pid;
             self.last_label = None;
-            if (self.job.is_some() || self.suspended.is_some()) && !self.demo.active {
+            if (self.job.is_some() || self.suspended.is_some())
+                && !self.demo.active
+                && !self.job.as_ref().is_some_and(|j| j.agent)
+            {
                 self.cancel_request();
                 set(self.status, "已切换应用，取消桌面任务")
             } else if !self.demo.active {
@@ -438,24 +805,53 @@ impl App {
         }
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                Event::Switch(id, name, launch, reply)
+                Event::Resource(id, resource, reply)
                     if id == self.session.revision && self.job.is_some() =>
                 {
-                    if let Err(e) = self.switch(&name, launch, reply.clone()) {
+                    if let Err(e) = self.open_resource(resource, reply.clone()) {
+                        let _ = reply.send(Err(e.into()));
+                    }
+                }
+                Event::Switch(id, name, launch, baidu_query, reply)
+                    if id == self.session.revision && self.job.is_some() =>
+                {
+                    if let Err(e) =
+                        self.switch(&name, launch, baidu_query.as_deref(), reply.clone())
+                    {
                         let _ = reply.send(Err(e.into()));
                     }
                 }
                 Event::Practice(r) => self.demo.respond(r),
                 Event::Plan(id, result) if id == self.session.revision => match result {
-                    Ok(p) => self.start_plan(p),
+                    Ok(p) => self.review_plan(p),
                     Err(e) => self.complete(Err(e)),
                 },
+                Event::AgentLog(id, kind, detail)
+                    if id == self.session.revision && self.job.is_some() =>
+                {
+                    if kind == "智能体 · 调用"
+                        && let Some(query) = crate::research::logged_query(&detail)
+                    {
+                        self.last_search = Some(query);
+                    }
+                    self.add(&kind, &detail);
+                    let busy = workflow::agent_activity(&kind, &detail, &mut self.agent_steps);
+                    set(self.status, &busy);
+                }
                 Event::Notice(id, n) if id == self.session.revision => self.notice(n),
+                Event::AgentCapture(id, reply) if id == self.session.revision => {
+                    self.agent_capture(reply)
+                }
+                Event::Usage(id, prompt, completion) if id == self.session.revision => {
+                    self.run_prompt = prompt;
+                    self.run_completion = completion;
+                }
                 Event::Completed(id, r) if id == self.session.revision => self.complete(r),
                 Event::Delta(id, d) if self.session.busy && id == self.session.revision => {
                     if !self.streaming {
                         self.fragment("WaLi\n", true);
                         self.streaming = true;
+                        self.transcript.borrow_mut().begin_assistant();
                         set(
                             self.status,
                             &format!(
@@ -465,6 +861,7 @@ impl App {
                         )
                     }
                     self.append(&d);
+                    self.transcript.borrow_mut().stream(&d);
                     if self.settings.speak_enabled {
                         self.playback.feed(&d, false);
                     }
@@ -479,17 +876,29 @@ impl App {
                 }
                 Event::Hot => {
                     let _: () = msg_send![self.w,makeKeyAndOrderFront:NIL];
+                    let app: Obj = msg_send![class!(NSApplication), sharedApplication];
+                    let _: () = msg_send![app,activateIgnoringOtherApps:Bool::YES];
                 }
                 Event::Video(id, result) => match result {
                     Ok(handle) if id == self.vid => {
                         self.video_pending = false;
                         self.video = Some(video::accept(handle));
-                        set(self.status, "感知已开启 · 仅本地处理")
+                        set(self.status, "感知已开启 · 仅本地处理");
+                        if let Some(reply) = self.agent_capture.take() {
+                            let _ = reply.send(Ok(std::process::id() as i32));
+                        }
+                        if self.access.waiting_video {
+                            self.access.waiting_video = false;
+                            self.continue_access()
+                        }
                     }
                     Ok(handle) => drop(video::Stream(Retained::from_raw(handle as Obj).unwrap())),
                     Err(e) if id == self.vid => {
                         self.video_pending = false;
                         video::stop();
+                        if let Some(reply) = self.agent_capture.take() {
+                            let _ = reply.send(Err(e.into()));
+                        }
                         set(self.status, e)
                     }
                     _ => {}
@@ -507,7 +916,8 @@ impl App {
                     }
                 }
                 Event::Auth(id, false) if id == self.mic => {
-                    self.speech_failure("请在隐私与安全性中允许麦克风")
+                    self.speech_failure("请在隐私与安全性中允许麦克风");
+                    self.show_access(Some(permissions::Pending::Mic))
                 }
                 Event::Listening(id) if id == self.mic => self.listening(),
                 Event::StoppedDraft(id, words) if id == self.mic && !self.mic_on => {
@@ -525,6 +935,28 @@ impl App {
                                 set(self.status, "未听清 · 已保留草稿，请重说");
                             }
                             self.resume_mic();
+                        }
+                        continue;
+                    }
+                    if voice::speech_fragment(&s) {
+                        if done {
+                            self.discard_fragment();
+                        }
+                        continue;
+                    }
+                    // Filler and backchannels never interrupt a task, start a
+                    // reply, or reach the model.
+                    if crate::intent::is_ignorable(&s) {
+                        if done {
+                            let status = if self.job.is_some()
+                                || self.suspended.is_some()
+                                || self.session.busy
+                            {
+                                "已忽略 · 杂音，任务继续"
+                            } else {
+                                "已忽略 · 杂音"
+                            };
+                            self.discard_noise(status);
                         }
                         continue;
                     }
@@ -552,6 +984,17 @@ impl App {
                 }
                 Event::Models(id, r) => self.settings.loaded(id, r),
                 Event::Test(id, r) => self.settings.finish(id, r),
+                Event::Proposal(id, pid, plan)
+                    if self.session.revision == id && self.session.busy =>
+                {
+                    self.cancel_request();
+                    if self.pid != pid && !plan.starts_with_switch() {
+                        self.local_answer("目标应用已变化，请在目标窗口重新提出操作。");
+                        continue;
+                    }
+                    self.begin_job();
+                    self.review_plan(plan);
+                }
                 Event::Reply(id, r) if self.session.revision == id => match r {
                     Ok(s) => {
                         if self.session.finish(id, &s) {
@@ -561,10 +1004,12 @@ impl App {
                             }
                             if self.streaming {
                                 self.append("\n\n");
-                                self.streaming = false
+                                self.streaming = false;
+                                self.transcript.borrow_mut().finish_stream();
                             } else {
                                 self.add("WaLi", &s)
                             }
+                            self.finish_turn();
                             set(self.status, "已回答 · 可以继续追问");
                         }
                     }
@@ -625,6 +1070,8 @@ impl App {
             }
         }
         self.meter_tick();
+        self.track_position();
+        self.advance_queue();
         if self
             .refreshed
             .is_some_and(|t| t.elapsed().as_millis() < 150)
@@ -638,16 +1085,47 @@ impl App {
 pub fn run() {
     unsafe {
         objc2::rc::autoreleasepool(|_| {
+            if std::env::args().nth(1).as_deref() == Some("--ax-dump") {
+                let pid: i32 = std::env::args().nth(2).expect("pid").parse().expect("pid");
+                let limit: usize = std::env::args()
+                    .nth(3)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(3000);
+                let needle = std::env::args().nth(4).unwrap_or_default();
+                let out = std::env::args().nth(5);
+                return controls::dump_tree(pid, limit, &needle, out.as_deref());
+            }
             if std::env::args().nth(1).as_deref() == Some("--input-check") {
                 return voice::input::diagnostic();
+            }
+            if std::env::args().nth(1).as_deref() == Some("--speech-transcribe") {
+                return voice::check_command(
+                    &std::env::args().nth(2).expect("48 kHz mono f32le"),
+                    None,
+                );
+            }
+            if std::env::args().nth(1).as_deref() == Some("--speech-command-check") {
+                let mut args = std::env::args().skip(2);
+                let path = args.next().expect("48 kHz mono f32le");
+                let expected = args.next().expect("预期中文指令");
+                return voice::check_command(&path, Some(&expected));
+            }
+            if std::env::args().any(|s| s == "--vision-bench") {
+                return vision_bench::bench();
             }
             let app: Obj = msg_send![class!(NSApplication), sharedApplication];
             let _: Bool = msg_send![app,setActivationPolicy:0isize];
             menus(app);
             video::register();
             let mut a = ui::build();
-            if std::env::args().nth(1).as_deref() == Some("--check-open-waliapi") {
-                return navigation::check_open(&mut a);
+            if let Some(
+                kind @ ("--check-open-waliapi" | "--check-open-chrome" | "--check-open-browser"),
+            ) = std::env::args().nth(1).as_deref()
+            {
+                return navigation::check_open(&mut a, kind);
+            }
+            if std::env::args().nth(1).as_deref() == Some("--check-document") {
+                return navigation::check_document(&mut a);
             }
             if std::env::args().nth(1).as_deref() == Some("--speech-check") {
                 return voice::check_fixture(
@@ -659,9 +1137,6 @@ pub fn run() {
                 return a.preview_surfaces(&std::env::args().nth(2).expect("folder"));
             }
             a.headless = std::env::args().any(|s| s == "--bench" || s == "--smoke");
-            if std::env::args().any(|s| s == "--vision-bench") {
-                return vision_bench::bench();
-            }
             if std::env::args().any(|s| s == "--bench") {
                 return events::bench(a);
             }
@@ -681,20 +1156,15 @@ pub fn run() {
                 a.demo.active = true;
                 a.submit("勾选 自动保存，然后点击 预览，然后等待 预览完成".into());
                 let start = Instant::now();
-                let mut confirmations = 0;
                 while a.job.is_some() && start.elapsed().as_secs() < 4 {
                     a.tick();
                     let enabled: Bool = msg_send![a.confirm, isEnabled];
-                    if enabled.as_bool() {
-                        a.confirm_step();
-                        confirmations += 1;
-                    }
+                    assert!(!enabled.as_bool(), "actions must never wait for a click");
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                assert_eq!(confirmations, 2);
                 assert_eq!(text(a.demo.result), "预览完成");
                 assert!(text(a.status).contains("已处理 3 步"));
-                println!("3-step practice verified");
+                println!("3-step practice verified without confirmations");
                 a.submit("切换到 Safari，然后点击 预览".into());
                 assert!(a.job.is_none() && a.switching.is_none());
                 assert!(text(a.status).contains("退出练习"));
@@ -707,18 +1177,15 @@ pub fn run() {
                 assert_eq!(a.last_label.as_ref().map(|x| x.1.as_str()), Some("预览"));
                 a.submit("点击它".into());
                 let start = Instant::now();
-                while start.elapsed().as_secs() < 2 {
+                while a.job.is_some() && start.elapsed().as_secs() < 2 {
                     a.tick();
-                    let enabled: Bool = msg_send![a.confirm, isEnabled];
-                    if enabled.as_bool() {
-                        break;
-                    }
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
-                assert!(text(a.status).contains("点击「预览」"));
+                assert_eq!(text(a.demo.result), "预览完成");
+                assert!(text(a.status).contains("已处理 1 步"));
                 a.stop();
                 assert!(a.last_label.is_none());
-                println!("follow-up confirmation and isolated practice verified");
+                println!("follow-up press and isolated practice verified");
                 let old = a.session.begin("上一轮".into()).0;
                 a.tx.send(Event::Speech(a.mic, vec!["定位 预览".into()], false))
                     .unwrap();
@@ -764,6 +1231,13 @@ pub fn run() {
                 println!("speech errors preserve drafts and reject stale finals");
 
                 a.submit("等待 不存在".into());
+                let speech_id = a.mic;
+                a.tx.send(Event::Speech(speech_id, vec!["五".into()], true))
+                    .unwrap();
+                a.tick();
+                assert!(a.job.is_some() && a.utterance.is_none() && text(a.entry).is_empty());
+                assert!(!a.session.busy);
+                println!("isolated numeric speech leaves the current task running");
                 a.moving(8., 0.);
                 assert!(a.suspended.is_some() && a.job.is_none());
                 a.handle(17);
@@ -772,28 +1246,34 @@ pub fn run() {
                 a.tick();
                 assert!(a.job.is_none() && a.suspended.is_none());
                 println!("takeover, resume, stop verified");
+                a.submit("等待 不存在".into());
+                a.tx.send(Event::Speech(a.mic, vec!["嗯".into()], true))
+                    .unwrap();
+                a.tick();
+                assert!(a.job.is_some() && !a.session.busy);
+                a.submit("好的".into());
+                assert!(a.job.is_some() && a.session.queued() == 0);
+                a.submit("然后定位 预览".into());
+                assert!(a.job.is_some() && a.session.queued() == 1);
+                a.submit("停止".into());
+                assert!(a.job.is_none() && a.session.queued() == 0);
+                println!("noise ignored and follow-ups queued in order");
                 a.demo.active = true;
+                set(a.demo.result, "");
                 a.submit("取消勾选 自动保存，然后点击 预览".into());
                 let start = Instant::now();
-                while start.elapsed().as_secs() < 2 {
+                while a.job.is_some() && start.elapsed().as_secs() < 2 {
                     a.tick();
                     let enabled: Bool = msg_send![a.confirm, isEnabled];
-                    if enabled.as_bool() {
-                        break;
-                    }
+                    assert!(!enabled.as_bool());
                     std::thread::sleep(std::time::Duration::from_millis(3));
                 }
-                let enabled: Bool = msg_send![a.confirm, isEnabled];
-                assert!(enabled.as_bool());
-                a.handle(17);
-                a.confirm_step();
-                a.tick();
                 let checked: isize = msg_send![a.demo.check, state];
-                assert_eq!(checked, 1);
-                assert!(a.suspended.is_some());
+                assert_eq!(checked, 0);
+                assert_eq!(text(a.demo.result), "预览完成");
                 a.stop();
                 a.demo.active = false;
-                println!("stale confirmation blocked");
+                println!("unchecked practice executed straight through");
                 a.demo.active = false;
                 a.handle(6);
                 a.add("测试", "初始化");
@@ -811,6 +1291,9 @@ pub fn run() {
             let _: Obj = msg_send![class!(NSTimer),scheduledTimerWithTimeInterval:0.025f64,repeats:Bool::YES,block:&*timer];
             // Global mouse events contain no keyboard text. Do not enqueue high-frequency motion.
             let mouse = RcBlock::new(move |e: Obj| {
+                if controls::own_event(e) {
+                    return;
+                }
                 let kind: usize = msg_send![e, type];
                 dispatch(|a| {
                     if kind == 5 {
@@ -828,6 +1311,9 @@ pub fn run() {
                 (1 << 1) | (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 22) | (1 << 25);
             let _: Obj = msg_send![class!(NSEvent),addGlobalMonitorForEventsMatchingMask:mask,handler:&*mouse];
             let global = RcBlock::new(move |e: Obj| {
+                if controls::own_event(e) {
+                    return;
+                }
                 let code: u16 = msg_send![e, keyCode];
                 let flags: usize = msg_send![e, modifierFlags];
                 if code != 49 || flags & 0x60000 != 0x60000 {
@@ -873,7 +1359,13 @@ pub fn run() {
                     }
                     return NIL;
                 }
-                dispatch(|a| a.takeover(false));
+                dispatch(|a| {
+                    let responder: Obj = msg_send![a.w, firstResponder];
+                    if matches!(code, 36 | 49 | 76) && responder == a.confirm {
+                        return;
+                    }
+                    a.takeover(false);
+                });
                 e
             });
             let _: Obj = msg_send![class!(NSEvent),addLocalMonitorForEventsMatchingMask:1024usize,handler:&*local];

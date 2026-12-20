@@ -1,6 +1,7 @@
 pub(super) mod input;
 mod offline;
 use super::*;
+pub(super) use offline::check_command;
 
 unsafe fn microphone(tx: UiSender, id: u64) {
     let grant = RcBlock::new(move |allowed: Bool| {
@@ -186,7 +187,12 @@ pub unsafe fn listen(tx: UiSender, id: u64, duplex: bool) -> Result<Listener, &'
             return Err("请切换至内建麦克风，当前格式不可用");
         }
         (
-            Destination::Offline(offline::Stream::start(tx, id, rate)?),
+            Destination::Offline(offline::Stream::start_with_mode(
+                tx,
+                id,
+                rate,
+                msg_send![defaults(),integerForKey:&*ns("asrMode")],
+            )?),
             None,
         )
     } else {
@@ -286,20 +292,14 @@ pub(super) struct Draft {
     pub changed: Instant,
     pub inline: bool,
 }
-fn spoken_command(s: &str) -> String {
-    // A small Mandarin speech model often spells 瓦力 as 瓦砾.
-    // Only apply the alias to an explicit, complete launch command.
-    for verb in ["打开", "帮我打开", "请打开", "请帮我打开", "启动"] {
-        if let Some(label) = s.strip_prefix(verb)
-            && matches!(
-                label.trim(),
-                "瓦砾" | "瓦砾接口" | "瓦力" | "瓦力接口" | "瓦力API"
-            )
-        {
-            return format!("{verb} WaLiAPI");
-        }
-    }
-    s.to_owned()
+pub(super) fn speech_fragment(s: &str) -> bool {
+    let words = s.trim_matches(|c: char| c.is_whitespace() || "，。！？、…,.!?".contains(c));
+    words.is_empty()
+        || words.chars().all(|c| "嗯呃啊哦唔欸".contains(c))
+        || (words.chars().count() <= 3
+            && words
+                .chars()
+                .all(|c| c.is_ascii_digit() || "零〇一二两三四五六七八九十".contains(c)))
 }
 impl App {
     pub(super) unsafe fn input_tick(&mut self) {
@@ -387,6 +387,14 @@ impl App {
         }
     }
     pub(super) unsafe fn commit_transcript(&mut self) {
+        if self
+            .utterance
+            .as_ref()
+            .is_some_and(|d| speech_fragment(&d.text))
+        {
+            self.discard_fragment();
+            return;
+        }
         let Some(draft) = self.utterance.take() else {
             return;
         };
@@ -402,8 +410,46 @@ impl App {
             v.last_audio = None;
             v.hint = "";
         }
-        self.submit(spoken_command(&draft.text));
+        self.submit(draft.text);
         self.resume_mic();
+    }
+
+    pub(super) unsafe fn discard_fragment(&mut self) {
+        if let Some(draft) = self.utterance.take()
+            && draft.inline
+            && text(self.entry) == draft.text
+        {
+            self.write_preview("");
+        }
+        if let Some(v) = &mut self.voice {
+            v.last_audio = None;
+            v.hint = "";
+        }
+        self.final_utterance = false;
+        self.resume_mic();
+        if self.job.is_none() && !self.session.busy && self.suspended.is_none() {
+            set(self.status, "未听到完整指令 · 请继续说");
+        }
+    }
+
+    // Filler/backchannel recognized as final: drop any draft without
+    // submitting, keep the task running, and keep listening.
+    pub(super) unsafe fn discard_noise(&mut self, status: &str) {
+        if let Some(draft) = self.utterance.take()
+            && draft.inline
+            && text(self.entry) == draft.text
+        {
+            self.write_preview("");
+        }
+        if let Some(v) = &mut self.voice {
+            v.last_audio = None;
+            v.hint = "";
+        }
+        self.final_utterance = false;
+        set(self.status, status);
+        if self.mic_on {
+            self.resume_mic();
+        }
     }
 
     pub(super) unsafe fn resolve_speech(&self, options: &[String]) -> String {
@@ -420,11 +466,11 @@ impl App {
                 targets.push(label.clone());
             }
         }
-        choose(
+        let transcript = choose(
             options,
             &targets.iter().map(String::as_str).collect::<Vec<_>>(),
-        )
-        .to_owned()
+        );
+        crate::navigation::spoken_app_name(transcript).into_owned()
     }
 
     pub(super) unsafe fn speech_failure(&mut self, reason: &str) {
@@ -660,21 +706,16 @@ pub(super) unsafe fn check_fixture(a: &mut App, path: &str) {
                 _ => {}
             }
         }
-        let mut confirmed = false;
         while a.job.is_some() && begin.elapsed().as_secs() < 6 {
             a.tick();
             let enabled: Bool = msg_send![a.confirm, isEnabled];
-            if enabled.as_bool() {
-                assert!(!confirmed && text(a.demo.result).is_empty());
-                assert!(text(a.status).contains("点击「预览」"));
-                a.confirm_step();
-                confirmed = true;
-            }
+            assert!(!enabled.as_bool(), "actions must never wait for a click");
             std::thread::sleep(Duration::from_millis(3))
         }
-        assert!(confirmed && a.job.is_none());
+        assert!(a.job.is_none());
+        assert!(text(a.status).contains("点击「预览」"));
         assert_eq!(text(a.demo.result), "预览完成");
-        println!("turn {turn}: synthetic PCM -> 点击预览 -> practice confirmation -> 预览完成");
+        println!("turn {turn}: synthetic PCM -> 点击预览 -> executed directly -> 预览完成");
         a.stop();
     }
     stream.id = a.mic;
@@ -696,8 +737,8 @@ pub(super) unsafe fn check_fixture(a: &mut App, path: &str) {
 }
 
 // The only allowed final command in this opt-in integration test is the app
-// named by --check-open-waliapi. No other transcript reaches submit().
-pub(super) unsafe fn check_spoken_open(a: &mut App, path: &str) {
+// chosen by the fixed test flag. No other transcript reaches submit().
+pub(super) unsafe fn check_spoken_open(a: &mut App, path: &str, expected: &str) {
     use std::time::Duration;
     let bytes = std::fs::read(path).unwrap();
     let samples = bytes
@@ -723,7 +764,18 @@ pub(super) unsafe fn check_spoken_open(a: &mut App, path: &str) {
         while let Ok(event) = rx.try_recv() {
             if let Event::Speech(id, words, finalized) = event {
                 if finalized {
-                    assert_eq!(spoken_command(&a.resolve_speech(&words)), "打开 WaLiAPI");
+                    let transcript = a.resolve_speech(&words);
+                    let plan = crate::task::Plan::local(&transcript).unwrap();
+                    assert_eq!(plan.last().op, crate::task::Op::Open);
+                    assert_eq!(
+                        crate::navigation::app_query(&plan.last().label).as_deref(),
+                        Some(expected)
+                    );
+                    assert!(matches!(
+                        crate::navigation::route(&transcript),
+                        crate::navigation::Route::Sequence
+                    ));
+                    assert_eq!(plan.summary(), plan.last().describe());
                 }
                 a.tx.send(Event::Speech(id, words, finalized)).unwrap();
                 a.tick();
@@ -740,21 +792,19 @@ pub(super) unsafe fn check_spoken_open(a: &mut App, path: &str) {
         }
     }
     assert!(visible && done);
-    println!("48 kHz synthetic 打开瓦力: inline partial visible, local launch routed");
+    println!("48 kHz synthetic {expected}: inline partial visible, local launch routed");
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn spoken_name_only_in_commands() {
-        assert_eq!(spoken_command("打开瓦砾"), "打开 WaLiAPI");
-        for s in [
-            "不要打开瓦砾",
-            "瓦砾",
-            "打开瓦砾是什么意思",
-            "打开瓦砾然后等待",
-        ] {
-            assert_eq!(spoken_command(s), s);
+    fn noise_fragments_stay_out_of_auto_submit() {
+        for fragment in ["  五。", "5", "嗯嗯", "啊！", "一二三"] {
+            assert!(speech_fragment(fragment));
+        }
+        for complete in ["好", "五点提醒我", "打开谷歌浏览器使用百度搜索", "你好"]
+        {
+            assert!(!speech_fragment(complete));
         }
     }
     #[test]

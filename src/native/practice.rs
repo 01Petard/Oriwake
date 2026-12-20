@@ -117,7 +117,7 @@ impl App {
         self.last_label = None;
         self.demo.active = show;
         let _: () =
-            msg_send![self.island.scroll,setFrame:rect(18.,153.,500.,if show{166.}else{248.})];
+            msg_send![self.island.scroll,setFrame:rect(18.,150.,500.,if show{144.}else{226.})];
         self.refresh_surface();
         let p = &self.demo;
         if show {

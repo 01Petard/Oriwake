@@ -1,7 +1,15 @@
 use super::*;
-use crate::navigation::{Route, app_key, app_query, route};
+use crate::navigation::{
+    AppRank, DEFAULT_BROWSER, Route, app_key, app_query, known_bundle, rank_app, route, select_app,
+};
+use std::collections::HashSet;
 use std::path::PathBuf;
 pub(super) type Reply = Sender<Result<i32, String>>;
+pub(super) enum Resource {
+    Document(PathBuf),
+    Folder(PathBuf),
+    Web(String),
+}
 pub(super) struct Switch {
     pub pid: i32,
     pending: Option<Receiver<i32>>,
@@ -20,40 +28,134 @@ pub(super) unsafe fn running_name(pid: i32) -> Option<String> {
     (!name.is_null()).then(|| (*name).to_string())
 }
 
-fn installed(name: &str) -> Result<PathBuf, &'static str> {
-    let key = app_query(name).ok_or("请输入应用名称，不支持路径或网址")?;
+unsafe fn bundle_rank(
+    path: &std::path::Path,
+    key: &str,
+    literal: &str,
+    running_name: &str,
+) -> Option<AppRank> {
+    let file = path.to_str()?;
+    let bundle: Obj = msg_send![class!(NSBundle),bundleWithPath:&*ns(file)];
+    if bundle.is_null() {
+        return None;
+    }
+    let string = |value: Obj| {
+        if value.is_null() {
+            return String::new();
+        }
+        let valid: Bool = msg_send![value,isKindOfClass:class!(NSString)];
+        if valid.as_bool() {
+            (*(value as *const NSString)).to_string()
+        } else {
+            String::new()
+        }
+    };
+    let value = |key: &str| {
+        let value: Obj = msg_send![bundle,objectForInfoDictionaryKey:&*ns(key)];
+        string(value)
+    };
+    let id = value("CFBundleIdentifier");
+    if known_bundle(key) || key == "com.apple.textedit" {
+        return rank_app(key, &id, &[]);
+    }
+    let manager: Obj = msg_send![class!(NSFileManager), defaultManager];
+    let display: Obj = msg_send![manager,displayNameAtPath:&*ns(file)];
+    let display = string(display);
+    let local_name = value("CFBundleDisplayName");
+    let bundle_name = value("CFBundleName");
+    let names = [
+        path.file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(""),
+        display.as_str(),
+        local_name.as_str(),
+        bundle_name.as_str(),
+        running_name,
+    ];
+    rank_app(key, &id, &names).max(rank_app(literal, &id, &names))
+}
+
+unsafe fn browser_path(browser: Obj) -> Result<PathBuf, &'static str> {
+    if browser.is_null() {
+        return Err("未找到浏览器，请在系统设置中选择默认网页浏览器或指定应用名称");
+    }
+    let file: *const NSString = msg_send![browser, path];
+    if file.is_null() {
+        return Err("无法读取浏览器路径");
+    }
+    PathBuf::from((*file).to_string())
+        .canonicalize()
+        .map_err(|_| "无法找到浏览器")
+}
+
+// Only ask Launch Services for the HTTPS handler. Never open the probe URL.
+unsafe fn default_browser() -> Result<PathBuf, &'static str> {
+    let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
+    let probe: Obj = msg_send![class!(NSURL),URLWithString:&*ns("https://example.com/")];
+    browser_path(msg_send![ws,URLForApplicationToOpenURL:probe])
+}
+
+pub(super) const MISSING: &str = "找不到匹配的已安装应用，请核对名称或安装位置";
+pub(super) unsafe fn installed(name: &str) -> Result<PathBuf, &'static str> {
+    if name == DEFAULT_BROWSER {
+        return default_browser();
+    }
+    let key = app_query(name).ok_or("请输入应用名称")?;
+    let literal = app_key(name);
     let mut folders = vec![
         PathBuf::from("/Applications"),
         PathBuf::from("/System/Applications"),
     ];
     if let Some(home) = std::env::var_os("HOME") {
-        folders.push(PathBuf::from(home).join("Applications"))
+        folders.push(PathBuf::from(home).join("Applications"));
     }
-    let mut found = None;
+    let mut seen = HashSet::new();
+    let mut matches = Vec::new();
+    let mut consider = |path: PathBuf| {
+        if path.extension().is_none_or(|e| e != "app")
+            || !path.join("Contents/Info.plist").is_file()
+        {
+            return;
+        }
+        if let Ok(path) = path.canonicalize()
+            && seen.insert(path.clone())
+            && let Some(rank) = bundle_rank(&path, &key, &literal, "")
+        {
+            matches.push((rank, path));
+        }
+    };
+    if key.contains('.') {
+        let id = match key.as_str() {
+            "com.google.chrome" => "com.google.Chrome",
+            "com.apple.safari" => "com.apple.Safari",
+            "com.apple.finder" => "com.apple.finder",
+            "com.apple.textedit" => "com.apple.TextEdit",
+            "com.tencent.xinwechat" => "com.tencent.xinWeChat",
+            "com.tencent.weworkmac" => "com.tencent.WeWorkMac",
+            _ => name.trim(),
+        };
+        let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let url: Obj = msg_send![ws,URLForApplicationWithBundleIdentifier:&*ns(id)];
+        if !url.is_null() {
+            let file: *const NSString = msg_send![url, path];
+            if !file.is_null() {
+                consider(PathBuf::from((*file).to_string()));
+            }
+        }
+    }
+    if key == "com.apple.finder" {
+        consider(PathBuf::from("/System/Library/CoreServices/Finder.app"));
+    }
     for root in folders {
         for dir in [root.join("Utilities"), root] {
-            let Ok(items) = std::fs::read_dir(dir) else {
-                continue;
-            };
-            for item in items.flatten() {
-                let path = item.path();
-                if path.extension().is_some_and(|e| e == "app")
-                    && path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|s| app_key(s) == key)
-                    && !path.is_symlink()
-                    && path.join("Contents/Info.plist").is_file()
-                {
-                    if found.is_some() {
-                        return Err("存在同名应用，请手动打开");
-                    }
-                    found = Some(path);
+            if let Ok(items) = std::fs::read_dir(dir) {
+                for item in items.flatten() {
+                    consider(item.path());
                 }
             }
         }
     }
-    found.ok_or("未在应用程序目录找到匹配项，请核对应用全名")
+    select_app(matches)?.ok_or(MISSING)
 }
 impl App {
     pub(super) unsafe fn local_route(&mut self, goal: &str) -> bool {
@@ -74,7 +176,7 @@ impl App {
                     return true;
                 }
                 if self.video.is_none() {
-                    set(self.status, "请先开启屏幕感知，再说「圈出」和文字")
+                    self.literal(crate::task::Op::Mark, query.into())
                 } else if query.is_empty() || query.chars().count() > 64 {
                     set(self.status, "请输入 1 到 64 个字符的目标文字")
                 } else {
@@ -83,12 +185,94 @@ impl App {
                     set(self.status, "正在本机视频流中查找…")
                 }
             }
-            Route::Sequence => self.desktop(goal, false),
+            // Route::Sequence already cleared the local command guards, so a
+            // parse failure means colloquial phrasing: fall back to the
+            // planner, which still needs UI confirmation. Practice stays local.
+            Route::Sequence => self.desktop(goal, !self.demo.active),
         }
         true
     }
-    unsafe fn open_app(&mut self, name: &str, reply: Reply) -> Result<(), &'static str> {
-        let path = installed(name)?;
+    unsafe fn open_app(
+        &mut self,
+        name: &str,
+        baidu_query: Option<&str>,
+        reply: Reply,
+    ) -> Result<(), &'static str> {
+        let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let page: Obj = match baidu_query {
+            Some(query) => {
+                let page = crate::navigation::baidu_url(query);
+                let url: Obj = msg_send![class!(NSURL),URLWithString:&*ns(page.as_str())];
+                if url.is_null() {
+                    return Err("无法构造百度页面地址");
+                }
+                url
+            }
+            None => NIL,
+        };
+        let path = if page.is_null() || name == DEFAULT_BROWSER {
+            installed(name)?
+        } else {
+            let browser: Obj = if name == "浏览器" {
+                let app: Obj = msg_send![class!(NSRunningApplication),runningApplicationWithProcessIdentifier:self.pid];
+                let id: *const NSString = if app.is_null() {
+                    std::ptr::null()
+                } else {
+                    msg_send![app, bundleIdentifier]
+                };
+                if !id.is_null()
+                    && matches!(
+                        (*id).to_string().as_str(),
+                        "com.google.Chrome" | "com.apple.Safari"
+                    )
+                {
+                    msg_send![app, bundleURL]
+                } else {
+                    msg_send![ws,URLForApplicationToOpenURL:page]
+                }
+            } else {
+                let id = match name {
+                    "Google Chrome" => "com.google.Chrome",
+                    "Safari" => "com.apple.Safari",
+                    _ => return Err("未识别指定的浏览器"),
+                };
+                msg_send![ws,URLForApplicationWithBundleIdentifier:&*ns(id)]
+            };
+            browser_path(browser)?
+        };
+        self.launch_url(path, page, reply)
+    }
+    pub(super) unsafe fn open_resource(
+        &mut self,
+        resource: Resource,
+        reply: Reply,
+    ) -> Result<(), &'static str> {
+        let (path, page): (PathBuf, Obj) = match resource {
+            Resource::Web(address) => (
+                default_browser()?,
+                msg_send![class!(NSURL),URLWithString:&*ns(&address)],
+            ),
+            Resource::Document(file) => (
+                installed("文本编辑")?,
+                msg_send![class!(NSURL),fileURLWithPath:&*ns(file.to_str().ok_or("无法读取文件名")?),isDirectory:Bool::NO],
+            ),
+            Resource::Folder(folder) => (
+                installed("访达")?,
+                msg_send![class!(NSURL),fileURLWithPath:&*ns(folder.to_str().ok_or("无法读取目录名")?),isDirectory:Bool::YES],
+            ),
+        };
+        if page.is_null() {
+            return Err("无法创建资源地址");
+        }
+        self.launch_url(path, page, reply)
+    }
+    unsafe fn launch_url(
+        &mut self,
+        path: PathBuf,
+        page: Obj,
+        reply: Reply,
+    ) -> Result<(), &'static str> {
+        let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
         let label = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -96,7 +280,6 @@ impl App {
             .to_owned();
         let file = path.to_str().ok_or("无法读取应用路径")?;
         let url: Obj = msg_send![class!(NSURL),fileURLWithPath:&*ns(file),isDirectory:Bool::YES];
-        let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
         let config: Obj = msg_send![class!(NSWorkspaceOpenConfiguration), configuration];
         let _: () = msg_send![config,setActivates:Bool::YES];
         let (tx, rx) = mpsc::channel();
@@ -106,7 +289,11 @@ impl App {
                 let actual: Obj = msg_send![running, bundleURL];
                 if !actual.is_null() {
                     let p: *const NSString = msg_send![actual, path];
-                    if !p.is_null() && std::path::Path::new(&(*p).to_string()) == path {
+                    if !p.is_null()
+                        && PathBuf::from((*p).to_string())
+                            .canonicalize()
+                            .is_ok_and(|actual| actual == path)
+                    {
                         pid = msg_send![running, processIdentifier];
                     }
                 }
@@ -123,25 +310,36 @@ impl App {
             reply,
             start: Instant::now(),
         });
-        let _: () = msg_send![ws,openApplicationAtURL:url,configuration:config,completionHandler:&*completion];
+        if page.is_null() {
+            let _: () = msg_send![ws,openApplicationAtURL:url,configuration:config,completionHandler:&*completion];
+        } else {
+            let pages: Obj = msg_send![class!(NSArray),arrayWithObject:page];
+            let _: () = msg_send![ws,openURLs:pages,withApplicationAtURL:url,configuration:config,completionHandler:&*completion];
+        }
         Ok(())
     }
     pub(super) unsafe fn switch(
         &mut self,
         name: &str,
         launch: bool,
+        baidu_query: Option<&str>,
         reply: Reply,
     ) -> Result<(), &'static str> {
         if name.is_empty() || name.len() > 192 {
             return Err("请输入正在运行的应用全名");
         }
         if launch {
-            return self.open_app(name, reply);
+            return self.open_app(name, baidu_query, reply);
         }
         let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let key = app_query(name).ok_or("请输入正在运行的应用名称")?;
+        let literal = app_key(name);
+        let default_path = (name == DEFAULT_BROWSER)
+            .then(|| default_browser())
+            .transpose()?;
         let items: Obj = msg_send![ws, runningApplications];
         let count: usize = msg_send![items, count];
-        let mut found = None;
+        let mut matches = Vec::new();
         for i in 0..count {
             let app: Obj = msg_send![items,objectAtIndex:i];
             let pid: i32 = msg_send![app, processIdentifier];
@@ -149,15 +347,52 @@ impl App {
             if pid == std::process::id() as i32 || policy != 0 {
                 continue;
             }
-            let value: *const NSString = msg_send![app, localizedName];
-            if !value.is_null() && (*value).to_string().eq_ignore_ascii_case(name) {
-                if found.is_some() {
-                    return Err("有多个同名应用，请手动切换");
+            let localized: *const NSString = msg_send![app, localizedName];
+            let localized = if localized.is_null() {
+                String::new()
+            } else {
+                (*localized).to_string()
+            };
+            let id: *const NSString = msg_send![app, bundleIdentifier];
+            let id = if id.is_null() {
+                String::new()
+            } else {
+                (*id).to_string()
+            };
+            let url: Obj = msg_send![app, bundleURL];
+            let file: *const NSString = if url.is_null() {
+                std::ptr::null()
+            } else {
+                msg_send![url, path]
+            };
+            if let Some(expected) = &default_path {
+                if !file.is_null()
+                    && PathBuf::from((*file).to_string())
+                        .canonicalize()
+                        .as_ref()
+                        .ok()
+                        == Some(expected)
+                {
+                    matches.push((AppRank::Bundle, (pid, app)));
                 }
-                found = Some((pid, app));
+                continue;
+            }
+            let rank = rank_app(&key, &id, &[&localized]);
+            let rank = if file.is_null() {
+                rank
+            } else {
+                rank.max(bundle_rank(
+                    &PathBuf::from((*file).to_string()),
+                    &key,
+                    &literal,
+                    &localized,
+                ))
+            };
+            if let Some(rank) = rank {
+                matches.push((rank, (pid, app)));
             }
         }
-        let (pid, app) = found.ok_or("找不到已打开的应用，请核对名称")?;
+        let (pid, app) = select_app(matches)?.ok_or("找不到匹配的运行中应用，请核对名称")?;
         if active() != pid {
             let own: Obj = msg_send![class!(NSApplication), sharedApplication];
             let _: () = msg_send![own,yieldActivationToApplication:app];
@@ -215,7 +450,7 @@ impl App {
                 let _ = target.reply.send(Ok(pid));
             }
         } else if target.start.elapsed().as_secs() >= if target.launch { 10 } else { 2 }
-            || (pid > 0 && pid != self.pid && pid != std::process::id() as i32)
+            || (!target.launch && pid > 0 && pid != self.pid && pid != std::process::id() as i32)
         {
             let target = self.switching.take().unwrap();
             let _ = target
@@ -225,18 +460,70 @@ impl App {
     }
 }
 
-// Explicit integration check. Exercise the same action as Return in the composer.
-pub(super) unsafe fn check_open(a: &mut App) {
-    let command = "打开 waliapi";
-    assert_eq!(route(command), Route::Sequence);
-    assert_eq!(
-        installed("waliapi").unwrap(),
-        PathBuf::from("/Applications/WaLiAPI.app")
-    );
+// Use an isolated temporary Desktop so tests never alter the user's files.
+pub(super) unsafe fn check_document(a: &mut App) {
+    let dir = std::env::temp_dir().join(format!("wali-doc-check-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
     a.headless = true;
     a.demo.active = false;
-    if let Some(path) = std::env::args().nth(2) {
-        voice::check_spoken_open(a, &path);
+    a.settings.speak_enabled = false;
+    set(
+        a.entry,
+        "在我的电脑桌面打开一个能编辑的文件吧，在里边写一些内容，你随意写就行",
+    );
+    a.handle(1);
+    assert!(a.http.is_none() && a.job.is_some());
+    let start = Instant::now();
+    while a.job.is_some() && start.elapsed().as_secs() < 15 {
+        let run: Obj = msg_send![class!(NSRunLoop), currentRunLoop];
+        let until: Obj = msg_send![class!(NSDate),dateWithTimeIntervalSinceNow:0.01f64];
+        let _: () = msg_send![run,runUntilDate:until];
+        a.tick();
+    }
+    let file = dir.join("WaLi 随笔.txt");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        crate::document::SAMPLE
+    );
+    assert!(
+        a.job.is_none() && text(a.status).contains("文本编辑已激活") && a.pid == active(),
+        "{}",
+        text(a.status)
+    );
+    println!("{} · {}", file.display(), text(a.status));
+    if controls::ax_ready() {
+        controls::pilot::verify_editor(a.pid, &file);
+    }
+}
+
+// Explicit integration check. Exercise the same action as Return in the composer.
+pub(super) unsafe fn check_open(a: &mut App, kind: &str) {
+    let (command, name, expected) = match kind {
+        "--check-open-chrome" => (
+            "打开 Google 浏览器",
+            "Google 浏览器",
+            Some("com.google.chrome"),
+        ),
+        "--check-open-browser" => ("打开我的浏览器", DEFAULT_BROWSER, None),
+        "--check-open-waliapi" => ("你好打开瓦砾一片", "瓦砾一片", Some("waliapi")),
+        _ => unreachable!(),
+    };
+    assert_eq!(route(command), Route::Sequence);
+    let path = installed(name).expect("应用未安装或名称不唯一");
+    if let Some(expected) = expected {
+        assert!(bundle_rank(&path, expected, expected, "").is_some());
+    }
+    if kind == "--check-open-waliapi" {
+        assert_eq!(path, PathBuf::from("/Applications/WaLiAPI.app"));
+    }
+    a.headless = true;
+    a.demo.active = false;
+    a.settings.speak_enabled = false;
+    if let Some(pcm) = std::env::args()
+        .nth(2)
+        .filter(|_| kind != "--check-open-chrome")
+    {
+        voice::check_spoken_open(a, &pcm, expected.unwrap_or(DEFAULT_BROWSER));
     } else {
         set(a.entry, command);
         a.handle(1);
@@ -255,4 +542,26 @@ pub(super) unsafe fn check_open(a: &mut App) {
         start.elapsed().as_millis()
     );
     assert!(a.job.is_none() && text(a.status).contains("已核实 1 步") && a.pid == active());
+    let app: Obj =
+        msg_send![class!(NSRunningApplication),runningApplicationWithProcessIdentifier:a.pid];
+    let url: Obj = msg_send![app, bundleURL];
+    let file: *const NSString = msg_send![url, path];
+    assert_eq!(
+        PathBuf::from((*file).to_string()).canonicalize().unwrap(),
+        path
+    );
+    println!("verified {} -> {}", command, path.display());
+    if kind == "--check-open-browser" {
+        a.submit("打开了吗？".into());
+        a.submit("你是哪个，你个人".into());
+        assert!(!a.session.busy && a.http.is_none() && a.job.is_none());
+        let log: *const NSString = msg_send![a.log, string];
+        let log = (*log).to_string();
+        assert!(
+            log.contains("上次已核实") && log.contains("Mac 桌面助手"),
+            "{log}"
+        );
+        println!("verified local result and identity replies");
+        a.check_proposal();
+    }
 }

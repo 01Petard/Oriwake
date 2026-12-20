@@ -2,8 +2,18 @@ use super::*;
 use super::{catalog::Catalog, island::*};
 use crate::connection::{CUSTOM, PROVIDERS, endpoint};
 
+const SIDEBAR: f64 = 140.;
+
 pub(super) struct Settings {
     pub view: Obj,
+    model_page: Obj,
+    auth_page: Obj,
+    tab_bgs: [Obj; 2],
+    tabs: [Obj; 2],
+    tab: usize,
+    auth_buttons: Vec<Obj>,
+    auth_hint: Obj,
+    auth_restart: Obj,
     voice: Obj,
     fetch: Obj,
     catalog: Catalog,
@@ -16,6 +26,7 @@ pub(super) struct Settings {
     test: Obj,
     pub read: Obj,
     pub duplex: Obj,
+    asr: Obj,
     revision: u64,
     last_host: String,
     last_model: String,
@@ -76,9 +87,36 @@ pub(super) unsafe fn register(b: &mut ClassBuilder) {
 }
 impl Settings {
     pub unsafe fn build(parent: Obj, d: Obj, p: &Profile) -> Self {
-        let w = base(parent, Surface::Config);
-        icon(w, d, "返回", 18, rect(14., 500., 36., 40.), "chevron.left");
-        label(w, "模型与语音", rect(58., 506., 200., 26.), 18., true);
+        let root = base(parent, Surface::Config);
+        let side = SIDEBAR;
+        card(root, rect(0., 0., side, CONFIG), wash(), 25., false);
+        card(root, rect(side - 20., 0., 20., CONFIG), wash(), 0., false);
+        card(root, rect(side - 0.5, 8., 0.5, CONFIG - 16.), line(), 0., false);
+        icon(root, d, "返回", 18, rect(10., 500., 34., 38.), "chevron.left");
+        label(root, "设置", rect(50., 506., 74., 26.), 18., true);
+        let nav = [
+            ("模型设置", "cpu", 40isize),
+            ("授权设置", "lock.shield", 41isize),
+        ];
+        let mut tab_bgs = [NIL; 2];
+        let mut tabs = [NIL; 2];
+        for (i, (title, symbol_name, tag)) in nav.into_iter().enumerate() {
+            let y = 440. - i as f64 * 46.;
+            let item = group(root, rect(10., y, 120., 40.));
+            let bg = card(item, rect(0., 0., 120., 40.), paper(), 10., true);
+            let b = flat(item, d, &format!(" {title}"), tag, rect(0., 0., 120., 40.));
+            glyph(b, symbol_name, title, 14., ink());
+            let _: () = msg_send![b,setImagePosition:2usize];
+            let _: () = msg_send![b,setAlignment:0isize];
+            let layer: Obj = msg_send![b, layer];
+            let _: () = msg_send![layer,setCornerRadius:10f64];
+            let _: () = msg_send![b,setAccessibilityLabel:&*ns(title)];
+            tab_bgs[i] = bg;
+            tabs[i] = b;
+        }
+        let model_page = group(root, rect(side, 0., WIDTH, CONFIG));
+        let w = model_page;
+        label(w, "模型设置", rect(22., 506., 220., 26.), 18., true);
         let pop: Retained<AnyObject> = msg_send![class!(NSPopUpButton), new];
         let preset = add(
             w,
@@ -131,6 +169,17 @@ impl Settings {
         let fetch = pill(w, d, "拉取模型", 21, rect(394., 315., 104., 32.), false);
         let voice = group(w, rect(22., 80., 492., 205.));
         label(voice, "语音对话", rect(2., 171., 150., 23.), 14., true);
+        label(voice, "本地听写", rect(215., 171., 72., 23.), 12., false);
+        let popup: Retained<AnyObject> = msg_send![class!(NSPopUpButton), new];
+        let asr = add(
+            voice,
+            Retained::as_ptr(&popup) as Obj,
+            rect(286., 167., 206., 28.),
+        );
+        let _: () = msg_send![asr,setAccessibilityLabel:&*ns("本地听写引擎")];
+        for name in ["自动（优先 Apple）", "SenseVoice", "Vosk"] {
+            let _: () = msg_send![asr,addItemWithTitle:&*ns(name)];
+        }
         card(voice, rect(0., 39., 492., 122.), wash(), 16., false);
         card(voice, rect(54., 99., 420., 0.5), line(), 0., false);
         let read = toggle(
@@ -165,8 +214,98 @@ impl Settings {
         let tip = label(w, "", rect(138., 24., 256., 23.), 12., false);
         let _: () = msg_send![tip,setLineBreakMode:4usize];
         pill(w, d, "使用", 7, rect(403., 17., 111., 38.), true);
+        let auth = group(root, rect(side, 0., WIDTH, CONFIG));
+        label(auth, "授权设置", rect(22., 506., 220., 26.), 18., true);
+        pill(auth, d, "一键授权", 37, rect(404., 501., 110., 34.), true);
+        let auth_hint = label(
+            auth,
+            "按需开启，授权后自动检查",
+            rect(22., 469., 492., 22.),
+            12.5,
+            false,
+        );
+        let rows = [
+            (
+                "辅助功能",
+                "定位控件、点击、输入和滚动",
+                "cursorarrow.click.2",
+            ),
+            (
+                "录屏与系统录音",
+                "在本机识别屏幕文字，不采集系统音频",
+                "rectangle.dashed.badge.record",
+            ),
+            ("麦克风", "使用语音输入时开启", "mic.fill"),
+            ("文件与文件夹", "保存文档、读取桌面文件时开启", "folder"),
+        ];
+        let mut auth_buttons = Vec::new();
+        for (i, (title, detail, symbol_name)) in rows.into_iter().enumerate() {
+            let y = 402. - 66. * i as f64;
+            card(auth, rect(22., y, 492., 60.), wash(), 14., false);
+            let ic = icon(
+                auth,
+                d,
+                title,
+                31 + i as isize,
+                rect(34., y + 12., 36., 36.),
+                symbol_name,
+            );
+            let _: () = msg_send![ic,setContentTintColor:rgb(46,119,222)];
+            label(auth, title, rect(82., y + 32., 290., 20.), 14., true);
+            label(auth, detail, rect(82., y + 10., 300., 18.), 12., false);
+            auth_buttons.push(pill(
+                auth,
+                d,
+                "去开启",
+                31 + i as isize,
+                rect(388., y + 14., 110., 32.),
+                false,
+            ));
+        }
+        let auth_restart = group(auth, rect(22., 126., 492., 58.));
+        card(auth_restart, rect(0., 0., 492., 58.), wash(), 14., false);
+        symbol(
+            auth_restart,
+            "arrow.clockwise",
+            rect(16., 19., 18., 20.),
+            rgb(214, 124, 16),
+        );
+        label(
+            auth_restart,
+            "新权限需要重启应用后才能生效",
+            rect(46., 18., 300., 22.),
+            12.5,
+            false,
+        );
+        pill_tone(
+            auth_restart,
+            d,
+            "重启应用",
+            38,
+            rect(370., 11., 108., 36.),
+            rgb(214, 124, 16),
+            rgb(255, 255, 255),
+        );
+        hide(auth_restart, true);
+        symbol(auth, "lock.fill", rect(23., 79., 12., 14.), muted());
+        label(
+            auth,
+            "授权状态自动检测，权限仅在使用对应功能时生效",
+            rect(42., 75., 470., 19.),
+            12.,
+            false,
+        );
+        hide(auth, true);
         let mut form = Self {
-            view: w,
+            view: root,
+            model_page,
+            auth_page: auth,
+            tab_bgs,
+            tabs,
+            tab: 0,
+            auth_buttons,
+            auth_hint,
+            auth_restart,
             voice,
             catalog,
             fetch,
@@ -179,6 +318,7 @@ impl Settings {
             test,
             read,
             duplex,
+            asr,
             revision: 0,
             last_host: String::new(),
             last_model: String::new(),
@@ -195,6 +335,39 @@ impl Settings {
         };
         form.reset(p);
         form
+    }
+    pub(super) fn showing_auth(&self) -> bool {
+        self.tab == 1
+    }
+    pub(super) unsafe fn show_tab(&mut self, tab: usize) {
+        let tab = tab.min(1);
+        self.tab = tab;
+        hide(self.model_page, tab != 0);
+        hide(self.auth_page, tab != 1);
+        for i in 0..2 {
+            hide(self.tab_bgs[i], i != tab);
+            let _: () = msg_send![self.tabs[i],setContentTintColor:if i == tab { ink() } else { muted() }];
+            typeface(self.tabs[i], 14., if i == tab { 0.42 } else { 0.18 });
+        }
+    }
+    pub(super) unsafe fn apply_access(&mut self, s: &super::permissions::Snapshot) {
+        set(self.auth_hint, &s.hint);
+        let warn = s.restart || s.pending_restart.iter().any(|p| *p);
+        let _: () = msg_send![self.auth_hint,setTextColor:if warn { rgb(196, 122, 18) } else { muted() }];
+        for (i, button) in self.auth_buttons.iter().take(3).enumerate() {
+            let _: () = msg_send![*button,setTitle:&*ns(&s.titles[i])];
+            let _: () = msg_send![*button,setContentTintColor:super::permissions::tone_color(s.tones[i])];
+        }
+        let (title, tone) = match s.desktop {
+            1 => ("已授权 ✓", super::permissions::TONE_GREEN),
+            2 => ("受限 ↗", super::permissions::TONE_AMBER),
+            _ => ("去设置", super::permissions::TONE_INK),
+        };
+        if let Some(button) = self.auth_buttons.get(3) {
+            let _: () = msg_send![*button,setTitle:&*ns(title)];
+            let _: () = msg_send![*button,setContentTintColor:super::permissions::tone_color(tone)];
+        }
+        hide(self.auth_restart, !s.restart);
     }
     unsafe fn close_list(&mut self) {
         self.catalog.dismiss();
@@ -296,7 +469,10 @@ impl Settings {
     pub unsafe fn reset(&mut self, p: &Profile) {
         self.fill(&p.host, &p.model);
         let _: () = msg_send![self.read,setState:self.speak_enabled as isize];
+        let mode: isize = msg_send![defaults(),integerForKey:&*ns("asrMode")];
+        let _: () = msg_send![self.asr,selectItemAtIndex:mode.clamp(0,2)];
         let _: () = msg_send![self.duplex,setState:self.duplex_enabled as isize];
+        self.show_tab(0);
     }
     pub unsafe fn select(&mut self, p: &Profile) {
         let i: isize = msg_send![self.preset, indexOfSelectedItem];
@@ -328,6 +504,17 @@ impl App {
         form.sync_fields();
         match tag {
             6 => return form.select(&self.profile),
+            40 | 41 => {
+                let tab = if tag == 41 { 1 } else { 0 };
+                form.show_tab(tab);
+                if tab == 1 {
+                    self.access.recheck();
+                    if let Some(s) = self.access.probe() {
+                        form.apply_access(&s);
+                    }
+                }
+                return;
+            }
             18 => {
                 form.reset(&self.profile);
                 self.switch_surface(self.island.back);
@@ -403,6 +590,8 @@ impl App {
         for (name, value) in [("apiHost", &p.host), ("model", &p.model)] {
             let _: () = msg_send![d,setObject:&*ns(value),forKey:&*ns(name)];
         }
+        let mode: isize = msg_send![form.asr, indexOfSelectedItem];
+        let _: () = msg_send![d,setInteger:mode,forKey:&*ns("asrMode")];
         for (name, switch) in [("speak", form.read), ("duplex", form.duplex)] {
             let state: isize = msg_send![switch, state];
             let _: () = msg_send![d,setInteger:state,forKey:&*ns(name)];
@@ -415,7 +604,7 @@ impl App {
             self.cancel_request();
             self.session.reset();
             self.last_label = None;
-            let _: () = msg_send![self.log,setString:&*ns("")];
+            self.clear_log();
         }
         self.profile = p;
         set(self.settings.key, "");

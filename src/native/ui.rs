@@ -59,9 +59,25 @@ pub(super) unsafe fn field(p: Obj, secure: bool, hint: &str, f: NSRect) -> Obj {
     let _: () = msg_send![t,setBezelStyle:1usize];
     t
 }
+unsafe extern "C-unwind" fn toggle_activity_action(_: &AnyObject, _: Sel, sender: Obj) {
+    let tag: isize = msg_send![sender, tag];
+    super::dispatch(|app| app.toggle_activity(tag));
+}
+unsafe extern "C-unwind" fn copy_answer_action(_: &AnyObject, _: Sel, sender: Obj) {
+    let tag: isize = msg_send![sender, tag];
+    super::dispatch(|app| app.copy_answer(tag));
+}
 pub unsafe fn build() -> App {
     let mut b = ClassBuilder::new(c"WaliActions", class!(NSObject)).unwrap();
     b.add_method(sel!(act:), action as unsafe extern "C-unwind" fn(_, _, _));
+    b.add_method(
+        sel!(toggleActivity:),
+        toggle_activity_action as unsafe extern "C-unwind" fn(_, _, _),
+    );
+    b.add_method(
+        sel!(copyAnswer:),
+        copy_answer_action as unsafe extern "C-unwind" fn(_, _, _),
+    );
     settings::register(&mut b);
     island::register_hover(&mut b);
     let c = b.register();
@@ -87,9 +103,17 @@ pub unsafe fn build() -> App {
     icon(
         chat,
         d,
+        "电脑权限",
+        30,
+        rect(330., 413., 36., 36.),
+        "lock.shield",
+    );
+    icon(
+        chat,
+        d,
         "新对话",
         9,
-        rect(362., 413., 38., 36.),
+        rect(368., 413., 36., 36.),
         "square.and.pencil",
     );
     icon(
@@ -97,7 +121,7 @@ pub unsafe fn build() -> App {
         d,
         "设置",
         3,
-        rect(402., 413., 38., 36.),
+        rect(406., 413., 36., 36.),
         "slider.horizontal.3",
     );
     icon(
@@ -105,7 +129,7 @@ pub unsafe fn build() -> App {
         d,
         "收起",
         16,
-        rect(442., 413., 38., 36.),
+        rect(444., 413., 36., 36.),
         "chevron.down",
     );
     icon(chat, d, "隐藏", 12, rect(482., 413., 36., 36.), "xmark");
@@ -136,15 +160,10 @@ pub unsafe fn build() -> App {
         false,
     );
     pill(welcome, d, "连接模型", 3, rect(273., 32., 116., 36.), false);
-    let scroll: Retained<AnyObject> = msg_send![class!(NSScrollView), new];
-    let scroll = add(
-        chat,
-        Retained::as_ptr(&scroll) as Obj,
-        rect(18., 153., 500., 248.),
-    );
-    let _: () = msg_send![scroll,setHasVerticalScroller:Bool::YES];
-    let _: () = msg_send![scroll,setAutohidesScrollers:Bool::YES];
-    let _: () = msg_send![scroll,setDrawsBackground:Bool::NO];
+    let transcript = transcript::Transcript::build(chat, d);
+    let scroll = transcript.scroll;
+    hide(scroll, true);
+    // Plain text store kept for local assertions and as the backing transcript.
     let log: Allocated<AnyObject> = msg_send![class!(NSTextView), alloc];
     let log: Retained<AnyObject> = msg_send![log,initWithFrame:rect(0.,0.,488.,248.)];
     let log = Retained::as_ptr(&log) as Obj;
@@ -153,8 +172,6 @@ pub unsafe fn build() -> App {
     let _: () = msg_send![log,setTextContainerInset:NSSize::new(6.,10.)];
     let _: () = msg_send![log,setVerticallyResizable:Bool::YES];
     let _: () = msg_send![log,setMaxSize:NSSize::new(500.,1e7)];
-    let _: () = msg_send![scroll,setDocumentView:log];
-    hide(scroll, true);
     let status = label(chat, "", rect(24., 120., 487., 20.), 12., false);
     let _: () = msg_send![status,setLineBreakMode:4usize];
     let tray = group(chat, rect(336., 115., 184., 32.));
@@ -183,7 +200,7 @@ pub unsafe fn build() -> App {
         rect(25., 23., 36., 36.),
         "rectangle.dashed.badge.record",
     );
-    let task = flat(chat, d, "桌面任务", 13, rect(68., 23., 84., 36.));
+    let task = flat(chat, d, "桌面任务", 13, rect(68., 23., 86., 36.));
     glyph(
         task,
         "cursorarrow.click.2",
@@ -193,46 +210,59 @@ pub unsafe fn build() -> App {
     );
     let _: () = msg_send![task,setImagePosition:2usize];
     let _: () = msg_send![task,setTitle:&*ns(" 桌面任务")];
+    let _: () = msg_send![task,setToolTip:&*ns("把输入框的内容作为桌面任务执行")];
     let _: () = msg_send![task,setAccessibilityLabel:&*ns("桌面任务")];
+    let pilot = flat(chat, d, "看屏协作", 37, rect(162., 23., 96., 36.));
+    glyph(pilot, "viewfinder", "看屏协作", 13., muted());
+    let _: () = msg_send![pilot,setImagePosition:2usize];
+    let _: () = msg_send![pilot,setTitle:&*ns(" 看屏协作")];
+    let _: () = msg_send![pilot,setToolTip:&*ns("让模型看屏并协作操作当前窗口")];
     let stop = icon(chat, d, "停止", 2, rect(381., 23., 36., 36.), "stop.circle");
     hide(stop, true);
     let listen_button = icon(chat, d, "语音", 4, rect(421., 23., 36., 36.), "mic.fill");
     card(chat, rect(469., 24., 34., 34.), ink(), 17., false);
     let send = flat(chat, d, "发送", 1, rect(469., 24., 34., 34.));
     glyph(send, "arrow.up", "发送", 17., paper());
-    let bars = wave(mini, 19., 33., 0.60);
-    let mini_status = label(mini, "", rect(71., 7., 217., 17.), 11., false);
-    tint(mini_status, rgb(178, 178, 189));
+    let bars = wave_mini(mini, BAR_X, MINI / 2.);
+    let mini_status = label(mini, "", rect(48., 4., 152., 12.), 9.5, false);
+    typeface(mini_status, 9.5, 0.23);
+    tint(mini_status, rgb(143, 157, 194));
     let _: () = msg_send![mini_status,setLineBreakMode:4usize];
     let mini_hint = icon(
         mini,
         d,
         "设置",
         3,
-        rect(294., 15., 35., 36.),
+        rect(206., 7., 24., 26.),
         "slider.horizontal.3",
     );
-    let mini_stop = icon(mini, d, "停止", 2, rect(294., 15., 35., 36.), "stop.fill");
-    for v in [mini_hint, mini_stop] {
-        let _: () = msg_send![v,setContentTintColor:rgb(203,203,210)];
-    }
-    card(
+    glyph(
+        mini_hint,
+        "slider.horizontal.3",
+        "设置",
+        12.,
+        rgb(198, 210, 236),
+    );
+    let mini_stop = icon(mini, d, "停止", 2, rect(206., 7., 24., 26.), "stop.fill");
+    glyph(mini_stop, "stop.fill", "停止", 11., rgb(255, 114, 132));
+    let mini_mic_bg = card(
         mini,
-        rect(337., 13., 40., 40.),
-        rgb(255, 255, 255),
-        20.,
+        rect(260., 5., 30., 30.),
+        rgb(244, 247, 255),
+        15.,
         false,
     );
-    let mini_mic = icon(mini, d, "语音", 4, rect(337., 13., 40., 40.), "mic.fill");
+    let mini_mic = icon(mini, d, "语音", 4, rect(260., 5., 30., 30.), "mic.fill");
+    glyph(mini_mic, "mic.fill", "语音", 11.5, rgb(13, 18, 36));
     let expand = icon(
         mini,
         d,
         "展开对话",
         16,
-        rect(380., 15., 38., 36.),
+        rect(232., 7., 24., 26.),
         "chevron.up",
     );
-    let _: () = msg_send![expand,setContentTintColor:rgb(224,224,230)];
+    glyph(expand, "chevron.up", "展开对话", 11., rgb(205, 216, 240));
     let island = Island {
         shell,
         transition: None,
@@ -245,12 +275,15 @@ pub unsafe fn build() -> App {
         model,
         tray,
         mini_mic,
+        mini_mic_bg,
         mini_status,
         mini_stop,
         mini_hint,
         stop,
         bars,
         meter: 0.,
+        rest: (0., 0.),
+        moved_at: None,
         last_icons: None,
         last_title: String::new(),
         activity: Instant::now(),
@@ -265,7 +298,7 @@ pub unsafe fn build() -> App {
     let _: () = msg_send![v,setWantsLayer:Bool::YES];
     let layer: Obj = msg_send![v, layer];
     let color: Obj = msg_send![class!(NSColor), systemTealColor];
-    let cg: Obj = msg_send![color, CGColor];
+    let cg: *mut island::CGColor = msg_send![color, CGColor];
     let _: () = msg_send![layer,setBorderColor:cg];
     let _: () = msg_send![layer,setBorderWidth:3f64];
     let _: () = msg_send![layer,setCornerRadius:6f64];
@@ -304,10 +337,12 @@ pub unsafe fn build() -> App {
         refreshed: None,
         w,
         log,
+        transcript: RefCell::new(transcript),
         entry,
         status,
 
         settings,
+        access: permissions::Access::build(chat, d),
         overlay,
         session: Session::default(),
         profile,
@@ -330,22 +365,39 @@ pub unsafe fn build() -> App {
         listen_button,
         video_button,
         last_label: None,
+        last_action: None,
+        last_search: None,
+        last_utterance: None,
+        unmatched_app: None,
         mic_on: false,
         last_input: Instant::now(),
         video_pending: false,
+        task_video: false,
+        agent_capture: None,
         marker: None,
         esc: None,
         speaker,
         query: None,
+        agent_steps: 0,
+        run_prompt: 0,
+        run_completion: 0,
     };
     app.refresh_surface();
     let used: bool = {
-        let f: Bool = msg_send![defaults(),boolForKey:&*ns("useIsland")];
-        f.as_bool()
+        let key = ns("useIsland");
+        let stored: Obj = msg_send![defaults(), objectForKey:&*key];
+        if stored.is_null() {
+            true
+        } else {
+            let f: Bool = msg_send![defaults(),boolForKey:&*key];
+            f.as_bool()
+        }
     };
     if used && std::env::args().len() == 1 {
         app.switch_surface(Surface::Mini)
     }
+    let frame: NSRect = msg_send![app.w, frame];
+    app.island.rest = (frame.origin.x, frame.origin.y);
     app
 }
 pub unsafe fn menus(app: Obj) {

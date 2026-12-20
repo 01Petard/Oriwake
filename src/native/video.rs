@@ -1,4 +1,4 @@
-// SCStream owns its output callback. Never send an image over the model transport.
+// SCStream owns its output callback. Local OCR never shares frames. Only an approved look-at-screen task can export a frame.
 use super::*;
 use std::sync::{
     Mutex,
@@ -118,10 +118,19 @@ unsafe extern "C-unwind" fn frame(_: &AnyObject, _: Sel, stream: Obj, sample: Ob
     state.pixel = Some(Pixel(CFRetain(pixel)));
     if state.query.is_some() {
         state.pending = true;
-        NEW.notify_one();
     }
+    NEW.notify_all();
 }
 pub(super) unsafe fn locate(pixel: Obj, query: &str) -> Option<NSRect> {
+    #[repr(C)]
+    struct CVBuffer {
+        _private: [u8; 0],
+    }
+    unsafe impl objc2::encode::RefEncode for CVBuffer {
+        const ENCODING_REF: objc2::encode::Encoding =
+            objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("__CVBuffer", &[]));
+    }
+    let pixel = pixel.cast::<CVBuffer>();
     objc2::rc::autoreleasepool(|_| {
         let handler: Allocated<AnyObject> = msg_send![class!(VNImageRequestHandler), alloc];
         let options: Obj = msg_send![class!(NSDictionary), dictionary];
@@ -209,21 +218,37 @@ pub unsafe fn register() {
     b.register();
     std::thread::spawn(recognize);
 }
+// Window titles can be readable even when TCC rejects the current signature.
+pub(super) unsafe fn allowed() -> bool {
+    CGPreflightScreenCaptureAccess()
+}
+pub(super) unsafe fn request() {
+    CGRequestScreenCaptureAccess();
+}
+unsafe fn capture_error(error: Obj, fallback: &'static str) -> &'static str {
+    if !error.is_null() {
+        let code: isize = msg_send![error, code];
+        if code == -3801 {
+            return "系统拒绝录屏，若已开启请移除旧授权并重新添加当前应用后重启";
+        }
+    }
+    fallback
+}
 pub unsafe fn start(tx: UiSender, id: u64) {
-    if !CGPreflightScreenCaptureAccess() && !CGRequestScreenCaptureAccess() {
+    if !allowed() {
         let _ = tx.send(Event::Video(id, Err("请在系统设置授权屏幕录制后重启")));
         return;
     }
     GENERATION.store(id, Ordering::Release);
-    let block = RcBlock::new(move |content: Obj, _: Obj| {
+    let block = RcBlock::new(move |content: Obj, error: Obj| {
         if GENERATION.load(Ordering::Acquire) != id {
             return;
         }
-        let fail = || {
-            let _ = tx.send(Event::Video(id, Err("采集未启动，请检查屏幕录制权限")));
+        let fail = |reason| {
+            let _ = tx.send(Event::Video(id, Err(reason)));
         };
         if content.is_null() {
-            return fail();
+            return fail(capture_error(error, "无法获取屏幕列表，请重试"));
         }
         let ds: Obj = msg_send![content, displays];
         let mut display = NIL;
@@ -236,7 +261,7 @@ pub unsafe fn start(tx: UiSender, id: u64) {
             }
         }
         if display.is_null() {
-            return fail();
+            return fail("未找到主显示器，请检查显示器连接");
         }
         let excluded: Obj = msg_send![class!(NSMutableArray), array];
         let apps: Obj = msg_send![content, applications];
@@ -274,7 +299,7 @@ pub unsafe fn start(tx: UiSender, id: u64) {
         let ok: Bool = msg_send![&*stream,addStreamOutput:&*out,type:0isize,sampleHandlerQueue:queue,error:std::ptr::null_mut::<Obj>()];
         dispatch_release(queue);
         if !ok.as_bool() {
-            return fail();
+            return fail("无法添加屏幕采集输出，请重启应用");
         }
         let tx = tx.clone();
         // A static desktop may deliver only the initial frame, before start completion.
@@ -293,7 +318,10 @@ pub unsafe fn start(tx: UiSender, id: u64) {
                 let _ =
                     ACTIVE.compare_exchange(handle as u64, 0, Ordering::AcqRel, Ordering::Acquire);
                 drop(Retained::from_raw(handle as Obj));
-                let _ = tx.send(Event::Video(id, Err("视频启动失败")));
+                let _ = tx.send(Event::Video(
+                    id,
+                    Err(capture_error(error, "屏幕采集启动失败，请重试")),
+                ));
             } else if tx.send(Event::Video(id, Ok(handle))).is_err() {
                 drop(Retained::from_raw(handle as Obj));
             }
@@ -331,4 +359,84 @@ pub(super) fn resolve_latest(query: &str, after: &mut u64) -> Result<Option<NSRe
         return Err("屏幕感知已变化".into());
     }
     Ok(hit)
+}
+
+// Work on a retained frame, never on the capture queue. Sharing requires an
+// explicit per-task approval in the chat panel.
+pub(super) fn observation(image: bool, after: Option<u64>) -> Result<String, String> {
+    let (pixel, generation) = {
+        let state = STATE.lock().unwrap();
+        let (state, timeout) = NEW
+            .wait_timeout_while(state, std::time::Duration::from_secs(2), |s| {
+                s.pixel.is_none() || after.is_some_and(|n| FRAMES.load(Ordering::Relaxed) <= n)
+            })
+            .unwrap();
+        if timeout.timed_out() && after.is_some() {
+            return Err("操作后没有收到新画面，无法核实结果，请查看原窗口".into());
+        }
+        let p = state
+            .pixel
+            .as_ref()
+            .ok_or("没有收到屏幕帧，请检查录屏权限")?;
+        (
+            Pixel(unsafe { CFRetain(p.0) }),
+            GENERATION.load(Ordering::Acquire),
+        )
+    };
+    let result = objc2::rc::autoreleasepool(|_| unsafe {
+        let ci: Obj = msg_send![class!(CIImage),imageWithCVPixelBuffer:pixel.0];
+        encode_observation(ci, image)
+    })?;
+    if generation == 0 || GENERATION.load(Ordering::Acquire) != generation {
+        return Err("屏幕感知已变化".into());
+    }
+    Ok(result)
+}
+unsafe fn encode_observation(ci: Obj, image: bool) -> Result<String, &'static str> {
+    if ci.is_null() {
+        return Err("无法读取画面");
+    }
+    if image {
+        let rep: Allocated<AnyObject> = msg_send![class!(NSBitmapImageRep), alloc];
+        let rep: Option<Retained<AnyObject>> = msg_send![rep,initWithCIImage:ci];
+        let rep = rep.ok_or("无法转换当前画面")?;
+        let options: Obj = msg_send![class!(NSDictionary), dictionary];
+        let data: Obj = msg_send![&*rep,representationUsingType:3usize,properties:options];
+        if data.is_null() {
+            return Err("画面编码失败");
+        }
+        let size: usize = msg_send![data, length];
+        if size > 6_000_000 {
+            return Err("画面过大，请改用看屏文字模式");
+        }
+        let encoded: *const NSString = msg_send![data,base64EncodedStringWithOptions:0usize];
+        return Ok(format!("data:image/jpeg;base64,{}", (*encoded)));
+    }
+    let handler: Allocated<AnyObject> = msg_send![class!(VNImageRequestHandler), alloc];
+    let opts: Obj = msg_send![class!(NSDictionary), dictionary];
+    let handler: Retained<AnyObject> = msg_send![handler,initWithCIImage:ci,options:opts];
+    let zones = read_text(&handler, "中文").ok_or("无法识别屏幕文字")?;
+    let items: Vec<_> = zones
+        .into_iter()
+        .take(160)
+        .map(|z| {
+            let r = z.rect;
+            let x = ((r.origin.x + r.size.width / 2.) * 1000.).round() as i32;
+            let y = ((1. - r.origin.y - r.size.height / 2.) * 1000.).round() as i32;
+            (x, y, z.text.chars().take(100).collect::<String>())
+        })
+        .collect();
+    Ok(serde_json::to_string(&items).unwrap())
+}
+pub(super) unsafe fn check_encoding(file: &str) {
+    let data: Obj = msg_send![class!(NSData),dataWithContentsOfFile:&*ns(file)];
+    let ci: Obj = msg_send![class!(CIImage),imageWithData:data];
+    let img = encode_observation(ci, true).unwrap();
+    assert!(img.starts_with("data:image/jpeg;base64,/9j/"));
+    let words = encode_observation(ci, false).unwrap();
+    assert!(
+        words.contains("电脑权限") || words.contains("麦克风"),
+        "OCR fixture not recognized"
+    );
+    println!("Synthetic permission panel: JPEG and OCR validated locally");
 }

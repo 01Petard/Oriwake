@@ -2,14 +2,62 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build --release --locked "$@"
-app="dist/WaLi-Skydive.app"
+destination="dist/WaLi-Skydive.app"
 offline=""
 for arg in "$@"; do
     if [[ "$arg" == --offline || "$arg" == --frozen ]]; then offline=--offline; fi
 done
+# TCC (辅助功能/录屏/文件访问) keys on the code-signing requirement. An ad-hoc
+# signature changes its cdhash on every rebuild, so macOS treats each build as a
+# brand-new app and forgets the grants. Use a stable local certificate instead.
+previous_requirement=""
+if [[ -d "$destination" ]]; then
+    previous_requirement="$(codesign -d -r- "$destination" 2>&1 | grep "^designated =>" || true)"
+fi
+identity="${CODESIGN_IDENTITY:-}"
+if [[ -z "$identity" ]]; then
+    identity="$(security find-identity -v -p codesigning 2>/dev/null \
+        | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
+fi
+if [[ -z "$identity" ]]; then
+    identity="$(security find-identity -v -p codesigning 2>/dev/null \
+        | awk -F'"' '/Apple Development/ {print $2; exit}')"
+fi
+if [[ -z "$identity" ]]; then
+    if [[ "$previous_requirement" == *"certificate "* ]]; then
+        echo "Cannot access a signing identity. Keeping the signed app intact to preserve macOS permissions." >&2
+        exit 1
+    fi
+    echo "warning: no code-signing certificate found; falling back to ad-hoc (permissions reset on every rebuild)" >&2
+    identity="-"
+fi
+export CODESIGN_IDENTITY="$identity"
+echo "signing with: $identity"
+# Avoid rewriting libraries mapped by a running copy.
+mkdir -p dist
+stage="$(mktemp -d dist/.build.XXXXXXXX)"
+app="$stage/WaLi-Skydive.app"
 bash scripts/bundle-speech.sh "$app/Contents" "$offline"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp resources/Info.plist "$app/Contents/"
+cp resources/logo/AppIcon.icns "$app/Contents/Resources/"
 cp target/release/wali-skydive "$app/Contents/MacOS/"
-codesign --force --sign - "$app"
+codesign --force --sign "$identity" --timestamp=none "$app/Contents/MacOS/wali-skydive"
+for lib in "$app/Contents/Frameworks/"*.dylib; do
+    [[ -f "$lib" ]] && codesign --force --sign "$identity" --timestamp=none "$lib"
+done
+codesign --force --sign "$identity" --timestamp=none "$app"
 codesign --verify --strict --deep "$app"
+
+if [[ -n "$previous_requirement" && "$previous_requirement" != "$(codesign -d -r- "$app" 2>&1 | grep "^designated =>")" ]]; then
+    echo "Warning: signing requirement changed. Remove the old Screen Recording entry and authorize $destination again if macOS rejects capture." >&2
+fi
+
+if [[ -d "$destination" ]]; then
+    mv "$destination" "$stage/previous"
+fi
+if ! mv "$app" "$destination"; then
+    if [[ -d "$stage/previous" ]]; then mv "$stage/previous" "$destination"; fi
+    exit 1
+fi
+rm -rf "$stage"

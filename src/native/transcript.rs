@@ -1,0 +1,1516 @@
+// Conversation surface: clean bubbles for the user, plain markdown answers
+// for WaLi, and tool calls folded into one collapsible activity card per run.
+use super::*;
+use island::{card, group, ink, rgb};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+#[link(name = "QuartzCore", kind = "framework")]
+unsafe extern "C" {}
+
+const DOC_W: f64 = 500.;
+const VIEW_H: f64 = 226.;
+const PAD_X: f64 = 8.;
+const CONTENT_W: f64 = DOC_W - PAD_X * 2. - 8.;
+const BODY: f64 = 14.5;
+const LINE_GAP: f64 = 4.5;
+const CARD_PAD_X: f64 = 10.;
+const CARD_PAD_Y: f64 = 7.;
+const HEADER_H: f64 = 24.;
+const STEP_H: f64 = 21.;
+
+fn blue() -> (u8, u8, u8) {
+    (47, 107, 246)
+}
+unsafe fn text_muted() -> Obj {
+    rgb(112, 116, 126)
+}
+unsafe fn text_faint() -> Obj {
+    rgb(146, 150, 160)
+}
+unsafe fn danger() -> Obj {
+    rgb(214, 74, 62)
+}
+unsafe fn wash_fill() -> Obj {
+    rgb(246, 247, 249)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum State {
+    Running,
+    Done,
+    Failed,
+}
+
+struct UserBlock {
+    view: Obj,
+    bubble: Obj,
+    label: Obj,
+    text: String,
+    y: f64,
+    h: f64,
+}
+
+struct AssistantBlock {
+    view: Obj,
+    avatar: Obj,
+    name: Obj,
+    label: Obj,
+    footer: Obj,
+    copy: Obj,
+    text: String,
+    meta: bool,
+    y: f64,
+    h: f64,
+    streaming: bool,
+}
+
+struct Step {
+    icon: Obj,
+    action: Obj,
+    detail: Obj,
+    action_text: String,
+    inline: String,
+    inline_detail: String,
+    state: State,
+    symbol: &'static str,
+    y: f64,
+}
+
+struct ActivityBlock {
+    view: Obj,
+    header: Obj,
+    dot: Obj,
+    steps: Vec<Step>,
+    started: Instant,
+    running: bool,
+    expanded: bool,
+    manual: bool,
+    failed: bool,
+    y: f64,
+    h: f64,
+}
+
+enum Block {
+    User(UserBlock),
+    Assistant(AssistantBlock),
+    Activity(ActivityBlock),
+}
+
+pub struct Transcript {
+    pub scroll: Obj,
+    doc: Obj,
+    delegate: Obj,
+    bar_left: Obj,
+    bar_right: Obj,
+    bar_visible: bool,
+    // The permission overlay occupies the transcript area; the pinned summary
+    // line would collide with its header, so hide it while covered.
+    covered: bool,
+    bar_left_text: String,
+    bar_right_text: String,
+    model: String,
+    busy: bool,
+    session_prompt: u64,
+    session_completion: u64,
+    session_secs: f64,
+    blocks: Vec<Block>,
+    height: f64,
+}
+
+unsafe extern "C-unwind" fn is_flipped(_: &AnyObject, _: Sel) -> Bool {
+    Bool::YES
+}
+
+unsafe fn flip_class() -> *const objc2::runtime::AnyClass {
+    static CLASS: OnceLock<usize> = OnceLock::new();
+    let raw = *CLASS.get_or_init(|| {
+        let mut b = ClassBuilder::new(c"WaliFlipView", class!(NSView)).unwrap();
+        b.add_method(
+            sel!(isFlipped),
+            is_flipped as unsafe extern "C-unwind" fn(_, _) -> _,
+        );
+        b.register() as *const objc2::runtime::AnyClass as usize
+    });
+    raw as *const objc2::runtime::AnyClass
+}
+
+unsafe fn new_flip(f: NSRect) -> Obj {
+    let cls: &'static objc2::runtime::AnyClass = &*flip_class();
+    let v: Allocated<AnyObject> = msg_send![cls, alloc];
+    let v: Retained<AnyObject> = msg_send![v, initWithFrame: f];
+    Retained::into_raw(v)
+}
+
+unsafe fn flip(parent: Obj, f: NSRect) -> Obj {
+    let v = new_flip(f);
+    add(parent, v, f)
+}
+
+unsafe fn paragraph(
+    gap: f64,
+    before: f64,
+    after: f64,
+    head: f64,
+    first: f64,
+) -> Retained<AnyObject> {
+    let style: Retained<AnyObject> = msg_send![class!(NSMutableParagraphStyle), new];
+    let _: () = msg_send![&*style, setLineSpacing: gap];
+    let _: () = msg_send![&*style, setParagraphSpacingBefore: before];
+    let _: () = msg_send![&*style, setParagraphSpacing: after];
+    let _: () = msg_send![&*style, setHeadIndent: head];
+    let _: () = msg_send![&*style, setFirstLineHeadIndent: first];
+    let _: () = msg_send![&*style, setLineBreakMode: 0isize];
+    style
+}
+
+unsafe fn attrs(font: Obj, color: Obj, style: &AnyObject) -> Obj {
+    let dict: Obj = msg_send![class!(NSMutableDictionary), dictionary];
+    let _: () = msg_send![dict, setObject: font, forKey: &*ns("NSFont")];
+    let _: () = msg_send![dict, setObject: color, forKey: &*ns("NSColor")];
+    let _: () = msg_send![dict, setObject: style, forKey: &*ns("NSParagraphStyle")];
+    dict
+}
+
+unsafe fn sys_font(size: f64, weight: f64) -> Obj {
+    msg_send![class!(NSFont), systemFontOfSize: size, weight: weight]
+}
+
+unsafe fn mono_font(size: f64) -> Obj {
+    msg_send![class!(NSFont), monospacedSystemFontOfSize: size, weight: 0.0f64]
+}
+
+unsafe fn append(out: &AnyObject, text: &str, attrs: Obj) {
+    if text.is_empty() {
+        return;
+    }
+    let a: Allocated<AnyObject> = msg_send![class!(NSAttributedString), alloc];
+    let a: Retained<AnyObject> = msg_send![a, initWithString: &*ns(text), attributes: attrs];
+    let _: () = msg_send![out, appendAttributedString: &*a];
+}
+
+unsafe fn new_mutable() -> Retained<AnyObject> {
+    msg_send![class!(NSMutableAttributedString), new]
+}
+
+// Measure an attributed string inside max_w using the same wrapping UIKit/CoreText uses.
+unsafe fn measure_attr(a: &AnyObject, max_w: f64) -> NSSize {
+    let r: NSRect = msg_send![
+        a,
+        boundingRectWithSize: NSSize::new(max_w.max(8.), 1e7),
+        options: 3usize
+    ];
+    NSSize::new(r.size.width.ceil(), r.size.height.ceil())
+}
+
+// Split one markdown line into styled inline runs: plain, bold, code, link.
+fn inline_runs(line: &str) -> Vec<(String, u8)> {
+    let mut runs = Vec::new();
+    let mut buf = String::new();
+    let mut bold = false;
+    let mut code = false;
+    let mut chars = line.chars().peekable();
+    fn flush(buf: &mut String, runs: &mut Vec<(String, u8)>, bold: bool, code: bool) {
+        if !buf.is_empty() {
+            let kind = if code {
+                2
+            } else if bold {
+                1
+            } else {
+                0
+            };
+            runs.push((std::mem::take(buf), kind));
+        }
+    }
+    while let Some(c) = chars.next() {
+        match c {
+            '*' if chars.peek() == Some(&'*') && !code => {
+                chars.next();
+                flush(&mut buf, &mut runs, bold, code);
+                bold = !bold;
+            }
+            '`' => {
+                flush(&mut buf, &mut runs, bold, code);
+                code = !code;
+            }
+            '[' if !code => {
+                // [text](url) -> keep the visible text as a link-colored run.
+                let mut label = String::new();
+                let mut closed = false;
+                let mut look = chars.clone();
+                while let Some(n) = look.next() {
+                    if n == ']' {
+                        if look.peek() == Some(&'(') {
+                            closed = true;
+                        }
+                        break;
+                    }
+                    label.push(n);
+                }
+                if closed && !label.is_empty() {
+                    flush(&mut buf, &mut runs, bold, code);
+                    let label_len = label.chars().count();
+                    runs.push((label, 3));
+                    // Skip the label and the (url) target.
+                    let mut skip = 0;
+                    while skip < label_len + 1 {
+                        chars.next();
+                        skip += 1;
+                    }
+                    if chars.peek() == Some(&'(') {
+                        chars.next();
+                        for n in chars.by_ref() {
+                            if n == ')' {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    buf.push('[');
+                }
+            }
+            _ => buf.push(c),
+        }
+    }
+    flush(&mut buf, &mut runs, bold, code);
+    runs
+}
+
+unsafe fn plain_attr(
+    text: &str,
+    size: f64,
+    weight: f64,
+    color: Obj,
+    gap: f64,
+) -> Retained<AnyObject> {
+    let out = new_mutable();
+    let style = paragraph(gap, 0., 0., 0., 0.);
+    append(&out, text, attrs(sys_font(size, weight), color, &style));
+    out
+}
+
+// Lightweight markdown renderer: headings, lists, code fences, bold, inline
+// code and links. Keeps WaLi answers readable without an embedded web view.
+unsafe fn markdown_attr(text: &str) -> Retained<AnyObject> {
+    let out = new_mutable();
+    let mut code_block = false;
+    let mut first = true;
+    let mut blank = false;
+    for raw in text.split('\n') {
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with("```") {
+            code_block = !code_block;
+            continue;
+        }
+        if !code_block && trimmed.is_empty() {
+            blank = true;
+            continue;
+        }
+        let (body, size, weight, color, gap, before, after, head, prefix): (
+            String,
+            f64,
+            f64,
+            Obj,
+            f64,
+            f64,
+            f64,
+            f64,
+            Option<&str>,
+        ) = if code_block {
+            (
+                raw.to_owned(),
+                12.5,
+                0.0,
+                rgb(72, 78, 90),
+                2.5,
+                0.,
+                0.,
+                12.,
+                None,
+            )
+        } else if let Some(stripped) = trimmed.strip_prefix("### ") {
+            (
+                stripped.to_owned(),
+                15.5,
+                0.36,
+                ink(),
+                LINE_GAP,
+                8.,
+                2.,
+                0.,
+                None,
+            )
+        } else if let Some(stripped) = trimmed.strip_prefix("## ") {
+            (
+                stripped.to_owned(),
+                17.,
+                0.38,
+                ink(),
+                LINE_GAP,
+                11.,
+                3.,
+                0.,
+                None,
+            )
+        } else if let Some(stripped) = trimmed.strip_prefix("# ") {
+            (
+                stripped.to_owned(),
+                19.,
+                0.40,
+                ink(),
+                LINE_GAP,
+                12.,
+                3.,
+                0.,
+                None,
+            )
+        } else if let Some(stripped) = trimmed.strip_prefix("> ") {
+            (
+                stripped.to_owned(),
+                BODY,
+                0.0,
+                text_muted(),
+                LINE_GAP,
+                1.,
+                1.,
+                10.,
+                None,
+            )
+        } else if let Some(stripped) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
+        {
+            (
+                stripped.to_owned(),
+                BODY,
+                0.0,
+                ink(),
+                LINE_GAP,
+                1.,
+                1.,
+                16.,
+                Some("•  "),
+            )
+        } else if let Some(stripped) = trimmed.strip_prefix("---") {
+            if stripped.trim().is_empty() {
+                (
+                    "────────────────".into(),
+                    11.,
+                    0.0,
+                    text_faint(),
+                    6.,
+                    4.,
+                    4.,
+                    0.,
+                    None,
+                )
+            } else {
+                (raw.to_owned(), BODY, 0.0, ink(), LINE_GAP, 0., 0., 0., None)
+            }
+        } else {
+            (raw.to_owned(), BODY, 0.0, ink(), LINE_GAP, 0., 0., 0., None)
+        };
+        let before = if first {
+            0.
+        } else if blank {
+            before.max(8.)
+        } else {
+            before
+        };
+        blank = false;
+        let style = paragraph(gap, before, after, head, 0.);
+        let bold_font = sys_font(size, weight.max(0.36));
+        let normal_font = sys_font(size, weight);
+        if let Some(p) = prefix {
+            append(&out, p, attrs(normal_font, ink(), &style));
+        }
+        for (piece, kind) in inline_runs(&body) {
+            let (font, col) = match kind {
+                1 => (bold_font, color),
+                2 => (mono_font((size - 1.).max(11.5)), rgb(180, 70, 50)),
+                3 => (normal_font, rgb(47, 107, 246)),
+                _ => (normal_font, color),
+            };
+            append(&out, &piece, attrs(font, col, &style));
+        }
+        // Every line carries its own paragraph style, so terminate it here.
+        append(&out, "\n", attrs(normal_font, color, &style));
+        first = false;
+    }
+    out
+}
+
+unsafe fn style_label(label: Obj, attr: &AnyObject) {
+    let _: () = msg_send![label, setAttributedStringValue: attr];
+}
+
+unsafe fn make_label(
+    parent: Obj,
+    text: &str,
+    size: f64,
+    weight: f64,
+    color: Obj,
+    single: bool,
+) -> Obj {
+    let v: Obj = msg_send![class!(NSTextField), labelWithString: &*ns(text)];
+    let _: () = msg_send![v, setBordered: Bool::NO];
+    let _: () = msg_send![v, setBezeled: Bool::NO];
+    let _: () = msg_send![v, setEditable: Bool::NO];
+    let _: () = msg_send![v, setDrawsBackground: Bool::NO];
+    let _: () = msg_send![v, setFocusRingType: 1usize];
+    let _: () = msg_send![v, setSelectable: Bool::NO];
+    if single {
+        let _: () = msg_send![v, setUsesSingleLineMode: Bool::YES];
+        let _: () = msg_send![v, setMaximumNumberOfLines: 1isize];
+        let _: () = msg_send![v, setLineBreakMode: 4isize];
+        let cell: Obj = msg_send![v, cell];
+        let _: () = msg_send![cell, setWraps: Bool::NO];
+        let _: () = msg_send![cell, setLineBreakMode: 4isize];
+    } else {
+        let _: () = msg_send![v, setUsesSingleLineMode: Bool::NO];
+        let _: () = msg_send![v, setMaximumNumberOfLines: 0isize];
+        let cell: Obj = msg_send![v, cell];
+        let _: () = msg_send![cell, setWraps: Bool::YES];
+        let _: () = msg_send![cell, setLineBreakMode: 0isize];
+    }
+    let v = add(parent, v, rect(0., 0., 10., 10.));
+    let style = paragraph(if single { 0. } else { LINE_GAP }, 0., 0., 0., 0.);
+    let a: Allocated<AnyObject> = msg_send![class!(NSAttributedString), alloc];
+    let a: Retained<AnyObject> = msg_send![a, initWithString: &*ns(text), attributes: attrs(sys_font(size, weight), color, &style)];
+    let _: () = msg_send![v, setAttributedStringValue: &*a];
+    v
+}
+
+unsafe fn circle(parent: Obj, size: f64, color: Obj) -> Obj {
+    let v = group(parent, rect(0., 0., size, size));
+    let _: () = msg_send![v, setWantsLayer: Bool::YES];
+    let layer: Obj = msg_send![v, layer];
+    let cg: *mut island::CGColor = msg_send![color, CGColor];
+    let _: () = msg_send![layer, setBackgroundColor: cg];
+    let _: () = msg_send![layer, setCornerRadius: size / 2.];
+    v
+}
+
+unsafe fn set_circle_color(v: Obj, color: Obj) {
+    let layer: Obj = msg_send![v, layer];
+    let cg: *mut island::CGColor = msg_send![color, CGColor];
+    let _: () = msg_send![layer, setBackgroundColor: cg];
+}
+
+unsafe fn gradient_avatar(parent: Obj, size: f64) -> Obj {
+    let v = group(parent, rect(0., 0., size, size));
+    let _: () = msg_send![v, setWantsLayer: Bool::YES];
+    let layer: Obj = msg_send![v, layer];
+    let _: () = msg_send![layer, setCornerRadius: size / 2.];
+    let _: () = msg_send![layer, setMasksToBounds: Bool::YES];
+    let g: Retained<AnyObject> = msg_send![class!(CAGradientLayer), new];
+    let _: () = msg_send![&*g, setFrame: rect(0., 0., size, size)];
+    let a: *mut island::CGColor = msg_send![rgb(60, 159, 249), CGColor];
+    let b: *mut island::CGColor = msg_send![rgb(202, 86, 249), CGColor];
+    let colors = [a, b];
+    let arr: Obj = msg_send![
+        class!(NSArray),
+        arrayWithObjects: colors.as_ptr() as *const Obj,
+        count: 2usize
+    ];
+    let _: () = msg_send![&*g, setColors: arr];
+    let _: () = msg_send![&*g, setStartPoint: NSPoint::new(0., 0.5)];
+    let _: () = msg_send![&*g, setEndPoint: NSPoint::new(1., 0.5)];
+    let _: () = msg_send![layer, addSublayer: &*g];
+    let image: Obj = msg_send![
+        class!(NSImage),
+        imageWithSystemSymbolName: &*ns("waveform"),
+        accessibilityDescription: &*ns("")
+    ];
+    if !image.is_null() {
+        let cfg: Obj = msg_send![
+            class!(NSImageSymbolConfiguration),
+            configurationWithPointSize: size * 0.52,
+            weight: 0.36f64
+        ];
+        let sym: Obj = msg_send![image, imageWithSymbolConfiguration: cfg];
+        let iv: Retained<AnyObject> = msg_send![class!(NSImageView), new];
+        let iv = add(v, Retained::as_ptr(&iv) as Obj, rect(0., 0., size, size));
+        let _: () = msg_send![iv, setImage: sym];
+        let _: () = msg_send![iv, setContentTintColor: rgb(255, 255, 255)];
+        let _: () = msg_send![iv, setImageScaling: 3usize];
+    }
+    v
+}
+
+unsafe fn symbol_image(name: &str, point: f64, color: Obj) -> Obj {
+    let iv: Retained<AnyObject> = msg_send![class!(NSImageView), new];
+    let iv = Retained::into_raw(iv);
+    let image: Obj = msg_send![
+        class!(NSImage),
+        imageWithSystemSymbolName: &*ns(name),
+        accessibilityDescription: &*ns("")
+    ];
+    if !image.is_null() {
+        let cfg: Obj = msg_send![
+            class!(NSImageSymbolConfiguration),
+            configurationWithPointSize: point,
+            weight: 0.28f64
+        ];
+        let sym: Obj = msg_send![image, imageWithSymbolConfiguration: cfg];
+        let _: () = msg_send![iv, setImage: sym];
+    }
+    let _: () = msg_send![iv, setContentTintColor: color];
+    let _: () = msg_send![iv, setImageScaling: 3usize];
+    iv
+}
+
+// Tolerant JSON value reader: agent log details are shortened before logging.
+fn arg(args: &str, key: &str) -> String {
+    let needle = format!("\"{key}\":\"");
+    let Some(start) = args.find(&needle) else {
+        return String::new();
+    };
+    let rest = &args[start + needle.len()..];
+    let mut out = String::new();
+    let mut escaped = false;
+    for c in rest.chars() {
+        if escaped {
+            if c != '"' && c != '\\' {
+                out.push('\\');
+            }
+            out.push(c);
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            break;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn clip(text: &str, max: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= max {
+        text.to_owned()
+    } else {
+        format!("{}…", text.chars().take(max).collect::<String>())
+    }
+}
+
+fn short_url(raw: &str) -> String {
+    let rest = raw.split("://").nth(1).unwrap_or(raw);
+    let rest = rest.strip_prefix("www.").unwrap_or(rest);
+    clip(rest.trim_end_matches('/'), 30)
+}
+
+fn trimmed_num(v: f64, decimals: usize) -> String {
+    let text = format!("{v:.decimals$}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+fn format_tokens(n: u64) -> String {
+    if n < 1_000 {
+        n.to_string()
+    } else if n < 1_000_000 {
+        format!("{}K", trimmed_num(n as f64 / 1_000., 1))
+    } else {
+        format!("{}M", trimmed_num(n as f64 / 1_000_000., 2))
+    }
+}
+
+fn format_elapsed(secs: f64) -> String {
+    let secs = secs.max(0.);
+    if secs < 60. {
+        return format!("{:.1}s", secs);
+    }
+    let total = secs.round() as u64;
+    if total < 3_600 {
+        format!("{}m{:02}s", total / 60, total % 60)
+    } else {
+        format!("{}h{:02}m", total / 3_600, (total % 3_600) / 60)
+    }
+}
+
+struct ToolView {
+    symbol: &'static str,
+    action: String,
+    detail: String,
+}
+
+fn tool_view(name: &str, args: &str) -> ToolView {
+    let (symbol, action, detail): (&'static str, String, String) = match name {
+        "web_search" => (
+            "magnifyingglass",
+            "搜索".into(),
+            clip(&arg(args, "query"), 26),
+        ),
+        "browser_search" => (
+            "globe",
+            "在浏览器搜索".into(),
+            clip(&arg(args, "query"), 24),
+        ),
+        "open_app" => (
+            "arrow.up.forward.app",
+            "打开应用".into(),
+            clip(&arg(args, "name"), 20),
+        ),
+        "open_url" => ("link", "打开网页".into(), short_url(&arg(args, "url"))),
+        "read_page" => ("doc.text", "读取网页".into(), short_url(&arg(args, "url"))),
+        "write_desktop_file" => {
+            let ext = if arg(args, "ext") == "md" { ".md" } else { "" };
+            (
+                "square.and.pencil",
+                "保存到桌面".into(),
+                format!("{}{ext}", clip(&arg(args, "title"), 20)),
+            )
+        }
+        "find_apps" => (
+            "magnifyingglass.circle",
+            "查找应用".into(),
+            clip(&arg(args, "keyword"), 20),
+        ),
+        "ui_find" => ("scope", "定位".into(), clip(&arg(args, "label"), 20)),
+        "ui_click" => (
+            "cursorarrow.click",
+            "点击".into(),
+            clip(&arg(args, "label"), 20),
+        ),
+        "ui_wait" => ("hourglass", "等待".into(), clip(&arg(args, "label"), 20)),
+        "ui_type" => ("pencil", "填写".into(), clip(&arg(args, "label"), 20)),
+        "ui_check" => (
+            "checkmark.square",
+            if arg(args, "checked") == "true" {
+                "勾选".into()
+            } else {
+                "取消勾选".into()
+            },
+            clip(&arg(args, "label"), 20),
+        ),
+        "type_text" => ("keyboard", "输入文字".into(), clip(&arg(args, "text"), 22)),
+        "key_press" => ("keyboard", "按键".into(), clip(&arg(args, "key"), 14)),
+        other => ("wrench.and.screwdriver", clip(other, 16), String::new()),
+    };
+    ToolView {
+        symbol,
+        action,
+        detail,
+    }
+}
+
+fn failed_note(detail: &str) -> bool {
+    detail.starts_with("工具执行失败")
+        || detail.starts_with("已取消")
+        || detail.starts_with("未找到")
+        || detail.starts_with("错误")
+        || detail.starts_with("缺少")
+}
+
+unsafe fn make_step(parent: Obj, tv: ToolView, state: State) -> Step {
+    let tint = match state {
+        State::Running => rgb(blue().0, blue().1, blue().2),
+        State::Done => text_faint(),
+        State::Failed => danger(),
+    };
+    let icon = symbol_image(tv.symbol, 11.5, tint);
+    let icon = add(parent, icon, rect(0., 0., 15., 15.));
+    let action = make_label(parent, &tv.action, 12.5, 0.30, text_muted(), true);
+    let detail = make_label(parent, &tv.detail, 12.5, 0.0, text_faint(), true);
+    let inline = if tv.detail.is_empty() {
+        tv.action.clone()
+    } else {
+        format!("{} {}", tv.action, tv.detail)
+    };
+    Step {
+        icon,
+        action,
+        detail,
+        action_text: tv.action,
+        inline,
+        inline_detail: tv.detail,
+        state,
+        symbol: tv.symbol,
+        y: 0.,
+    }
+}
+
+unsafe fn restyle_step(step: &Step) {
+    let (color, symbol) = match step.state {
+        State::Running => (rgb(blue().0, blue().1, blue().2), step.symbol),
+        State::Done => (text_faint(), step.symbol),
+        State::Failed => (danger(), "exclamationmark.triangle"),
+    };
+    let image: Obj = msg_send![
+        class!(NSImage),
+        imageWithSystemSymbolName: &*ns(symbol),
+        accessibilityDescription: &*ns("")
+    ];
+    if !image.is_null() {
+        let cfg: Obj = msg_send![
+            class!(NSImageSymbolConfiguration),
+            configurationWithPointSize: 11.5f64,
+            weight: 0.28f64
+        ];
+        let sym: Obj = msg_send![image, imageWithSymbolConfiguration: cfg];
+        let _: () = msg_send![step.icon, setImage: sym];
+    }
+    let _: () = msg_send![step.icon, setContentTintColor: color];
+}
+
+impl Transcript {
+    pub unsafe fn build(chat: Obj, delegate: Obj) -> Self {
+        let scroll: Retained<AnyObject> = msg_send![class!(NSScrollView), new];
+        let scroll = add(
+            chat,
+            Retained::as_ptr(&scroll) as Obj,
+            rect(18., 150., DOC_W, VIEW_H),
+        );
+        let _: () = msg_send![scroll, setHasVerticalScroller: Bool::YES];
+        let _: () = msg_send![scroll, setHasHorizontalScroller: Bool::NO];
+        let _: () = msg_send![scroll, setAutohidesScrollers: Bool::YES];
+        let _: () = msg_send![scroll, setDrawsBackground: Bool::NO];
+        let _: () = msg_send![scroll, setBorderType: 0usize];
+        let doc = new_flip(rect(0., 0., DOC_W, VIEW_H));
+        let _: () = msg_send![scroll, setDocumentView: doc];
+        // Session summary line pinned above the transcript: model, tokens,
+        // and overall processing time ("已处理 14m22s").
+        let bar_left = make_label(chat, "", 11., 0.0, text_faint(), true);
+        let _: () = msg_send![bar_left, setFrame: rect(22., 387., 330., 16.)];
+        let _: () = msg_send![bar_left, setHidden: Bool::YES];
+        let bar_right = make_label(chat, "", 11., 0.30, text_muted(), true);
+        let _: () = msg_send![bar_right, setAlignment: 1isize];
+        let _: () = msg_send![bar_right, setFrame: rect(352., 387., 156., 16.)];
+        let _: () = msg_send![bar_right, setHidden: Bool::YES];
+        Self {
+            scroll,
+            doc,
+            delegate,
+            bar_left,
+            bar_right,
+            bar_visible: false,
+            covered: false,
+            bar_left_text: String::new(),
+            bar_right_text: String::new(),
+            model: String::new(),
+            busy: false,
+            session_prompt: 0,
+            session_completion: 0,
+            session_secs: 0.,
+            blocks: Vec::new(),
+            height: 0.,
+        }
+    }
+    pub unsafe fn set_covered(&mut self, covered: bool) {
+        if self.covered == covered {
+            return;
+        }
+        self.covered = covered;
+        self.bar_right_text.clear();
+        self.refresh_bar();
+    }
+    unsafe fn refresh_bar(&mut self) {
+        let visible = !self.covered && !self.blocks.is_empty() && !self.model.is_empty();
+        if visible != self.bar_visible {
+            let hidden = Bool::new(!visible);
+            let _: () = msg_send![self.bar_left, setHidden: hidden];
+            let _: () = msg_send![self.bar_right, setHidden: hidden];
+            self.bar_visible = visible;
+        }
+        if !visible {
+            return;
+        }
+        let left = if self.session_prompt + self.session_completion > 0 {
+            format!(
+                "{}  ·  累计 {} tokens",
+                self.model,
+                format_tokens(self.session_prompt + self.session_completion)
+            )
+        } else {
+            self.model.clone()
+        };
+        if left != self.bar_left_text {
+            let _: () = msg_send![self.bar_left, setStringValue: &*ns(&left)];
+            self.bar_left_text = left;
+        }
+        if self.busy {
+            return;
+        }
+        let right = format!("已处理 {}", format_elapsed(self.session_secs));
+        if right != self.bar_right_text {
+            let _: () = msg_send![self.bar_right, setStringValue: &*ns(&right)];
+            self.bar_right_text = right;
+        }
+    }
+    pub unsafe fn start_busy(&mut self, model: &str) {
+        if !model.trim().is_empty() {
+            self.model = model.trim().to_owned();
+        }
+        self.busy = true;
+        self.bar_right_text.clear();
+        self.refresh_bar();
+        let text = "正在处理 0.0s".to_owned();
+        let _: () = msg_send![self.bar_right, setStringValue: &*ns(&text)];
+        self.bar_right_text = text;
+    }
+    pub unsafe fn tick_busy(&mut self, secs: f64) {
+        if !self.busy {
+            return;
+        }
+        let text = format!("正在处理 {}", format_elapsed(secs));
+        if text != self.bar_right_text {
+            let _: () = msg_send![self.bar_right, setStringValue: &*ns(&text)];
+            self.bar_right_text = text;
+        }
+    }
+    pub unsafe fn stop_busy(&mut self) {
+        if !self.busy {
+            return;
+        }
+        self.busy = false;
+        self.bar_right_text.clear();
+        self.refresh_bar();
+    }
+    // Record usage for the answer that just finished: per-answer footer with
+    // elapsed time, model, token split and a copy button.
+    pub unsafe fn finish_answer(&mut self, model: &str, prompt: u64, completion: u64, secs: f64) {
+        if !model.trim().is_empty() {
+            self.model = model.trim().to_owned();
+        }
+        self.busy = false;
+        self.session_prompt += prompt;
+        self.session_completion += completion;
+        self.session_secs += secs;
+        let follow = self.at_bottom();
+        let idx = match self.blocks.last() {
+            Some(Block::Assistant(a)) if !a.text.trim().is_empty() => self.blocks.len() - 1,
+            _ => usize::MAX,
+        };
+        if idx != usize::MAX {
+            let mut meta = format!("已处理 {}", format_elapsed(secs));
+            if prompt + completion > 0 {
+                if !self.model.is_empty() {
+                    meta.push_str(&format!("  ·  {}", self.model));
+                }
+                meta.push_str(&format!(
+                    "  ·  输入 {} · 输出 {} tokens",
+                    format_tokens(prompt),
+                    format_tokens(completion)
+                ));
+            }
+            if let Some(Block::Assistant(a)) = self.blocks.get_mut(idx) {
+                let _: () = msg_send![a.footer, setStringValue: &*ns(&meta)];
+                let _: () = msg_send![a.footer, setHidden: Bool::NO];
+                let _: () = msg_send![a.copy, setHidden: Bool::NO];
+                a.meta = true;
+            }
+            self.relayout(follow);
+        }
+        self.bar_right_text.clear();
+        self.refresh_bar();
+    }
+    pub unsafe fn copy_answer(&mut self, index: usize) {
+        let Some(Block::Assistant(a)) = self.blocks.get(index) else {
+            return;
+        };
+        if a.text.trim().is_empty() {
+            return;
+        }
+        let text = a.text.clone();
+        let pb: Obj = msg_send![class!(NSPasteboard), generalPasteboard];
+        let _: () = msg_send![pb, clearContents];
+        let ok: Bool = msg_send![
+            pb,
+            setString: &*ns(&text),
+            forType: &*ns("public.utf8-plain-text")
+        ];
+        if !ok.as_bool() {
+            return;
+        }
+        let _: () = msg_send![a.copy, setTitle: &*ns("已复制")];
+        let _: () = msg_send![a.copy, setContentTintColor: rgb(blue().0, blue().1, blue().2)];
+        let block = block2::RcBlock::new(move |timer: Obj| {
+            let _: () = msg_send![timer, invalidate];
+            super::dispatch(|app| app.reset_copy(index as isize));
+        });
+        let _: Obj = msg_send![
+            class!(NSTimer),
+            scheduledTimerWithTimeInterval: 1.6f64,
+            repeats: Bool::NO,
+            block: &*block
+        ];
+    }
+    pub unsafe fn reset_copy(&mut self, index: usize) {
+        if let Some(Block::Assistant(a)) = self.blocks.get(index) {
+            let _: () = msg_send![a.copy, setTitle: &*ns("复制")];
+            let _: () = msg_send![a.copy, setContentTintColor: text_muted()];
+        }
+    }
+    unsafe fn at_bottom(&self) -> bool {
+        let vis: NSRect = msg_send![self.scroll, documentVisibleRect];
+        vis.origin.y + vis.size.height >= self.height - 24.
+    }
+    unsafe fn scroll_to_end(&self) {
+        let y = (self.height - 6.).max(0.);
+        let _: Bool = msg_send![self.doc, scrollRectToVisible: rect(0., y, 1., 6.)];
+    }
+    pub unsafe fn clear(&mut self) {
+        for block in self.blocks.drain(..) {
+            let v = match block {
+                Block::User(u) => u.view,
+                Block::Assistant(a) => a.view,
+                Block::Activity(a) => a.view,
+            };
+            let _: () = msg_send![v, removeFromSuperview];
+        }
+        self.height = 0.;
+        self.busy = false;
+        self.session_prompt = 0;
+        self.session_completion = 0;
+        self.session_secs = 0.;
+        self.bar_left_text.clear();
+        self.bar_right_text.clear();
+        self.refresh_bar();
+        let _: () = msg_send![self.doc, setFrame: rect(0., 0., DOC_W, VIEW_H)];
+        let clip: Obj = msg_send![self.scroll, contentView];
+        let _: () = msg_send![self.scroll, reflectScrolledClipView: clip];
+    }
+    unsafe fn apply_height(&self) {
+        let _: () = msg_send![self.doc, setFrame: rect(0., 0., DOC_W, self.height.max(VIEW_H))];
+    }
+    // Toggle an activity card by its block index (header click).
+    pub unsafe fn toggle(&mut self, index: usize) {
+        let follow = self.at_bottom();
+        let Some(Block::Activity(act)) = self.blocks.get_mut(index) else {
+            return;
+        };
+        act.expanded = !act.expanded;
+        act.manual = true;
+        self.relayout(follow);
+    }
+    unsafe fn make_activity(&self, index: usize) -> ActivityBlock {
+        let view = flip(self.doc, rect(PAD_X, 0., CONTENT_W, 30.));
+        let _: () = msg_send![view, setWantsLayer: Bool::YES];
+        let layer: Obj = msg_send![view, layer];
+        let bg: *mut island::CGColor = msg_send![wash_fill(), CGColor];
+        let edge: *mut island::CGColor = msg_send![rgb(234, 236, 240), CGColor];
+        let _: () = msg_send![layer, setBackgroundColor: bg];
+        let _: () = msg_send![layer, setBorderColor: edge];
+        let _: () = msg_send![layer, setBorderWidth: 0.6f64];
+        let _: () = msg_send![layer, setCornerRadius: 11f64];
+        let dot = circle(view, 7., rgb(169, 172, 180));
+        let header: Obj = msg_send![
+            class!(NSButton),
+            buttonWithTitle: &*ns("执行过程"),
+            target: self.delegate,
+            action: sel!(toggleActivity:)
+        ];
+        let _: () = msg_send![header, setTag: index as isize];
+        let _: () = msg_send![header, setBordered: Bool::NO];
+        let _: () = msg_send![header, setFocusRingType: 1usize];
+        let _: () = msg_send![header, setAlignment: 0isize];
+        let _: () = msg_send![header, setFont: sys_font(12.5, 0.30)];
+        let _: () = msg_send![header, setContentTintColor: text_muted()];
+        let _: () = msg_send![header, setImagePosition: 2usize];
+        let _: () = msg_send![header, setImageScaling: 0usize];
+        let header = add(view, header, rect(0., 0., 100., HEADER_H));
+        ActivityBlock {
+            view,
+            header,
+            dot,
+            steps: Vec::new(),
+            started: Instant::now(),
+            running: true,
+            expanded: true,
+            manual: false,
+            failed: false,
+            y: 0.,
+            h: 30.,
+        }
+    }
+    unsafe fn push_step(&mut self, tv: ToolView, state: State) -> usize {
+        let follow = self.at_bottom();
+        let index = match self.blocks.last() {
+            Some(Block::Activity(_)) => self.blocks.len() - 1,
+            _ => {
+                let act = self.make_activity(self.blocks.len());
+                self.blocks.push(Block::Activity(act));
+                self.blocks.len() - 1
+            }
+        };
+        if let Some(Block::Activity(act)) = self.blocks.get_mut(index) {
+            act.running = true;
+            act.failed = false;
+            if state == State::Failed {
+                act.failed = true;
+            }
+            if !act.manual {
+                act.expanded = true;
+            }
+            let step = make_step(act.view, tv, state);
+            act.steps.push(step);
+            self.refresh_activity(index);
+        }
+        self.relayout(follow);
+        index
+    }
+    unsafe fn refresh_activity(&mut self, index: usize) {
+        let Some(Block::Activity(act)) = self.blocks.get_mut(index) else {
+            return;
+        };
+        let title = if act.running {
+            match act.steps.last() {
+                Some(step) => format!("正在执行 · {}", clip(&step.inline, 34)),
+                None => "正在执行…".into(),
+            }
+        } else {
+            let failed = act
+                .steps
+                .iter()
+                .filter(|s| s.state == State::Failed)
+                .count();
+            let secs = act.started.elapsed().as_secs_f64();
+            if failed > 0 {
+                format!("已执行 {} 步 · {} 项失败", act.steps.len(), failed)
+            } else {
+                format!("已完成 {} 步 · {:.1} 秒", act.steps.len(), secs)
+            }
+        };
+        let _: () = msg_send![act.header, setTitle: &*ns(&format!("  {title}"))];
+        let _: () = msg_send![act.header, setTag: index as isize];
+        let chevron = if act.expanded {
+            "chevron.down"
+        } else {
+            "chevron.right"
+        };
+        let image: Obj = msg_send![
+            class!(NSImage),
+            imageWithSystemSymbolName: &*ns(chevron),
+            accessibilityDescription: &*ns("")
+        ];
+        if !image.is_null() {
+            let cfg: Obj = msg_send![
+                class!(NSImageSymbolConfiguration),
+                configurationWithPointSize: 11f64,
+                weight: 0.25f64
+            ];
+            let sym: Obj = msg_send![image, imageWithSymbolConfiguration: cfg];
+            let _: () = msg_send![act.header, setImage: sym];
+        }
+        let any_failed = act.steps.iter().any(|s| s.state == State::Failed);
+        let dot_color = if act.running {
+            rgb(blue().0, blue().1, blue().2)
+        } else if any_failed || act.failed {
+            danger()
+        } else {
+            rgb(169, 172, 180)
+        };
+        set_circle_color(act.dot, dot_color);
+        // Single finished step is shown flat: no card chrome, no header.
+        let flat = !act.running && act.steps.len() == 1;
+        let layer: Obj = msg_send![act.view, layer];
+        let (bg, border) = if flat {
+            (
+                msg_send![class!(NSColor), clearColor],
+                msg_send![class!(NSColor), clearColor],
+            )
+        } else {
+            (wash_fill(), rgb(234, 236, 240))
+        };
+        let bgc: *mut island::CGColor = msg_send![bg, CGColor];
+        let brc: *mut island::CGColor = msg_send![border, CGColor];
+        let _: () = msg_send![layer, setBackgroundColor: bgc];
+        let _: () = msg_send![layer, setBorderColor: brc];
+        let _: () = msg_send![act.header, setHidden: Bool::new(flat)];
+        let _: () = msg_send![act.dot, setHidden: Bool::new(flat)];
+        let _ = index;
+    }
+    unsafe fn finish_activity(&mut self) {
+        let idx = match self.blocks.last() {
+            Some(Block::Activity(a)) if a.running => self.blocks.len() - 1,
+            _ => return,
+        };
+        if let Some(Block::Activity(act)) = self.blocks.get_mut(idx) {
+            act.running = false;
+            if !act.manual {
+                act.expanded = false;
+            }
+        }
+        self.refresh_activity(idx);
+    }
+    pub unsafe fn end_activity(&mut self) {
+        let follow = self.at_bottom();
+        self.finish_activity();
+        self.busy = false;
+        self.bar_right_text.clear();
+        self.refresh_bar();
+        self.relayout(follow);
+    }
+    unsafe fn relayout(&mut self, follow: bool) {
+        let mut y = 2.;
+        let mut prev: Option<u8> = None; // 0 user, 1 assistant, 2 activity
+        for i in 0..self.blocks.len() {
+            let kind = match &self.blocks[i] {
+                Block::User(_) => 0,
+                Block::Assistant(_) => 1,
+                Block::Activity(_) => 2,
+            };
+            if let Some(prev_kind) = prev {
+                y += match (prev_kind, kind) {
+                    (0, 0) => 14.,
+                    (0, 1) => 12.,
+                    (0, 2) => 10.,
+                    (1, 0) => 18.,
+                    (1, 1) => 14.,
+                    (1, 2) => 12.,
+                    (2, 0) => 14.,
+                    (2, 1) => 12.,
+                    _ => 10.,
+                };
+            }
+            match &mut self.blocks[i] {
+                Block::User(u) => {
+                    let max_bubble = CONTENT_W * 0.80;
+                    let max_text = max_bubble - 28.;
+                    let attr = plain_attr(&u.text, BODY, 0., rgb(255, 255, 255), 3.5);
+                    let ts = measure_attr(&attr, max_text);
+                    let bw = (ts.width + 28. + 2.).min(max_bubble).max(44.);
+                    let bh = (ts.height + 20.).max(36.);
+                    let bx = (CONTENT_W - bw).max(0.);
+                    let _: () = msg_send![u.view, setFrame: rect(PAD_X, y, CONTENT_W, bh)];
+                    let _: () = msg_send![u.bubble, setFrame: rect(bx, 0., bw, bh)];
+                    let _: () = msg_send![u.label, setFrame: rect(bx + 14., 9., bw - 28. + 2., ts.height + 3.)];
+                    u.y = y;
+                    u.h = bh;
+                    y += bh;
+                }
+                Block::Assistant(a) => {
+                    let attr = markdown_attr(&a.text);
+                    let ts = if a.text.trim().is_empty() {
+                        NSSize::new(0., 17.)
+                    } else {
+                        measure_attr(&attr, CONTENT_W)
+                    };
+                    let top = 24.;
+                    // The measured markdown block already ends with a blank
+                    // line from its trailing newline; tuck the meta row there.
+                    let meta_y = top + ts.height - 16.;
+                    let h = if a.meta {
+                        meta_y + 26.
+                    } else {
+                        top + ts.height + 2.
+                    };
+                    let _: () = msg_send![a.view, setFrame: rect(PAD_X, y, CONTENT_W, h)];
+                    let _: () = msg_send![a.avatar, setFrame: rect(0., 1., 18., 18.)];
+                    let _: () = msg_send![a.name, setFrame: rect(24., 1., 60., 18.)];
+                    let _: () =
+                        msg_send![a.label, setFrame: rect(0., top, CONTENT_W, ts.height + 4.)];
+                    if a.meta {
+                        let _: () = msg_send![
+                            a.footer,
+                            setFrame: rect(
+                                0.,
+                                meta_y,
+                                (CONTENT_W - 46.).max(40.),
+                                16.
+                            )
+                        ];
+                        let _: () = msg_send![
+                            a.copy,
+                            setFrame: rect(CONTENT_W - 42., meta_y - 2., 42., 19.)
+                        ];
+                    }
+                    if !a.text.trim().is_empty() {
+                        style_label(a.label, &attr);
+                    }
+                    a.y = y;
+                    a.h = h;
+                    y += h;
+                }
+                Block::Activity(act) => {
+                    let flat = !act.running && act.steps.len() == 1;
+                    let show_steps = flat || act.expanded || act.running;
+                    let inner_w = CONTENT_W - CARD_PAD_X * 2.;
+                    let card_h = if flat {
+                        22.
+                    } else {
+                        let rows = if show_steps {
+                            act.steps.len() as f64 * STEP_H + 2.
+                        } else {
+                            0.
+                        };
+                        CARD_PAD_Y * 2. + HEADER_H + rows
+                    };
+                    let _: () = msg_send![act.view, setFrame: rect(PAD_X, y, CONTENT_W, card_h)];
+                    if flat {
+                        let _: () = msg_send![act.header, setHidden: Bool::new(true)];
+                        let _: () = msg_send![act.dot, setHidden: Bool::new(true)];
+                    } else {
+                        let _: () = msg_send![act.header, setHidden: Bool::new(false)];
+                        let _: () = msg_send![act.dot, setHidden: Bool::new(false)];
+                        let _: () = msg_send![act.dot, setFrame: rect(CARD_PAD_X, CARD_PAD_Y + (HEADER_H - 7.) / 2., 7., 7.)];
+                        let _: () = msg_send![act.header, setFrame: rect(CARD_PAD_X + 14., CARD_PAD_Y, inner_w - 14., HEADER_H)];
+                    }
+                    let step_x = if flat { 2. } else { CARD_PAD_X + 3. };
+                    let mut sy = if flat { 3. } else { CARD_PAD_Y + HEADER_H + 2. };
+                    for step in &mut act.steps {
+                        let visible = show_steps;
+                        let _: () = msg_send![step.icon, setHidden: Bool::new(!visible)];
+                        let _: () = msg_send![step.action, setHidden: Bool::new(!visible)];
+                        let _: () = msg_send![step.detail, setHidden: Bool::new(!visible)];
+                        if !visible {
+                            continue;
+                        }
+                        let aw = measure_attr(
+                            &plain_attr(&step.action_text, 12.5, 0.30, text_muted(), 0.),
+                            9999.,
+                        )
+                        .width;
+                        let action_w = aw.min(inner_w - 60.);
+                        let detail_x = step_x + 19. + action_w + 6.;
+                        let detail_w = (CONTENT_W - CARD_PAD_X - 3. - detail_x).max(20.);
+                        let _: () = msg_send![step.icon, setFrame: rect(step_x, sy + 3., 15., 15.)];
+                        let _: () = msg_send![step.action, setFrame: rect(step_x + 19., sy + 1., action_w + 2., 18.)];
+                        let _: () = msg_send![step.detail, setFrame: rect(detail_x, sy + 1., detail_w, 18.)];
+                        step.y = sy;
+                        sy += STEP_H;
+                    }
+                    act.y = y;
+                    act.h = card_h;
+                    y += card_h;
+                }
+            }
+            prev = Some(kind);
+        }
+        self.height = y + 10.;
+        self.apply_height();
+        self.refresh_bar();
+        if follow {
+            self.scroll_to_end();
+        }
+    }
+    unsafe fn push_assistant(&mut self, text: String, streaming: bool) {
+        let follow = self.at_bottom();
+        let view = flip(self.doc, rect(PAD_X, 0., CONTENT_W, 40.));
+        let avatar = gradient_avatar(view, 18.);
+        let name = make_label(view, "WaLi", 11.5, 0.38, text_muted(), true);
+        let label = make_label(view, "", BODY, 0., ink(), false);
+        let footer = make_label(view, "", 11., 0.0, text_faint(), true);
+        let _: () = msg_send![footer, setHidden: Bool::YES];
+        let index = self.blocks.len();
+        let copy: Obj = msg_send![
+            class!(NSButton),
+            buttonWithTitle: &*ns("复制"),
+            target: self.delegate,
+            action: sel!(copyAnswer:)
+        ];
+        let _: () = msg_send![copy, setTag: index as isize];
+        let _: () = msg_send![copy, setBordered: Bool::NO];
+        let _: () = msg_send![copy, setFocusRingType: 1usize];
+        let _: () = msg_send![copy, setAlignment: 1isize];
+        let _: () = msg_send![copy, setFont: sys_font(11., 0.30)];
+        let _: () = msg_send![copy, setContentTintColor: text_muted()];
+        let _: () = msg_send![copy, setHidden: Bool::YES];
+        let copy = add(view, copy, rect(0., 0., 42., 19.));
+        self.blocks.push(Block::Assistant(AssistantBlock {
+            view,
+            avatar,
+            name,
+            label,
+            footer,
+            copy,
+            text,
+            meta: false,
+            y: 0.,
+            h: 40.,
+            streaming,
+        }));
+        self.relayout(follow);
+    }
+    pub unsafe fn push(&mut self, who: &str, msg: &str) {
+        let msg = msg.trim_end_matches('\n');
+        if msg.trim().is_empty() {
+            return;
+        }
+        match who {
+            "你" => {
+                self.finish_activity();
+                let view = flip(self.doc, rect(PAD_X, 0., CONTENT_W, 40.));
+                let b = card(
+                    view,
+                    rect(0., 0., 40., 20.),
+                    rgb(blue().0, blue().1, blue().2),
+                    16.,
+                    false,
+                );
+                let l = make_label(view, msg, BODY, 0., rgb(255, 255, 255), false);
+                self.blocks.push(Block::User(UserBlock {
+                    view,
+                    bubble: b,
+                    label: l,
+                    text: msg.to_owned(),
+                    y: 0.,
+                    h: 40.,
+                }));
+                self.relayout(true);
+            }
+            "WaLi" => {
+                self.finish_activity();
+                self.push_assistant(msg.to_owned(), false);
+            }
+            "智能体 · 任务" => {}
+            "智能体 · 调用" => {
+                let (name, args) = msg.split_once(' ').unwrap_or((msg, ""));
+                if name == "finish" {
+                    // finish ends the turn; it is not a user-visible step.
+                    return;
+                }
+                let tv = tool_view(name, args);
+                self.push_step(tv, State::Running);
+            }
+            "智能体 · 结果" => {
+                let failed = failed_note(msg);
+                let idx = match self.blocks.last() {
+                    Some(Block::Activity(a)) if a.running => self.blocks.len() - 1,
+                    _ => return,
+                };
+                let follow = self.at_bottom();
+                if let Some(Block::Activity(act)) = self.blocks.get_mut(idx) {
+                    let Some(step) = act
+                        .steps
+                        .iter_mut()
+                        .rev()
+                        .find(|s| s.state == State::Running)
+                    else {
+                        return;
+                    };
+                    if failed {
+                        step.state = State::Failed;
+                        act.failed = true;
+                        let clean = msg
+                            .trim_start_matches("工具执行失败：")
+                            .trim_start_matches("工具执行失败")
+                            .trim();
+                        let detail = clip(clean, 30);
+                        let _: () = msg_send![step.detail, setStringValue: &*ns(&detail)];
+                        step.inline_detail = detail;
+                        step.inline = format!("{} {}", step.action_text, step.inline_detail);
+                    } else {
+                        step.state = State::Done;
+                        let _: () =
+                            msg_send![step.detail, setStringValue: &*ns(&step.inline_detail)];
+                    }
+                    restyle_step(step);
+                }
+                self.refresh_activity(idx);
+                self.relayout(follow);
+            }
+            "智能体 · 补充" => {
+                self.push_step(
+                    ToolView {
+                        symbol: "sparkles",
+                        action: "补充说明".into(),
+                        detail: clip(msg, 26),
+                    },
+                    State::Done,
+                );
+            }
+            "智能体 · 提醒" => {
+                self.push_step(
+                    ToolView {
+                        symbol: "bell",
+                        action: "继续完成".into(),
+                        detail: clip(msg, 24),
+                    },
+                    State::Done,
+                );
+            }
+            "已停止" => {
+                let follow = self.at_bottom();
+                let idx = match self.blocks.last() {
+                    Some(Block::Activity(_)) => self.blocks.len() - 1,
+                    _ => {
+                        let act = self.make_activity(self.blocks.len());
+                        self.blocks.push(Block::Activity(act));
+                        self.blocks.len() - 1
+                    }
+                };
+                if let Some(Block::Activity(act)) = self.blocks.get_mut(idx) {
+                    act.failed = true;
+                    act.running = false;
+                    let step = make_step(
+                        act.view,
+                        ToolView {
+                            symbol: "xmark.circle",
+                            action: "已停止".into(),
+                            detail: clip(msg, 26),
+                        },
+                        State::Failed,
+                    );
+                    act.steps.push(step);
+                }
+                self.refresh_activity(idx);
+                self.relayout(follow);
+            }
+            _ => {
+                let (symbol, action) = if let Some(rest) = who.strip_prefix("计划 · ") {
+                    ("list.bullet", format!("执行计划 · {rest}"))
+                } else {
+                    match who {
+                        "联网检索" => ("globe", "联网检索".into()),
+                        "改口" => ("arrow.triangle.2.circlepath", "改口".into()),
+                        "队列" => ("text.append", "队列".into()),
+                        "已定位" => ("scope", "已定位".into()),
+                        "进度" => ("checkmark.circle", "进度".into()),
+                        "等待授权" => ("lock.shield", "等待授权".into()),
+                        "听写草稿 · 未发送" => ("mic.fill", "听写草稿".into()),
+                        other => ("circle.fill", clip(other, 16)),
+                    }
+                };
+                self.push_step(
+                    ToolView {
+                        symbol,
+                        action,
+                        detail: clip(msg, 34),
+                    },
+                    State::Done,
+                );
+            }
+        }
+    }
+    pub unsafe fn begin_assistant(&mut self) {
+        self.finish_activity();
+        self.push_assistant(String::new(), true);
+    }
+    pub unsafe fn stream(&mut self, delta: &str) {
+        let follow = self.at_bottom();
+        let Some(Block::Assistant(a)) = self.blocks.last_mut() else {
+            return;
+        };
+        if !a.streaming {
+            return;
+        }
+        a.text.push_str(delta);
+        self.relayout(follow);
+    }
+    pub unsafe fn finish_stream(&mut self) {
+        let follow = self.at_bottom();
+        match self.blocks.last_mut() {
+            Some(Block::Assistant(a)) if a.streaming => {
+                a.streaming = false;
+                a.text = a.text.trim_end().to_owned();
+            }
+            _ => return,
+        }
+        self.relayout(follow);
+    }
+    pub unsafe fn interrupt_stream(&mut self, note: &str) {
+        let follow = self.at_bottom();
+        self.finish_activity();
+        if let Some(Block::Assistant(a)) = self.blocks.last_mut()
+            && a.streaming
+        {
+            a.streaming = false;
+            a.text.push_str(&format!("\n\n_{note}_"));
+        }
+        self.relayout(follow);
+    }
+}
