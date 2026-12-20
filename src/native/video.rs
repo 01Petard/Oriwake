@@ -1,5 +1,7 @@
 // SCStream owns its output callback. Local OCR never shares frames. Only an approved look-at-screen task can export a frame.
 use super::*;
+mod feedback;
+pub(super) use feedback::{Reference, tooltip};
 use std::sync::{
     Mutex,
     atomic::{AtomicU64, Ordering},
@@ -30,6 +32,8 @@ impl Drop for Pixel {
     }
 }
 struct Latest {
+    received: Option<Instant>,
+    meter: Option<feedback::Meter>,
     pixel: Option<Pixel>,
     revision: u64,
     query: Option<String>,
@@ -37,6 +41,8 @@ struct Latest {
     pending: bool,
 }
 static STATE: Mutex<Latest> = Mutex::new(Latest {
+    received: None,
+    meter: None,
     pixel: None,
     revision: 0,
     query: None,
@@ -49,6 +55,9 @@ pub fn stop() {
     let mut state = STATE.lock().unwrap();
     ACTIVE.store(0, Ordering::Release);
     state.pixel = None;
+    state.received = None;
+    state.meter = None;
+    NEW.notify_all();
     state.query = None;
     state.hit = None;
     state.revision += 1;
@@ -115,21 +124,22 @@ unsafe extern "C-unwind" fn frame(_: &AnyObject, _: Sel, stream: Obj, sample: Ob
         return;
     }
     FRAMES.fetch_add(1, Ordering::Relaxed);
+    state.received = Some(Instant::now());
     state.pixel = Some(Pixel(CFRetain(pixel)));
     if state.query.is_some() {
         state.pending = true;
     }
     NEW.notify_all();
 }
+#[repr(C)]
+struct CVBuffer {
+    _private: [u8; 0],
+}
+unsafe impl objc2::encode::RefEncode for CVBuffer {
+    const ENCODING_REF: objc2::encode::Encoding =
+        objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("__CVBuffer", &[]));
+}
 pub(super) unsafe fn locate(pixel: Obj, query: &str) -> Option<NSRect> {
-    #[repr(C)]
-    struct CVBuffer {
-        _private: [u8; 0],
-    }
-    unsafe impl objc2::encode::RefEncode for CVBuffer {
-        const ENCODING_REF: objc2::encode::Encoding =
-            objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("__CVBuffer", &[]));
-    }
     let pixel = pixel.cast::<CVBuffer>();
     objc2::rc::autoreleasepool(|_| {
         let handler: Allocated<AnyObject> = msg_send![class!(VNImageRequestHandler), alloc];
@@ -277,10 +287,17 @@ pub unsafe fn start(tx: UiSender, id: u64) {
         let filter: Allocated<AnyObject> = msg_send![class!(SCContentFilter), alloc];
         let filter: Retained<AnyObject> = msg_send![filter,initWithDisplay:display,excludingApplications:excluded,exceptingWindows:empty];
         let config: Retained<AnyObject> = msg_send![class!(SCStreamConfiguration), new];
-        let width: isize = msg_send![display, width];
-        let height: isize = msg_send![display, height];
-        let _: () = msg_send![&*config,setWidth:width as usize];
-        let _: () = msg_send![&*config,setHeight:height as usize];
+        let area: NSRect = msg_send![&*filter, contentRect];
+        let scale: f32 = msg_send![&*filter, pointPixelScale];
+        let width = (area.size.width * scale as f64).round() as usize;
+        let height = (area.size.height * scale as f64).round() as usize;
+        if width == 0 || height == 0 {
+            return fail("无法确定屏幕像素尺寸");
+        }
+        let _: () = msg_send![&*config,setWidth:width];
+        let _: () = msg_send![&*config,setHeight:height];
+        let _: () = msg_send![&*config,setPixelFormat:u32::from_be_bytes(*b"BGRA")];
+        let _: () = msg_send![&*config,setShowsCursor:Bool::NO];
         let stream: Allocated<AnyObject> = msg_send![class!(SCStream), alloc];
         let stream: Retained<AnyObject> =
             msg_send![stream,initWithFilter:&*filter,configuration:&*config,delegate:NIL];
@@ -305,10 +322,13 @@ pub unsafe fn start(tx: UiSender, id: u64) {
         // A static desktop may deliver only the initial frame, before start completion.
         let handle = Retained::as_ptr(&stream) as usize;
         {
-            let _guard = STATE.lock().unwrap();
+            let mut state = STATE.lock().unwrap();
             if GENERATION.load(Ordering::Acquire) != id {
                 return;
             }
+            state.meter = Some(feedback::Meter::new());
+            state.received = None;
+            state.pixel = None;
             FRAMES.store(0, Ordering::Relaxed);
             ACTIVE.store(handle as u64, Ordering::Release);
         }
@@ -361,36 +381,12 @@ pub(super) fn resolve_latest(query: &str, after: &mut u64) -> Result<Option<NSRe
     Ok(hit)
 }
 
-// Work on a retained frame, never on the capture queue. Sharing requires an
-// explicit per-task approval in the chat panel.
-pub(super) fn observation(image: bool, after: Option<u64>) -> Result<String, String> {
-    let (pixel, generation) = {
-        let state = STATE.lock().unwrap();
-        let (state, timeout) = NEW
-            .wait_timeout_while(state, std::time::Duration::from_secs(2), |s| {
-                s.pixel.is_none() || after.is_some_and(|n| FRAMES.load(Ordering::Relaxed) <= n)
-            })
-            .unwrap();
-        if timeout.timed_out() && after.is_some() {
-            return Err("操作后没有收到新画面，无法核实结果，请查看原窗口".into());
-        }
-        let p = state
-            .pixel
-            .as_ref()
-            .ok_or("没有收到屏幕帧，请检查录屏权限")?;
-        (
-            Pixel(unsafe { CFRetain(p.0) }),
-            GENERATION.load(Ordering::Acquire),
-        )
-    };
-    let result = objc2::rc::autoreleasepool(|_| unsafe {
-        let ci: Obj = msg_send![class!(CIImage),imageWithCVPixelBuffer:pixel.0];
-        encode_observation(ci, image)
-    })?;
-    if generation == 0 || GENERATION.load(Ordering::Acquire) != generation {
-        return Err("屏幕感知已变化".into());
-    }
-    Ok(result)
+pub(super) fn observation(
+    image: bool,
+    after: Option<u64>,
+    cancel: &crate::task::Cancel,
+) -> Result<(String, Reference), String> {
+    Reference::acquire(after, cancel)?.encode(image)
 }
 unsafe fn encode_observation(ci: Obj, image: bool) -> Result<String, &'static str> {
     if ci.is_null() {

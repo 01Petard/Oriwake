@@ -258,6 +258,7 @@ impl App {
         }
         use crate::intent::{self, Act};
         let act = intent::classify(&trimmed);
+        self.start = Instant::now();
         let task_active = self.job.is_some();
         let busy = task_active || self.suspended.is_some();
         let replying = self.session.busy && !busy;
@@ -292,8 +293,10 @@ impl App {
                     if !from_queue {
                         self.add("你", &trimmed);
                     }
-                    self.takeover(false);
-                    set(self.status, "已暂停 · 说“继续”或点继续后重新定位");
+                    self.takeover("收到暂停指令");
+                    if self.suspended.is_some() {
+                        set(self.status, "已暂停 · 说“继续”或点继续后重新定位");
+                    }
                 } else if replying {
                     self.cancel_request();
                     set(self.status, "已停止回答 · 可以继续提问");
@@ -615,6 +618,12 @@ impl App {
             .finish_answer(&model, prompt, completion, secs);
     }
     unsafe fn local_answer(&mut self, answer: &str) {
+        self.show_answer(answer);
+        let secs = self.start.elapsed().as_secs_f64();
+        let model = self.profile.model.clone();
+        self.transcript.borrow_mut().finish_local(&model, secs);
+    }
+    unsafe fn show_answer(&mut self, answer: &str) {
         self.add("WaLi", answer);
         if self.settings.speak_enabled {
             self.playback.feed(answer, true)
@@ -669,7 +678,7 @@ impl App {
                 if self.suspended.is_some() {
                     self.resume()
                 } else {
-                    self.takeover(false)
+                    self.takeover("已手动让出控制")
                 }
             }
             16 => self.toggle_compact(),
@@ -974,7 +983,7 @@ impl App {
                     }
                     if self.utterance.is_none() {
                         if self.job.is_some() {
-                            self.takeover(false)
+                            self.takeover("检测到语音输入")
                         } else if self.suspended.is_none() {
                             self.cancel_request();
                         }
@@ -1279,6 +1288,22 @@ pub fn run() {
                 a.add("测试", "初始化");
                 a.stop();
                 a.tick();
+                a.clear_log();
+                a.add("你", "搜索并整理到桌面 md");
+                a.begin_job();
+                a.job.as_mut().unwrap().agent = true;
+                a.add("智能体 · 调用", r#"web_search {"query":"示例"}"#);
+                let revision = a.session.revision;
+                a.moving(8., 0.);
+                a.passive_input("检测到滚轮操作");
+                assert!(a.job.is_some() && a.session.revision == revision);
+                a.takeover("检测到键盘输入");
+                assert!(a.job.is_none() && a.session.revision != revision);
+                assert!(text(a.status).contains("检测到键盘输入"));
+                a.transcript.borrow().check_interrupted();
+                println!(
+                    "background search ignores motion and scroll, explicit takeover leaves no completed step"
+                );
                 println!("native UI initialized");
                 return;
             }
@@ -1302,8 +1327,10 @@ pub fn run() {
                             let dy: f64 = msg_send![e, deltaY];
                             a.moving(dx, dy)
                         }
+                    } else if kind == 22 {
+                        a.passive_input("检测到滚轮操作")
                     } else {
-                        a.takeover(false)
+                        a.takeover("检测到鼠标按下或拖动")
                     }
                 });
             });
@@ -1317,7 +1344,7 @@ pub fn run() {
                 let code: u16 = msg_send![e, keyCode];
                 let flags: usize = msg_send![e, modifierFlags];
                 if code != 49 || flags & 0x60000 != 0x60000 {
-                    dispatch(|a| a.takeover(false));
+                    dispatch(|a| a.takeover("检测到键盘输入"));
                 }
                 if code == 53 {
                     let _ = tx.send(Event::Escape);
@@ -1364,7 +1391,7 @@ pub fn run() {
                     if matches!(code, 36 | 49 | 76) && responder == a.confirm {
                         return;
                     }
-                    a.takeover(false);
+                    a.takeover("检测到键盘输入");
                 });
                 e
             });

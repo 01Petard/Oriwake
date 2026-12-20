@@ -722,9 +722,6 @@ impl App {
             || self.query.is_some();
         let empty: usize = msg_send![msg_send_string(self.log), length];
         let landing = empty == 0 && !self.demo.active && idle;
-        self.transcript
-            .borrow_mut()
-            .set_covered(self.access.visible);
         let ui = &mut self.island;
         hide(ui.welcome, !landing || self.access.visible);
         hide(ui.scroll, landing || self.access.visible);
@@ -805,6 +802,11 @@ impl App {
                     ink()
                 },
             );
+        }
+        if self.video.is_some()
+            && let Some(tip) = video::tooltip()
+        {
+            let _: () = msg_send![self.video_button,setToolTip:&*ns(&tip)];
         }
         if self.compact {
             hide(ui.mini_stop, !busy);
@@ -926,6 +928,32 @@ impl App {
         self.profile = Profile::preset(3);
         self.refresh_surface();
         export(self.island.chat, &format!("{dir}/chat.png"));
+        self.add("你", "你好");
+        self.add(
+            "WaLi",
+            "你好，我是 WaLi。可以直接让我打开应用、操作窗口，或者提问。",
+        );
+        let model = self.profile.model.clone();
+        self.transcript.borrow_mut().finish_local(&model, 0.02);
+        self.refresh_surface();
+        export(self.island.chat, &format!("{dir}/greeting.png"));
+        self.clear_log();
+        self.refresh_surface();
+        self.add("你", "打开浏览器搜索小傅哥");
+        self.transcript.borrow_mut().start_busy("deepseek-flash");
+        for tool in ["browser_search", "web_search"] {
+            self.add("智能体 · 调用", &format!("{tool} {{}}"));
+            self.add("智能体 · 结果", "搜索完成");
+        }
+        self.refresh_surface();
+        export(self.island.chat, &format!("{dir}/running.png"));
+        self.add("WaLi", "已在默认浏览器打开搜索「小傅哥」的结果页面。");
+        self.transcript
+            .borrow_mut()
+            .finish_answer("deepseek-flash", 5300, 130, 1.4);
+        self.refresh_surface();
+        export(self.island.chat, &format!("{dir}/steps.png"));
+        self.clear_log();
         self.show_access(None);
         export(self.island.chat, &format!("{dir}/access.png"));
         video::check_encoding(&format!("{dir}/access.png"));

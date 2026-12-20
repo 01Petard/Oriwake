@@ -1,7 +1,7 @@
 // Conversation surface: clean bubbles for the user, plain markdown answers
 // for WaLi, and tool calls folded into one collapsible activity card per run.
 use super::*;
-use island::{card, group, ink, rgb};
+use island::{group, ink, rgb};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -9,16 +9,19 @@ use std::time::Instant;
 unsafe extern "C" {}
 
 const DOC_W: f64 = 500.;
-const VIEW_H: f64 = 226.;
+const VIEW_H: f64 = 252.;
 const PAD_X: f64 = 8.;
 const CONTENT_W: f64 = DOC_W - PAD_X * 2. - 8.;
-const BODY: f64 = 14.5;
-const LINE_GAP: f64 = 4.5;
+const BODY: f64 = 13.;
+const LINE_GAP: f64 = 4.;
 const CARD_PAD_X: f64 = 10.;
 const CARD_PAD_Y: f64 = 7.;
 const HEADER_H: f64 = 24.;
 const STEP_H: f64 = 21.;
-
+const META_SIZE: f64 = 10.5;
+const STEP_SIZE: f64 = 11.5;
+const COPY_W: f64 = 64.;
+const COPY_H: f64 = 21.;
 fn blue() -> (u8, u8, u8) {
     (47, 107, 246)
 }
@@ -34,7 +37,15 @@ unsafe fn danger() -> Obj {
 unsafe fn wash_fill() -> Obj {
     rgb(246, 247, 249)
 }
-
+unsafe fn hairline() -> Obj {
+    rgb(232, 234, 239)
+}
+unsafe fn success() -> Obj {
+    rgb(28, 152, 96)
+}
+unsafe fn accent() -> Obj {
+    rgb(blue().0, blue().1, blue().2)
+}
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum State {
     Running,
@@ -45,6 +56,7 @@ enum State {
 struct UserBlock {
     view: Obj,
     bubble: Obj,
+    gradient: Obj,
     label: Obj,
     text: String,
     y: f64,
@@ -53,8 +65,6 @@ struct UserBlock {
 
 struct AssistantBlock {
     view: Obj,
-    avatar: Obj,
-    name: Obj,
     label: Obj,
     footer: Obj,
     copy: Obj,
@@ -84,6 +94,7 @@ struct ActivityBlock {
     steps: Vec<Step>,
     started: Instant,
     running: bool,
+    interrupted: bool,
     expanded: bool,
     manual: bool,
     failed: bool,
@@ -92,6 +103,11 @@ struct ActivityBlock {
 }
 
 enum Block {
+    Header {
+        view: Obj,
+        summary: Obj,
+        text: String,
+    },
     User(UserBlock),
     Assistant(AssistantBlock),
     Activity(ActivityBlock),
@@ -101,16 +117,9 @@ pub struct Transcript {
     pub scroll: Obj,
     doc: Obj,
     delegate: Obj,
-    bar_left: Obj,
-    bar_right: Obj,
-    bar_visible: bool,
-    // The permission overlay occupies the transcript area; the pinned summary
-    // line would collide with its header, so hide it while covered.
-    covered: bool,
-    bar_left_text: String,
-    bar_right_text: String,
     model: String,
     busy: bool,
+    turn_at: Option<Instant>,
     session_prompt: u64,
     session_completion: u64,
     session_secs: f64,
@@ -319,10 +328,10 @@ unsafe fn markdown_attr(text: &str) -> Retained<AnyObject> {
         ) = if code_block {
             (
                 raw.to_owned(),
-                12.5,
+                11.5,
                 0.0,
                 rgb(72, 78, 90),
-                2.5,
+                2.,
                 0.,
                 0.,
                 12.,
@@ -331,11 +340,11 @@ unsafe fn markdown_attr(text: &str) -> Retained<AnyObject> {
         } else if let Some(stripped) = trimmed.strip_prefix("### ") {
             (
                 stripped.to_owned(),
-                15.5,
+                14.,
                 0.36,
                 ink(),
                 LINE_GAP,
-                8.,
+                7.,
                 2.,
                 0.,
                 None,
@@ -343,11 +352,11 @@ unsafe fn markdown_attr(text: &str) -> Retained<AnyObject> {
         } else if let Some(stripped) = trimmed.strip_prefix("## ") {
             (
                 stripped.to_owned(),
-                17.,
+                15.5,
                 0.38,
                 ink(),
                 LINE_GAP,
-                11.,
+                10.,
                 3.,
                 0.,
                 None,
@@ -355,11 +364,11 @@ unsafe fn markdown_attr(text: &str) -> Retained<AnyObject> {
         } else if let Some(stripped) = trimmed.strip_prefix("# ") {
             (
                 stripped.to_owned(),
-                19.,
+                17.,
                 0.40,
                 ink(),
                 LINE_GAP,
-                12.,
+                11.,
                 3.,
                 0.,
                 None,
@@ -428,7 +437,7 @@ unsafe fn markdown_attr(text: &str) -> Retained<AnyObject> {
         for (piece, kind) in inline_runs(&body) {
             let (font, col) = match kind {
                 1 => (bold_font, color),
-                2 => (mono_font((size - 1.).max(11.5)), rgb(180, 70, 50)),
+                2 => (mono_font((size - 1.).max(11.)), rgb(180, 70, 50)),
                 3 => (normal_font, rgb(47, 107, 246)),
                 _ => (normal_font, color),
             };
@@ -497,7 +506,31 @@ unsafe fn set_circle_color(v: Obj, color: Obj) {
     let cg: *mut island::CGColor = msg_send![color, CGColor];
     let _: () = msg_send![layer, setBackgroundColor: cg];
 }
-
+// User bubble: a soft blue gradient capsule, slightly lighter at the top-left
+// so the bubble reads as a lit surface instead of flat paint.
+unsafe fn bubble(parent: Obj) -> (Obj, Obj) {
+    let v = group(parent, rect(0., 0., 40., 20.));
+    let _: () = msg_send![v, setWantsLayer: Bool::YES];
+    let layer: Obj = msg_send![v, layer];
+    let _: () = msg_send![layer, setCornerRadius: 15f64];
+    let _: () = msg_send![layer, setMasksToBounds: Bool::YES];
+    let g: Retained<AnyObject> = msg_send![class!(CAGradientLayer), new];
+    let _: () = msg_send![&*g, setFrame: rect(0., 0., 40., 20.)];
+    let a: *mut island::CGColor = msg_send![rgb(64, 132, 252), CGColor];
+    let b: *mut island::CGColor = msg_send![rgb(38, 92, 232), CGColor];
+    let colors = [a, b];
+    let arr: Obj = msg_send![
+        class!(NSArray),
+        arrayWithObjects: colors.as_ptr() as *const Obj,
+        count: 2usize
+    ];
+    let _: () = msg_send![&*g, setColors: arr];
+    let _: () = msg_send![&*g, setStartPoint: NSPoint::new(0., 1.)];
+    let _: () = msg_send![&*g, setEndPoint: NSPoint::new(1., 0.)];
+    let _: () = msg_send![layer, addSublayer: &*g];
+    let g = Retained::into_raw(g);
+    (v, g)
+}
 unsafe fn gradient_avatar(parent: Obj, size: f64) -> Obj {
     let v = group(parent, rect(0., 0., size, size));
     let _: () = msg_send![v, setWantsLayer: Bool::YES];
@@ -560,7 +593,54 @@ unsafe fn symbol_image(name: &str, point: f64, color: Obj) -> Obj {
     let _: () = msg_send![iv, setImageScaling: 3usize];
     iv
 }
-
+// Swap a borderless NSButton's template icon and tint (used by the copy chip).
+unsafe fn button_icon(b: Obj, name: &str, point: f64, tint: Obj) {
+    let image: Obj = msg_send![
+        class!(NSImage),
+        imageWithSystemSymbolName: &*ns(name),
+        accessibilityDescription: &*ns("")
+    ];
+    if !image.is_null() {
+        let cfg: Obj = msg_send![
+            class!(NSImageSymbolConfiguration),
+            configurationWithPointSize: point,
+            weight: 0.30f64
+        ];
+        let sym: Obj = msg_send![image, imageWithSymbolConfiguration: cfg];
+        let _: () = msg_send![b, setImage: sym];
+    }
+    let _: () = msg_send![b, setContentTintColor: tint];
+}
+unsafe fn chip_style(b: Obj, fill: Obj, edge: Obj) {
+    let _: () = msg_send![b, setWantsLayer: Bool::YES];
+    let layer: Obj = msg_send![b, layer];
+    let bg: *mut island::CGColor = msg_send![fill, CGColor];
+    let border: *mut island::CGColor = msg_send![edge, CGColor];
+    let _: () = msg_send![layer, setBackgroundColor: bg];
+    let _: () = msg_send![layer, setBorderColor: border];
+    let _: () = msg_send![layer, setBorderWidth: 0.6f64];
+    let _: () = msg_send![layer, setCornerRadius: 7f64];
+}
+unsafe fn copy_button(view: Obj, delegate: Obj, index: usize) -> Obj {
+    let copy: Obj = msg_send![
+        class!(NSButton),
+        buttonWithTitle: &*ns("复制"),
+        target: delegate,
+        action: sel!(copyAnswer:)
+    ];
+    let _: () = msg_send![copy, setTag: index as isize];
+    let _: () = msg_send![copy, setBordered: Bool::NO];
+    let _: () = msg_send![copy, setFocusRingType: 1usize];
+    let _: () = msg_send![copy, setAlignment: 0isize];
+    let _: () = msg_send![copy, setFont: sys_font(META_SIZE, 0.26)];
+    let _: () = msg_send![copy, setImagePosition: 2usize];
+    let _: () = msg_send![copy, setImageScaling: 0usize];
+    button_icon(copy, "doc.on.doc", 9., text_muted());
+    let _: () = msg_send![copy, setToolTip: &*ns("复制这条回复的 Markdown 原文")];
+    let _: () = msg_send![copy, setAccessibilityLabel: &*ns("复制回复")];
+    chip_style(copy, wash_fill(), hairline());
+    add(view, copy, rect(0., 0., COPY_W, COPY_H))
+}
 // Tolerant JSON value reader: agent log details are shortened before logging.
 fn arg(args: &str, key: &str) -> String {
     let needle = format!("\"{key}\":\"");
@@ -711,10 +791,10 @@ unsafe fn make_step(parent: Obj, tv: ToolView, state: State) -> Step {
         State::Done => text_faint(),
         State::Failed => danger(),
     };
-    let icon = symbol_image(tv.symbol, 11.5, tint);
+    let icon = symbol_image(tv.symbol, 10.5, tint);
     let icon = add(parent, icon, rect(0., 0., 15., 15.));
-    let action = make_label(parent, &tv.action, 12.5, 0.30, text_muted(), true);
-    let detail = make_label(parent, &tv.detail, 12.5, 0.0, text_faint(), true);
+    let action = make_label(parent, &tv.action, STEP_SIZE, 0.30, text_muted(), true);
+    let detail = make_label(parent, &tv.detail, STEP_SIZE, 0.0, text_faint(), true);
     let inline = if tv.detail.is_empty() {
         tv.action.clone()
     } else {
@@ -747,7 +827,7 @@ unsafe fn restyle_step(step: &Step) {
     if !image.is_null() {
         let cfg: Obj = msg_send![
             class!(NSImageSymbolConfiguration),
-            configurationWithPointSize: 11.5f64,
+            configurationWithPointSize: 10.5f64,
             weight: 0.28f64
         ];
         let sym: Obj = msg_send![image, imageWithSymbolConfiguration: cfg];
@@ -771,27 +851,13 @@ impl Transcript {
         let _: () = msg_send![scroll, setBorderType: 0usize];
         let doc = new_flip(rect(0., 0., DOC_W, VIEW_H));
         let _: () = msg_send![scroll, setDocumentView: doc];
-        // Session summary line pinned above the transcript: model, tokens,
-        // and overall processing time ("已处理 14m22s").
-        let bar_left = make_label(chat, "", 11., 0.0, text_faint(), true);
-        let _: () = msg_send![bar_left, setFrame: rect(22., 387., 330., 16.)];
-        let _: () = msg_send![bar_left, setHidden: Bool::YES];
-        let bar_right = make_label(chat, "", 11., 0.30, text_muted(), true);
-        let _: () = msg_send![bar_right, setAlignment: 1isize];
-        let _: () = msg_send![bar_right, setFrame: rect(352., 387., 156., 16.)];
-        let _: () = msg_send![bar_right, setHidden: Bool::YES];
         Self {
             scroll,
             doc,
             delegate,
-            bar_left,
-            bar_right,
-            bar_visible: false,
-            covered: false,
-            bar_left_text: String::new(),
-            bar_right_text: String::new(),
             model: String::new(),
             busy: false,
+            turn_at: None,
             session_prompt: 0,
             session_completion: 0,
             session_secs: 0.,
@@ -799,45 +865,57 @@ impl Transcript {
             height: 0.,
         }
     }
-    pub unsafe fn set_covered(&mut self, covered: bool) {
-        if self.covered == covered {
-            return;
-        }
-        self.covered = covered;
-        self.bar_right_text.clear();
-        self.refresh_bar();
+    fn elapsed(&self) -> f64 {
+        self.turn_at
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.)
     }
-    unsafe fn refresh_bar(&mut self) {
-        let visible = !self.covered && !self.blocks.is_empty() && !self.model.is_empty();
-        if visible != self.bar_visible {
-            let hidden = Bool::new(!visible);
-            let _: () = msg_send![self.bar_left, setHidden: hidden];
-            let _: () = msg_send![self.bar_right, setHidden: hidden];
-            self.bar_visible = visible;
-        }
-        if !visible {
+    // Steps and the final reply share one header in the scrolling document.
+    unsafe fn ensure_header(&mut self) {
+        if matches!(
+            self.blocks.last(),
+            Some(Block::Header { .. } | Block::Activity(_))
+        ) {
             return;
         }
-        let left = if self.session_prompt + self.session_completion > 0 {
-            format!(
-                "{}  ·  累计 {} tokens",
-                self.model,
-                format_tokens(self.session_prompt + self.session_completion)
-            )
+        let view = flip(self.doc, rect(PAD_X, 0., CONTENT_W, 20.));
+        let avatar = gradient_avatar(view, 16.);
+        let name = make_label(view, "WaLi", 11., 0.38, text_muted(), true);
+        let summary = make_label(view, "", 11., 0., text_muted(), true);
+        let _: () = msg_send![avatar,setFrame:rect(0.,2.,16.,16.)];
+        let _: () = msg_send![name,setFrame:rect(22.,1.5,60.,16.)];
+        let _: () = msg_send![summary,setFrame:rect(0.,22.,CONTENT_W,16.)];
+        let _: () = msg_send![summary,setHidden:Bool::YES];
+        self.blocks.push(Block::Header {
+            view,
+            summary,
+            text: String::new(),
+        });
+    }
+    unsafe fn update_summary(&mut self) {
+        let mut value = if self.busy {
+            format!("正在处理 {}", format_elapsed(self.elapsed()))
         } else {
-            self.model.clone()
+            format!("累计处理 {}", format_elapsed(self.session_secs))
         };
-        if left != self.bar_left_text {
-            let _: () = msg_send![self.bar_left, setStringValue: &*ns(&left)];
-            self.bar_left_text = left;
+        let total = self.session_prompt + self.session_completion;
+        if total > 0 {
+            value.push_str(&format!("  ·  累计 {} tokens", format_tokens(total)));
         }
-        if self.busy {
-            return;
-        }
-        let right = format!("已处理 {}", format_elapsed(self.session_secs));
-        if right != self.bar_right_text {
-            let _: () = msg_send![self.bar_right, setStringValue: &*ns(&right)];
-            self.bar_right_text = right;
+        for block in self.blocks.iter_mut().rev() {
+            match block {
+                Block::User(_) => break,
+                Block::Header { summary, text, .. } => {
+                    if value != *text {
+                        let _: () = msg_send![*summary,setStringValue:&*ns(&value)];
+                        let _: () = msg_send![*summary,setTextColor:if self.busy {accent()} else {text_muted()}];
+                        let _: () = msg_send![*summary,setHidden:Bool::NO];
+                        *text = value;
+                    }
+                    break;
+                }
+                _ => {}
+            }
         }
     }
     pub unsafe fn start_busy(&mut self, model: &str) {
@@ -845,20 +923,14 @@ impl Transcript {
             self.model = model.trim().to_owned();
         }
         self.busy = true;
-        self.bar_right_text.clear();
-        self.refresh_bar();
-        let text = "正在处理 0.0s".to_owned();
-        let _: () = msg_send![self.bar_right, setStringValue: &*ns(&text)];
-        self.bar_right_text = text;
+        self.turn_at = Some(Instant::now());
+        self.ensure_header();
+        self.update_summary();
+        self.relayout(true);
     }
-    pub unsafe fn tick_busy(&mut self, secs: f64) {
-        if !self.busy {
-            return;
-        }
-        let text = format!("正在处理 {}", format_elapsed(secs));
-        if text != self.bar_right_text {
-            let _: () = msg_send![self.bar_right, setStringValue: &*ns(&text)];
-            self.bar_right_text = text;
+    pub unsafe fn tick_busy(&mut self, _secs: f64) {
+        if self.busy {
+            self.update_summary();
         }
     }
     pub unsafe fn stop_busy(&mut self) {
@@ -866,8 +938,10 @@ impl Transcript {
             return;
         }
         self.busy = false;
-        self.bar_right_text.clear();
-        self.refresh_bar();
+        if let Some(t) = self.turn_at.take() {
+            self.session_secs += t.elapsed().as_secs_f64();
+        }
+        self.update_summary();
     }
     // Record usage for the answer that just finished: per-answer footer with
     // elapsed time, model, token split and a copy button.
@@ -876,6 +950,7 @@ impl Transcript {
             self.model = model.trim().to_owned();
         }
         self.busy = false;
+        self.turn_at = None;
         self.session_prompt += prompt;
         self.session_completion += completion;
         self.session_secs += secs;
@@ -902,10 +977,12 @@ impl Transcript {
                 let _: () = msg_send![a.copy, setHidden: Bool::NO];
                 a.meta = true;
             }
-            self.relayout(follow);
         }
-        self.bar_right_text.clear();
-        self.refresh_bar();
+        self.update_summary();
+        self.relayout(follow);
+    }
+    pub unsafe fn finish_local(&mut self, model: &str, secs: f64) {
+        self.finish_answer(model, 0, 0, secs);
     }
     pub unsafe fn copy_answer(&mut self, index: usize) {
         let Some(Block::Assistant(a)) = self.blocks.get(index) else {
@@ -926,7 +1003,8 @@ impl Transcript {
             return;
         }
         let _: () = msg_send![a.copy, setTitle: &*ns("已复制")];
-        let _: () = msg_send![a.copy, setContentTintColor: rgb(blue().0, blue().1, blue().2)];
+        button_icon(a.copy, "checkmark", 9., success());
+        chip_style(a.copy, rgb(235, 248, 241), rgb(198, 232, 214));
         let block = block2::RcBlock::new(move |timer: Obj| {
             let _: () = msg_send![timer, invalidate];
             super::dispatch(|app| app.reset_copy(index as isize));
@@ -941,7 +1019,8 @@ impl Transcript {
     pub unsafe fn reset_copy(&mut self, index: usize) {
         if let Some(Block::Assistant(a)) = self.blocks.get(index) {
             let _: () = msg_send![a.copy, setTitle: &*ns("复制")];
-            let _: () = msg_send![a.copy, setContentTintColor: text_muted()];
+            button_icon(a.copy, "doc.on.doc", 9., text_muted());
+            chip_style(a.copy, wash_fill(), hairline());
         }
     }
     unsafe fn at_bottom(&self) -> bool {
@@ -955,6 +1034,7 @@ impl Transcript {
     pub unsafe fn clear(&mut self) {
         for block in self.blocks.drain(..) {
             let v = match block {
+                Block::Header { view, .. } => view,
                 Block::User(u) => u.view,
                 Block::Assistant(a) => a.view,
                 Block::Activity(a) => a.view,
@@ -963,12 +1043,10 @@ impl Transcript {
         }
         self.height = 0.;
         self.busy = false;
+        self.turn_at = None;
         self.session_prompt = 0;
         self.session_completion = 0;
         self.session_secs = 0.;
-        self.bar_left_text.clear();
-        self.bar_right_text.clear();
-        self.refresh_bar();
         let _: () = msg_send![self.doc, setFrame: rect(0., 0., DOC_W, VIEW_H)];
         let clip: Obj = msg_send![self.scroll, contentView];
         let _: () = msg_send![self.scroll, reflectScrolledClipView: clip];
@@ -1007,7 +1085,7 @@ impl Transcript {
         let _: () = msg_send![header, setBordered: Bool::NO];
         let _: () = msg_send![header, setFocusRingType: 1usize];
         let _: () = msg_send![header, setAlignment: 0isize];
-        let _: () = msg_send![header, setFont: sys_font(12.5, 0.30)];
+        let _: () = msg_send![header, setFont: sys_font(12., 0.30)];
         let _: () = msg_send![header, setContentTintColor: text_muted()];
         let _: () = msg_send![header, setImagePosition: 2usize];
         let _: () = msg_send![header, setImageScaling: 0usize];
@@ -1019,6 +1097,7 @@ impl Transcript {
             steps: Vec::new(),
             started: Instant::now(),
             running: true,
+            interrupted: false,
             expanded: true,
             manual: false,
             failed: false,
@@ -1031,6 +1110,7 @@ impl Transcript {
         let index = match self.blocks.last() {
             Some(Block::Activity(_)) => self.blocks.len() - 1,
             _ => {
+                self.ensure_header();
                 let act = self.make_activity(self.blocks.len());
                 self.blocks.push(Block::Activity(act));
                 self.blocks.len() - 1
@@ -1056,7 +1136,10 @@ impl Transcript {
         let Some(Block::Activity(act)) = self.blocks.get_mut(index) else {
             return;
         };
-        let title = if act.running {
+        let title = if act.interrupted {
+            let done = act.steps.iter().filter(|s| s.state == State::Done).count();
+            format!("任务已中断 · 已完成 {done} 步")
+        } else if act.running {
             match act.steps.last() {
                 Some(step) => format!("正在执行 · {}", clip(&step.inline, 34)),
                 None => "正在执行…".into(),
@@ -1098,14 +1181,14 @@ impl Transcript {
         let any_failed = act.steps.iter().any(|s| s.state == State::Failed);
         let dot_color = if act.running {
             rgb(blue().0, blue().1, blue().2)
-        } else if any_failed || act.failed {
+        } else if any_failed || act.failed || act.interrupted {
             danger()
         } else {
             rgb(169, 172, 180)
         };
         set_circle_color(act.dot, dot_color);
         // Single finished step is shown flat: no card chrome, no header.
-        let flat = !act.running && act.steps.len() == 1;
+        let flat = !act.running && !act.interrupted && act.steps.len() == 1;
         let layer: Obj = msg_send![act.view, layer];
         let (bg, border) = if flat {
             (
@@ -1130,18 +1213,36 @@ impl Transcript {
         };
         if let Some(Block::Activity(act)) = self.blocks.get_mut(idx) {
             act.running = false;
+            for step in act.steps.iter_mut().filter(|s| s.state == State::Running) {
+                act.interrupted = true;
+                step.state = State::Failed;
+                let _: () = msg_send![step.detail,setStringValue:&*ns("已中断，未收到执行结果")];
+                restyle_step(step);
+            }
             if !act.manual {
                 act.expanded = false;
             }
         }
         self.refresh_activity(idx);
     }
+    pub(super) unsafe fn check_interrupted(&self) {
+        let Some(Block::Activity(act)) = self.blocks.last() else {
+            panic!("missing activity")
+        };
+        assert!(act.interrupted && !act.running);
+        assert_eq!(act.steps.last().unwrap().state, State::Failed);
+        let title: *const NSString = msg_send![act.header, title];
+        assert!((*title).to_string().contains("任务已中断 · 已完成 0 步"));
+    }
     pub unsafe fn end_activity(&mut self) {
         let follow = self.at_bottom();
+        if let Some(Block::Activity(act)) = self.blocks.last_mut()
+            && act.running
+        {
+            act.interrupted = true;
+        }
         self.finish_activity();
-        self.busy = false;
-        self.bar_right_text.clear();
-        self.refresh_bar();
+        self.stop_busy();
         self.relayout(follow);
     }
     unsafe fn relayout(&mut self, follow: bool) {
@@ -1149,35 +1250,43 @@ impl Transcript {
         let mut prev: Option<u8> = None; // 0 user, 1 assistant, 2 activity
         for i in 0..self.blocks.len() {
             let kind = match &self.blocks[i] {
+                Block::Header { .. } => 3,
                 Block::User(_) => 0,
                 Block::Assistant(_) => 1,
                 Block::Activity(_) => 2,
             };
             if let Some(prev_kind) = prev {
                 y += match (prev_kind, kind) {
-                    (0, 0) => 14.,
-                    (0, 1) => 12.,
+                    (3, _) => 5.,
+                    (0, 0) => 12.,
+                    (0, 1) => 11.,
                     (0, 2) => 10.,
-                    (1, 0) => 18.,
-                    (1, 1) => 14.,
-                    (1, 2) => 12.,
-                    (2, 0) => 14.,
-                    (2, 1) => 12.,
-                    _ => 10.,
+                    (1, 0) => 16.,
+                    (1, 1) => 12.,
+                    (1, 2) => 11.,
+                    (2, 0) => 13.,
+                    (2, 1) => 11.,
+                    _ => 9.,
                 };
             }
             match &mut self.blocks[i] {
+                Block::Header { view, text, .. } => {
+                    let h = if text.is_empty() { 20. } else { 40. };
+                    let _: () = msg_send![*view,setFrame:rect(PAD_X,y,CONTENT_W,h)];
+                    y += h;
+                }
                 Block::User(u) => {
-                    let max_bubble = CONTENT_W * 0.80;
+                    let max_bubble = CONTENT_W * 0.82;
                     let max_text = max_bubble - 28.;
-                    let attr = plain_attr(&u.text, BODY, 0., rgb(255, 255, 255), 3.5);
+                    let attr = plain_attr(&u.text, BODY, 0., rgb(255, 255, 255), 3.);
                     let ts = measure_attr(&attr, max_text);
-                    let bw = (ts.width + 28. + 2.).min(max_bubble).max(44.);
-                    let bh = (ts.height + 20.).max(36.);
+                    let bw = (ts.width + 28. + 2.).min(max_bubble).max(40.);
+                    let bh = (ts.height + 17.).max(32.);
                     let bx = (CONTENT_W - bw).max(0.);
                     let _: () = msg_send![u.view, setFrame: rect(PAD_X, y, CONTENT_W, bh)];
                     let _: () = msg_send![u.bubble, setFrame: rect(bx, 0., bw, bh)];
-                    let _: () = msg_send![u.label, setFrame: rect(bx + 14., 9., bw - 28. + 2., ts.height + 3.)];
+                    let _: () = msg_send![u.gradient, setFrame: rect(0., 0., bw, bh)];
+                    let _: () = msg_send![u.label, setFrame: rect(bx + 14., 8.5, bw - 28. + 2., ts.height + 2.)];
                     u.y = y;
                     u.h = bh;
                     y += bh;
@@ -1189,18 +1298,16 @@ impl Transcript {
                     } else {
                         measure_attr(&attr, CONTENT_W)
                     };
-                    let top = 24.;
+                    let top = 0.;
                     // The measured markdown block already ends with a blank
                     // line from its trailing newline; tuck the meta row there.
-                    let meta_y = top + ts.height - 16.;
+                    let meta_y = top + ts.height - 14.;
                     let h = if a.meta {
-                        meta_y + 26.
+                        meta_y + 24.
                     } else {
                         top + ts.height + 2.
                     };
                     let _: () = msg_send![a.view, setFrame: rect(PAD_X, y, CONTENT_W, h)];
-                    let _: () = msg_send![a.avatar, setFrame: rect(0., 1., 18., 18.)];
-                    let _: () = msg_send![a.name, setFrame: rect(24., 1., 60., 18.)];
                     let _: () =
                         msg_send![a.label, setFrame: rect(0., top, CONTENT_W, ts.height + 4.)];
                     if a.meta {
@@ -1208,14 +1315,14 @@ impl Transcript {
                             a.footer,
                             setFrame: rect(
                                 0.,
-                                meta_y,
-                                (CONTENT_W - 46.).max(40.),
-                                16.
+                                meta_y + 1.,
+                                (CONTENT_W - COPY_W - 8.).max(40.),
+                                15.
                             )
                         ];
                         let _: () = msg_send![
                             a.copy,
-                            setFrame: rect(CONTENT_W - 42., meta_y - 2., 42., 19.)
+                            setFrame: rect(CONTENT_W - COPY_W, meta_y - 1., COPY_W, COPY_H)
                         ];
                     }
                     if !a.text.trim().is_empty() {
@@ -1226,7 +1333,7 @@ impl Transcript {
                     y += h;
                 }
                 Block::Activity(act) => {
-                    let flat = !act.running && act.steps.len() == 1;
+                    let flat = !act.running && !act.interrupted && act.steps.len() == 1;
                     let show_steps = flat || act.expanded || act.running;
                     let inner_w = CONTENT_W - CARD_PAD_X * 2.;
                     let card_h = if flat {
@@ -1260,7 +1367,7 @@ impl Transcript {
                             continue;
                         }
                         let aw = measure_attr(
-                            &plain_attr(&step.action_text, 12.5, 0.30, text_muted(), 0.),
+                            &plain_attr(&step.action_text, STEP_SIZE, 0.30, text_muted(), 0.),
                             9999.,
                         )
                         .width;
@@ -1282,38 +1389,23 @@ impl Transcript {
         }
         self.height = y + 10.;
         self.apply_height();
-        self.refresh_bar();
+
         if follow {
             self.scroll_to_end();
         }
     }
     unsafe fn push_assistant(&mut self, text: String, streaming: bool) {
         let follow = self.at_bottom();
+        self.ensure_header();
         let view = flip(self.doc, rect(PAD_X, 0., CONTENT_W, 40.));
-        let avatar = gradient_avatar(view, 18.);
-        let name = make_label(view, "WaLi", 11.5, 0.38, text_muted(), true);
         let label = make_label(view, "", BODY, 0., ink(), false);
-        let footer = make_label(view, "", 11., 0.0, text_faint(), true);
+        let footer = make_label(view, "", META_SIZE, 0.0, text_faint(), true);
         let _: () = msg_send![footer, setHidden: Bool::YES];
         let index = self.blocks.len();
-        let copy: Obj = msg_send![
-            class!(NSButton),
-            buttonWithTitle: &*ns("复制"),
-            target: self.delegate,
-            action: sel!(copyAnswer:)
-        ];
-        let _: () = msg_send![copy, setTag: index as isize];
-        let _: () = msg_send![copy, setBordered: Bool::NO];
-        let _: () = msg_send![copy, setFocusRingType: 1usize];
-        let _: () = msg_send![copy, setAlignment: 1isize];
-        let _: () = msg_send![copy, setFont: sys_font(11., 0.30)];
-        let _: () = msg_send![copy, setContentTintColor: text_muted()];
+        let copy = copy_button(view, self.delegate, index);
         let _: () = msg_send![copy, setHidden: Bool::YES];
-        let copy = add(view, copy, rect(0., 0., 42., 19.));
         self.blocks.push(Block::Assistant(AssistantBlock {
             view,
-            avatar,
-            name,
             label,
             footer,
             copy,
@@ -1334,17 +1426,12 @@ impl Transcript {
             "你" => {
                 self.finish_activity();
                 let view = flip(self.doc, rect(PAD_X, 0., CONTENT_W, 40.));
-                let b = card(
-                    view,
-                    rect(0., 0., 40., 20.),
-                    rgb(blue().0, blue().1, blue().2),
-                    16.,
-                    false,
-                );
+                let (b, g) = bubble(view);
                 let l = make_label(view, msg, BODY, 0., rgb(255, 255, 255), false);
                 self.blocks.push(Block::User(UserBlock {
                     view,
                     bubble: b,
+                    gradient: g,
                     label: l,
                     text: msg.to_owned(),
                     y: 0.,
@@ -1428,6 +1515,7 @@ impl Transcript {
                 let idx = match self.blocks.last() {
                     Some(Block::Activity(_)) => self.blocks.len() - 1,
                     _ => {
+                        self.ensure_header();
                         let act = self.make_activity(self.blocks.len());
                         self.blocks.push(Block::Activity(act));
                         self.blocks.len() - 1
@@ -1510,6 +1598,12 @@ impl Transcript {
         {
             a.streaming = false;
             a.text.push_str(&format!("\n\n_{note}_"));
+            if !a.meta {
+                let _: () = msg_send![a.footer, setStringValue: &*ns("已停止")];
+                let _: () = msg_send![a.footer, setHidden: Bool::NO];
+                let _: () = msg_send![a.copy, setHidden: Bool::NO];
+                a.meta = true;
+            }
         }
         self.relayout(follow);
     }

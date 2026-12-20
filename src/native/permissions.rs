@@ -315,7 +315,6 @@ impl App {
         self.access.checked = None;
         self.access.refresh();
         hide(self.access.panel, false);
-        self.transcript.borrow_mut().set_covered(true);
         set(
             self.status,
             "点「一键授权」依次完成，或逐项点「去开启」；已授权项会自动更新",
@@ -392,10 +391,8 @@ impl App {
         self.access.refresh();
         self.refresh_surface();
     }
-    // Close the overlay and restore the pinned transcript summary line.
     pub(super) unsafe fn close_access(&mut self) {
         self.access.close();
-        self.transcript.borrow_mut().set_covered(false);
     }
     pub(super) unsafe fn continue_access(&mut self) {
         self.access.checked = None;

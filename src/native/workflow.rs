@@ -1,6 +1,15 @@
 // Main-thread presenter for the desktop runner. The AX worker only sees immutable steps.
 use super::*;
 use crate::task::{self, Bounds, Cancel, Notice, Op, Plan};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+fn controls_desktop(tool: &str) -> bool {
+    !matches!(tool, "web_search" | "read_page" | "find_apps")
+}
+
 pub struct Job {
     pub pid: i32,
     cancel: Cancel,
@@ -9,6 +18,45 @@ pub struct Job {
     fallback: Option<String>,
     planner_goal: Option<String>,
     pub agent: bool,
+    desktop_active: Arc<AtomicBool>,
+}
+impl Job {
+    fn passive_takeover(&self) -> bool {
+        !self.agent || self.desktop_active.load(Ordering::Acquire)
+    }
+}
+#[test]
+fn background_research_does_not_claim_the_mouse() {
+    let mut job = Job {
+        pid: 1,
+        cancel: Cancel::default(),
+        plan: None,
+        goal: None,
+        fallback: None,
+        planner_goal: None,
+        agent: true,
+        desktop_active: Arc::default(),
+    };
+    assert!(!job.passive_takeover());
+    for tool in [
+        "web_search",
+        "read_page",
+        "find_apps",
+        "browser_search",
+        "ui_click",
+        "screen_task",
+        "write_desktop_file",
+    ] {
+        job.desktop_active
+            .store(controls_desktop(tool), Ordering::Release);
+        assert_eq!(
+            job.passive_takeover(),
+            !matches!(tool, "web_search" | "read_page" | "find_apps")
+        );
+    }
+    job.agent = false;
+    job.desktop_active.store(false, Ordering::Release);
+    assert!(job.passive_takeover());
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -148,6 +196,7 @@ impl App {
             fallback: None,
             planner_goal: None,
             agent: false,
+            desktop_active: Arc::default(),
         });
     }
     pub(super) unsafe fn offer_assist(&mut self, goal: &str, image: bool) {
@@ -217,6 +266,7 @@ impl App {
         }
         let Some(job) = self.job.as_mut() else { return };
         job.agent = true;
+        let desktop_active = job.desktop_active.clone();
         job.goal = Some(goal.into());
         self.agent_steps = 0;
         let cancel = job.cancel.clone();
@@ -240,6 +290,7 @@ impl App {
                 usage: usage.clone(),
             };
             let mut bridge = AgentBridge {
+                desktop_active,
                 tx: tx.clone(),
                 id,
                 cancel: cancel.clone(),
@@ -502,10 +553,10 @@ impl App {
             Ok(s) => {
                 if job.agent {
                     self.last_action = Some(format!("上次任务已完成。{s}"));
-                    self.local_answer(&s);
+                    self.show_answer(&s);
                 }
                 if job.plan.as_ref().is_some_and(Plan::pilot) {
-                    self.local_answer(&s);
+                    self.show_answer(&s);
                 }
                 if let Some(plan) = job.plan.as_ref() {
                     let step = plan.last();
@@ -543,14 +594,25 @@ impl App {
         }
         self.finish_turn();
     }
-    pub(super) unsafe fn takeover(&mut self, _movement: bool) {
+    pub(super) unsafe fn passive_input(&mut self, reason: &str) {
+        if !self.job.as_ref().is_some_and(Job::passive_takeover) {
+            self.motion = None;
+            return;
+        }
+        self.takeover(reason);
+    }
+    pub(super) unsafe fn takeover(&mut self, reason: &str) {
         let Some(job) = self.job.as_ref() else { return };
         let pid = job.pid;
         let rest = match &job.plan {
             Some(plan) => job.cancel.interrupt(plan),
             None => {
                 job.cancel.stop();
-                Err("已中断规划，请重新提交".into())
+                Err(if job.agent {
+                    format!("{reason}，智能体已停止，任务未完成")
+                } else {
+                    format!("{reason}，已中断规划，请重新提交")
+                })
             }
         };
         self.cancel_request();
@@ -584,11 +646,12 @@ impl App {
             fallback: None,
             planner_goal: None,
             agent: false,
+            desktop_active: Arc::default(),
         });
         self.start_plan(plan);
     }
     pub(super) unsafe fn moving(&mut self, dx: f64, dy: f64) {
-        if self.job.is_none() && self.switching.is_none() {
+        if !self.job.as_ref().is_some_and(Job::passive_takeover) {
             self.motion = None;
             return;
         }
@@ -600,7 +663,7 @@ impl App {
         *dist += dx.hypot(dy);
         if *dist >= 5. {
             self.motion = None;
-            self.takeover(true)
+            self.passive_input("检测到鼠标移动")
         }
     }
     pub(super) unsafe fn update_confirm(&self) {
@@ -768,6 +831,7 @@ impl crate::harness::Brain for ProfileBrain {
 // Bridges agent tool calls to the main thread. Launches and file opens reuse
 // the same verified Resource/Switch requests as the deterministic runner.
 struct AgentBridge {
+    desktop_active: Arc<AtomicBool>,
     tx: UiSender,
     id: u64,
     cancel: Cancel,
@@ -927,6 +991,16 @@ impl crate::harness::Tools for AgentBridge {
         args: &serde_json::Value,
         cancel: &Cancel,
     ) -> Result<String, String> {
+        // Worker-side state avoids the delay between a tool call and its UI log.
+        struct Reset(Arc<AtomicBool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _reset = Reset(self.desktop_active.clone());
+        self.desktop_active
+            .store(controls_desktop(name), Ordering::Release);
         cancel.check()?;
         let text = |key: &str| {
             args[key]
@@ -1088,6 +1162,7 @@ impl crate::harness::Tools for AgentBridge {
                 if !desktop.is_dir() {
                     return Err("找不到桌面目录".into());
                 }
+                cancel.check()?;
                 let path = draft.create_as(&desktop, ext)?;
                 let file = path
                     .file_name()

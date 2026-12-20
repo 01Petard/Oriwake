@@ -91,8 +91,21 @@ impl Settings {
         let side = SIDEBAR;
         card(root, rect(0., 0., side, CONFIG), wash(), 25., false);
         card(root, rect(side - 20., 0., 20., CONFIG), wash(), 0., false);
-        card(root, rect(side - 0.5, 8., 0.5, CONFIG - 16.), line(), 0., false);
-        icon(root, d, "返回", 18, rect(10., 500., 34., 38.), "chevron.left");
+        card(
+            root,
+            rect(side - 0.5, 8., 0.5, CONFIG - 16.),
+            line(),
+            0.,
+            false,
+        );
+        icon(
+            root,
+            d,
+            "返回",
+            18,
+            rect(10., 500., 34., 38.),
+            "chevron.left",
+        );
         label(root, "设置", rect(50., 506., 74., 26.), 18., true);
         let nav = [
             ("模型设置", "cpu", 40isize),
@@ -346,17 +359,20 @@ impl Settings {
         hide(self.auth_page, tab != 1);
         for i in 0..2 {
             hide(self.tab_bgs[i], i != tab);
-            let _: () = msg_send![self.tabs[i],setContentTintColor:if i == tab { ink() } else { muted() }];
+            let _: () =
+                msg_send![self.tabs[i],setContentTintColor:if i == tab { ink() } else { muted() }];
             typeface(self.tabs[i], 14., if i == tab { 0.42 } else { 0.18 });
         }
     }
     pub(super) unsafe fn apply_access(&mut self, s: &super::permissions::Snapshot) {
         set(self.auth_hint, &s.hint);
         let warn = s.restart || s.pending_restart.iter().any(|p| *p);
-        let _: () = msg_send![self.auth_hint,setTextColor:if warn { rgb(196, 122, 18) } else { muted() }];
+        let _: () =
+            msg_send![self.auth_hint,setTextColor:if warn { rgb(196, 122, 18) } else { muted() }];
         for (i, button) in self.auth_buttons.iter().take(3).enumerate() {
             let _: () = msg_send![*button,setTitle:&*ns(&s.titles[i])];
-            let _: () = msg_send![*button,setContentTintColor:super::permissions::tone_color(s.tones[i])];
+            let _: () =
+                msg_send![*button,setContentTintColor:super::permissions::tone_color(s.tones[i])];
         }
         let (title, tone) = match s.desktop {
             1 => ("已授权 ✓", super::permissions::TONE_GREEN),
@@ -657,6 +673,10 @@ impl Settings {
         self.edited(self.key);
         self.loaded(prev, Ok(vec!["outdated".into()]));
         assert!(!self.catalog.showing);
+        self.show_tab(1);
+        assert!(self.showing_auth());
+        self.show_tab(0);
+        assert!(!self.showing_auth());
         println!("settings: paging, search, selection, scoped key and stale response verified");
     }
     pub unsafe fn example(&mut self, show: bool) {

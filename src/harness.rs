@@ -224,12 +224,43 @@ const OBSERVATION_LIMIT: usize = 6000;
 // once to continue instead of silently dropping the user's intent.
 fn needs_desktop_file(goal: &str) -> bool {
     goal.contains("桌面")
-        && [
-            "整理", "保存", "存到", "放到", "写到", "文档", "文件", "md", "MD", "Markdown",
-            "markdown",
+        && ![
+            "文件夹",
+            "快捷方式",
+            "不要放到",
+            "不要放在",
+            "不要存到",
+            "不要创建",
         ]
         .iter()
         .any(|w| goal.contains(w))
+        && [
+            "整理", "资料", "内容", "总结", "报告", "文档", "笔记", "搜索", "结果", "文章", "md",
+            "txt", "markdown", "文本",
+        ]
+        .iter()
+        .any(|w| goal.to_ascii_lowercase().contains(w))
+        && [
+            "保存",
+            "存到",
+            "存放",
+            "放到",
+            "放在",
+            "写到",
+            "写入",
+            "生成",
+            "输出",
+            "导出",
+            "创建",
+            "新建",
+            "整理到",
+            "整理成",
+        ]
+        .iter()
+        .any(|w| goal.contains(w))
+        && !["不要保存", "不用保存", "无需保存", "不要写入", "不要生成"]
+            .iter()
+            .any(|w| goal.contains(w))
 }
 
 fn short(text: &str) -> String {
@@ -259,6 +290,14 @@ pub fn run<B: Brain, T: Tools>(
     }
     messages.push(json!({"role": "user", "content": goal}));
     let tools_schema = schemas();
+    let require_file = needs_desktop_file(goal);
+    let lower = goal.to_ascii_lowercase();
+    let markdown = require_file
+        && (lower.contains("markdown")
+            || lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| w == "md"));
+    let missing = "未收到桌面文件保存成功的回执，任务未完成";
     let mut wrote_file = false;
     let mut nudged = false;
     for _ in 0..MAX_STEPS {
@@ -275,9 +314,27 @@ pub fn run<B: Brain, T: Tools>(
                 "content": format!("用户在你执行期间补充说：{extra}（不要放弃原本的目标，先判断这句话是补充、纠正还是闲聊）")
             }));
         }
-        let turn = brain.turn(&messages, &tools_schema)?;
+        let mut turn = brain.turn(&messages, &tools_schema)?;
+        cancel.check()?;
+        if turn.calls.is_empty() && require_file && !wrote_file {
+            if nudged {
+                return Err(missing.into());
+            }
+            nudged = true;
+            log("智能体 · 提醒", "尚未保存桌面文件，继续完成");
+            messages.push(json!({"role":"assistant","content":turn.content}));
+            messages.push(json!({"role":"user","content":"尚未收到桌面文件保存回执。若资料充分，请调用 write_desktop_file 完成原任务。若无法完成，请说明原因，不要声称已保存。"}));
+            continue;
+        }
         if turn.calls.is_empty() {
             return Ok(turn.content);
+        }
+        if markdown {
+            for call in &mut turn.calls {
+                if call.name == "write_desktop_file" {
+                    call.args["ext"] = json!("md");
+                }
+            }
         }
         let calls: Vec<Value> = turn
             .calls
@@ -298,7 +355,10 @@ pub fn run<B: Brain, T: Tools>(
         for call in &turn.calls {
             cancel.check()?;
             if call.name == "finish" {
-                if needs_desktop_file(goal) && !wrote_file && !nudged {
+                if require_file && !wrote_file {
+                    if nudged {
+                        return Err(missing.into());
+                    }
                     nudged = true;
                     log("智能体 · 提醒", "尚未保存桌面文件，继续完成");
                     messages.push(json!({
@@ -502,7 +562,14 @@ mod tests {
                 );
                 Ok(Turn {
                     content: String::new(),
-                    calls: vec![call("2", "finish", json!({"summary": "已整理"}))],
+                    calls: vec![
+                        call(
+                            "2",
+                            "write_desktop_file",
+                            json!({"title":"天气","content":"天气资料"}),
+                        ),
+                        call("3", "finish", json!({"summary": "已整理"})),
+                    ],
                 })
             }
         }
@@ -520,6 +587,71 @@ mod tests {
         )
         .unwrap();
         assert_eq!(answer, "已整理");
+    }
+
+    #[test]
+    fn desktop_delivery_requires_a_receipt() {
+        let goal = "打开百度，搜索小傅哥，把搜索内容，整理后放到电脑桌面 md";
+        assert!(!needs_desktop_file("打开桌面上的 md 文件"));
+        assert!(!needs_desktop_file("在桌面新建资料文件夹"));
+        assert!(!needs_desktop_file("搜索资料，不要保存到桌面"));
+        let search = || Turn {
+            content: String::new(),
+            calls: vec![call("s", "web_search", json!({"query":"小傅哥"}))],
+        };
+        let finish = || Turn {
+            content: String::new(),
+            calls: vec![call("f", "finish", json!({"summary":"已保存"}))],
+        };
+        let plain = || Turn {
+            content: "已保存".into(),
+            calls: vec![],
+        };
+        for turns in [
+            vec![search(), plain(), finish()],
+            vec![search(), finish(), plain()],
+            vec![search(), finish(), finish()],
+        ] {
+            let mut brain = Script(turns.into());
+            let mut tools = Fake { calls: vec![] };
+            let err = run(
+                &mut brain,
+                &mut tools,
+                goal,
+                None,
+                &Cancel::default(),
+                &mut || None,
+                &mut |_, _| {},
+            )
+            .unwrap_err();
+            assert!(err.contains("未完成"));
+        }
+        let write = Turn {
+            content: String::new(),
+            calls: vec![call(
+                "w",
+                "write_desktop_file",
+                json!({"title":"资料","content":"正文","ext":"txt"}),
+            )],
+        };
+        let mut brain = Script(vec![search(), plain(), write, finish()].into());
+        let mut tools = Fake { calls: vec![] };
+        let mut logged = false;
+        let result = run(
+            &mut brain,
+            &mut tools,
+            goal,
+            None,
+            &Cancel::default(),
+            &mut || None,
+            &mut |_, detail| {
+                if detail.starts_with("write_desktop_file ") {
+                    logged = detail.contains(r#""ext":"md""#);
+                }
+            },
+        );
+        assert!(result.is_ok() && logged);
+        assert_eq!(tools.calls, ["web_search", "write_desktop_file"]);
     }
 
     #[test]

@@ -179,7 +179,7 @@ pub(in crate::native) fn key_step(
     mut notify: impl FnMut(Notice),
 ) -> Result<String, String> {
     let action = Decision::Key { key: key.into() };
-    objc2::rc::autoreleasepool(|_| unsafe { step(pid, size, &action, cancel, &mut notify) })?;
+    objc2::rc::autoreleasepool(|_| unsafe { step(pid, size, &action, cancel, &mut notify, None) })?;
     let result = format!("已向目标应用提交按键 {key}");
     notify(Notice::Verified(result.clone()));
     Ok(result)
@@ -193,7 +193,7 @@ pub(in crate::native) fn type_step(
     mut notify: impl FnMut(Notice),
 ) -> Result<String, String> {
     let action = Decision::Type { text: text.into() };
-    objc2::rc::autoreleasepool(|_| unsafe { step(pid, size, &action, cancel, &mut notify) })?;
+    objc2::rc::autoreleasepool(|_| unsafe { step(pid, size, &action, cancel, &mut notify, None) })?;
     let result = format!("已向当前文本框写入 {} 字", text.chars().count());
     notify(Notice::Verified(result.clone()));
     Ok(result)
@@ -537,6 +537,7 @@ unsafe fn step(
     decision: &Decision,
     cancel: &Cancel,
     notify: &mut impl FnMut(Notice),
+    reference: Option<&video::Reference>,
 ) -> Result<(), String> {
     let (app, window) = target(pid)?;
     let pos = decision.target(size)?;
@@ -582,6 +583,16 @@ unsafe fn step(
     };
     let (tx, rx) = mpsc::channel();
     let deadline = Instant::now() + task::CONFIRM;
+    let verify = || -> Result<(), String> {
+        if let Some(reference) = reference {
+            reference.check()?;
+            for at in pos.into_iter().chain(end) {
+                reference.verify(size, at)?;
+            }
+        }
+        Ok(())
+    };
+    verify()?;
     notify(Notice::Confirm(frame, decision.caption()?, tx, deadline));
     task::await_permission(rx, deadline, cancel)?;
     let (now, current) = target(pid)?;
@@ -608,6 +619,7 @@ unsafe fn step(
             return Err("输入目标已变化".into());
         }
     }
+    verify()?;
     send(pid, decision, size, field.as_ref(), cancel)
 }
 
@@ -621,13 +633,17 @@ pub(in crate::native) fn run(
     mut notify: impl FnMut(Notice),
 ) -> Result<String, String> {
     drive(pid, size, cancel, &mut notify, |history, after| {
-        let data = video::observation(image, after)?;
+        let (data, reference) = video::observation(image, after, cancel)?;
         if !image && data == "[]" {
             return Err("没有识别到屏幕文字，可用支持视觉的模型尝试看图操作".into());
         }
         let body = request(&profile, goal, history, data, image);
+        reference.check()?;
+        let start = Instant::now();
         let action = ask(&profile, body, cancel)?;
-        Ok(action)
+        reference.check()?;
+        reference.report(start.elapsed());
+        Ok((action, Some(reference)))
     })
 }
 
@@ -636,7 +652,10 @@ fn drive(
     size: NSSize,
     cancel: &Cancel,
     notify: &mut impl FnMut(Notice),
-    mut decide: impl FnMut(&[String], Option<u64>) -> Result<Decision, String>,
+    mut decide: impl FnMut(
+        &[String],
+        Option<u64>,
+    ) -> Result<(Decision, Option<video::Reference>), String>,
 ) -> Result<String, String> {
     let mut history = Vec::new();
     let mut previous = None;
@@ -648,7 +667,7 @@ fn drive(
             let (app, window) = target(pid)?;
             Ok::<_, String>((window, attr(app.0, "AXFocusedUIElement")))
         })?;
-        let action = decide(&history, after)?;
+        let (action, reference) = decide(&history, after)?;
         cancel.check()?;
         let caption = action.caption()?;
         objc2::rc::autoreleasepool(|_| unsafe {
@@ -668,6 +687,9 @@ fn drive(
             Decision::Stop { note } => return Err(note),
             Decision::Point { x, y, note } => {
                 let at = point(size, x, y)?;
+                if let Some(reference) = &reference {
+                    reference.verify(size, at)?;
+                }
                 notify(Notice::Located(
                     Bounds(at.x - 22., size.height - at.y - 13., 44., 26.),
                     note.clone(),
@@ -681,12 +703,13 @@ fn drive(
         {
             return Err("模型重复了上一步操作，已停止，请核对屏幕".into());
         }
-        objc2::rc::autoreleasepool(|_| unsafe { step(pid, size, &action, cancel, notify) })?;
+        objc2::rc::autoreleasepool(|_| unsafe {
+            step(pid, size, &action, cancel, notify, reference.as_ref())
+        })?;
         after = Some(video::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
         previous = Some(action);
         history.push(format!("已提交 {caption}，请检查本轮画面"));
         notify(Notice::Verified(format!("动作已提交 · {caption}")));
-        std::thread::sleep(Duration::from_millis(500));
     }
     Err("已达 12 轮上限，未核实整个任务".into())
 }
@@ -721,9 +744,12 @@ pub(in crate::native) unsafe fn verify_editor(pid: i32, file: &std::path::Path) 
                 |history, after| {
                     if history.is_empty() {
                         assert!(after.is_none());
-                        return Ok(Decision::Key {
-                            key: "cmd+a".into(),
-                        });
+                        return Ok((
+                            Decision::Key {
+                                key: "cmd+a".into(),
+                            },
+                            None,
+                        ));
                     }
                     assert!(after.is_some());
                     assert_eq!(history.len(), 1);
@@ -732,9 +758,12 @@ pub(in crate::native) unsafe fn verify_editor(pid: i32, file: &std::path::Path) 
                         string_value(field.0, "AXSelectedText").as_deref(),
                         Some(crate::document::SAMPLE)
                     );
-                    Ok(Decision::Done {
-                        note: "选区核验通过".into(),
-                    })
+                    Ok((
+                        Decision::Done {
+                            note: "选区核验通过".into(),
+                        },
+                        None,
+                    ))
                 },
             )
             .unwrap();
