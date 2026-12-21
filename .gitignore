@@ -2,3 +2,7 @@
 /dist/
 .DS_Store
 .idea/
+.workbuddy/
+*.miora
+resources/logo/AppIcon.iconset/
+resources/logo/appicon-source.png
