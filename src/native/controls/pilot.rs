@@ -132,7 +132,9 @@ impl Decision {
             Type { text }
                 if !text.is_empty()
                     && text.chars().count() <= 500
-                    && !text.chars().any(|c| c.is_control() && c != '\n') =>
+                    && !text
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\t')) =>
             {
                 format!("替换当前文本框内容为「{text}」")
             }
@@ -533,6 +535,21 @@ fn fenced_single_action_only() {
         .is_ok()
     );
     assert!(parse_decision(r#"{"action":"click","x":1,"y":2} {}"#).is_err());
+}
+
+#[test]
+fn spreadsheet_text_accepts_tabs_but_rejects_command_controls() {
+    let table = Decision::Type {
+        text: "城市\t天气\n天津\t晴".into(),
+    };
+    assert!(table.caption().is_ok());
+    assert!(
+        Decision::Type {
+            text: "天气\u{0000}".into()
+        }
+        .caption()
+        .is_err()
+    );
 }
 
 fn ask(profile: &Profile, body: serde_json::Value, cancel: &Cancel) -> Result<Decision, String> {

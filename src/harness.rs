@@ -91,7 +91,8 @@ pub const SYSTEM: &str = r#"你是 WaLi，一个直接操作这台 Mac 的智能
 7. 工具返回错误时根据错误信息换个办法重试；仍无法完成就如实说明原因或向用户提问。不要尝试在「系统设置」、访达的授权目录、终端或钥匙串里操作来“解决”权限问题，这些应用被护栏保护；如果界面工具提示需要开启或重启辅助功能权限，直接告诉用户点 WaLi 权限面板里的「一键授权」或「重启应用」，不要把时间花在系统设置里。
 8. 完成后必须调用 finish，summary 用一两句中文说明实际结果（打开的应用或网页、发出的消息或保存的文件名等）。
 9. 如果用户只是在提问、闲聊或缺少必要信息，不调用其他工具，直接调用 finish 回答或询问。
-10. 执行期间用户的补充若是附和声或语气词（嗯、好的、谢谢之类），不要改变目标，也不要重复询问；若是改口、更正或新增事项，按新要求调整并在 finish 中说明最终结果。"#;
+10. 执行期间用户的补充若是附和声或语气词（嗯、好的、谢谢之类），不要改变目标，也不要重复询问；若是改口、更正或新增事项，按新要求调整并在 finish 中说明最终结果。城市名、日期、文件名等短补充是原任务的参数，不是新任务；保留原目标，合并补充后继续。
+11. 先检查任务所需参数和目标。天气等与城市有关的请求，城市只能来自用户、可靠的现有上下文或已核实的页面定位；缺少城市且无法核实就先询问，不要自行猜天津或其他城市。“放到这个 Excel 表里”指已有工作簿及选区，先观察确认，不要擅自新建工作簿或改写不明单元格。type_text 可用制表符分列、换行分行；表格文本会通过粘贴提交，不会把其中的换行当作发送键，写入后用看屏核对单元格。"#;
 
 // OpenAI-style function schemas offered to the model on every step.
 pub fn schemas() -> Value {
@@ -295,7 +296,7 @@ pub fn schemas() -> Value {
         ),
         func(
             "type_text",
-            "替换当前已聚焦的可编辑文本框或文本区域的内容（例如聊天窗口的消息输入框）。",
+            "向当前焦点输入完整文本。文本框会替换原值；Excel 当前选区支持制表符分列和换行分行粘贴，需先核实工作簿和选区，输入后核对结果。",
             json!({"text": {"type": "string", "description": "完整文本，最多 500 字"}}),
             &["text"]
         ),
@@ -659,6 +660,44 @@ pub fn run<B: Brain, T: Tools>(
             brain.turn(&messages, &tools_schema)?
         };
         cancel.check()?;
+        // A completed utterance can arrive while the model is deciding.
+        // Retire that decision before any side effect, acknowledge all tool
+        // IDs, and let the next turn incorporate the new parameters.
+        let mut extras = Vec::new();
+        while let Some(extra) = inbox() {
+            if !extra.trim().is_empty() {
+                extras.push(extra);
+            }
+        }
+        if !extras.is_empty() {
+            let calls: Vec<Value> = turn
+                .calls
+                .iter()
+                .map(|c| {
+                    json!({
+                        "id":c.id,"type":"function",
+                        "function":{"name":c.name,"arguments":c.args.to_string()}
+                    })
+                })
+                .collect();
+            let mut message = json!({"role":"assistant","content":turn.content});
+            if !calls.is_empty() {
+                message["tool_calls"] = json!(calls);
+            }
+            if let Some(reasoning) = turn.continuation {
+                message["reasoning_content"] = json!(reasoning);
+            }
+            messages.push(message);
+            for call in &turn.calls {
+                messages.push(json!({"role":"tool","tool_call_id":call.id,
+                    "content":"未执行：收到用户补充，请结合完整原目标重新决定下一步。"}));
+            }
+            for extra in extras {
+                log("智能体 · 补充", &short(&extra));
+                messages.push(json!({"role":"user","content":extra}));
+            }
+            continue;
+        }
         if chart && (turn.calls.is_empty() || turn.calls.iter().all(|c| c.name == "finish")) {
             if nudged {
                 return Err(
@@ -1315,6 +1354,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(answer, "已整理");
+    }
+
+    #[test]
+    fn supplement_during_model_turn_retires_old_action() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        struct Late(usize, std::sync::mpsc::Sender<String>);
+        impl Brain for Late {
+            fn turn(&mut self, messages: &[Value], _: &Value) -> Result<Turn, String> {
+                self.0 += 1;
+                let next = if self.0 == 1 {
+                    self.1.send("不是天津，是北京".into()).unwrap();
+                    call("old", "key_press", json!({"key":"return"}))
+                } else {
+                    assert!(
+                        messages
+                            .iter()
+                            .any(|m| m["content"] == "搜索天气写进这个 Excel 表")
+                    );
+                    assert!(messages.iter().any(|m| m["content"] == "不是天津，是北京"));
+                    assert!(messages.iter().any(|m| m["tool_call_id"] == "old"
+                        && m["content"].as_str().is_some_and(|s| s.contains("未执行"))));
+                    call("done", "finish", json!({"summary":"已收到北京这一更正"}))
+                };
+                Ok(Turn {
+                    continuation: None,
+                    content: String::new(),
+                    calls: vec![next],
+                })
+            }
+        }
+        let mut tools = Fake { calls: vec![] };
+        let answer = run(
+            &mut Late(0, tx),
+            &mut tools,
+            "搜索天气写进这个 Excel 表",
+            None,
+            &Cancel::default(),
+            &mut || rx.try_recv().ok(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(answer, "已收到北京这一更正");
+        assert!(tools.calls.is_empty(), "old Return must never be posted");
     }
 
     #[test]

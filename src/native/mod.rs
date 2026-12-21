@@ -261,10 +261,12 @@ impl App {
         }
         use crate::intent::{self, Act};
         let act = intent::classify(&trimmed);
-        self.start = Instant::now();
         let task_active = self.job.is_some();
         let busy = task_active || self.suspended.is_some();
         let replying = self.session.busy && !busy;
+        if !busy && !replying {
+            self.start = Instant::now();
+        }
         match act {
             Act::Filler => {
                 set(
@@ -328,6 +330,18 @@ impl App {
                 self.local_answer("当前没有需要继续的任务。");
             }
             Act::Correction(rest) => {
+                if self
+                    .job
+                    .as_ref()
+                    .is_some_and(|job| job.supplement(&trimmed))
+                {
+                    self.session.clear_queue();
+                    if !from_queue {
+                        self.add("你", &trimmed);
+                    }
+                    set(self.status, "已收到更正 · 当前智能体将在下一步调整");
+                    return;
+                }
                 if busy || replying {
                     let old = self
                         .job
@@ -388,6 +402,17 @@ impl App {
                 }
                 let cleaned = intent::strip_connector(&text);
                 self.dispatch(&cleaned, false);
+            }
+            Act::Chat(_)
+                if self
+                    .job
+                    .as_ref()
+                    .is_some_and(|job| job.supplement(&trimmed)) =>
+            {
+                if !from_queue {
+                    self.add("你", &trimmed);
+                }
+                set(self.status, "已收到补充 · 当前任务继续");
             }
             Act::Task(_) | Act::Chat(_) => {
                 if task_active {
@@ -946,12 +971,15 @@ impl App {
                         }
                         continue;
                     }
-                    if self.utterance.is_none() {
-                        if self.job.is_some() {
-                            self.takeover("检测到语音输入")
-                        } else if self.suspended.is_none() {
-                            self.cancel_request();
-                        }
+                    // ASR partials preview text only. Completed utterances go
+                    // through route_input, which handles stop/correction/queue.
+                    // Speech may still interrupt an ordinary streamed answer.
+                    if self.utterance.is_none()
+                        && self.job.is_none()
+                        && self.suspended.is_none()
+                        && self.session.busy
+                    {
+                        self.cancel_request();
                     }
                     self.last_input = Instant::now();
                     self.show_transcript(s, done);
@@ -1089,6 +1117,9 @@ pub fn run() {
             menus(app);
             video::register();
             let mut a = ui::build();
+            if arg(1) == Some("--check-voice-continuation") {
+                return a.check_voice_continuation();
+            }
             if arg(1) == Some("--check-task-presentation") {
                 return a.check_task_presentation();
             }

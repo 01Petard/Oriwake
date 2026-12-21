@@ -295,6 +295,15 @@ pub(super) struct Draft {
 pub(super) fn speech_fragment(s: &str) -> bool {
     let words = s.trim_matches(|c: char| c.is_whitespace() || "，。！？、…,.!?".contains(c));
     words.is_empty()
+        || (words.chars().count() == 1
+            && !matches!(
+                crate::intent::classify(words),
+                crate::intent::Act::Stop
+                    | crate::intent::Act::Pause
+                    | crate::intent::Act::Resume
+                    | crate::intent::Act::Ack
+                    | crate::intent::Act::Correction(_)
+            ))
         || words.chars().all(|c| "嗯呃啊哦唔欸".contains(c))
         || (words.chars().count() <= 3
             && words
@@ -799,11 +808,18 @@ mod tests {
     use super::*;
     #[test]
     fn noise_fragments_stay_out_of_auto_submit() {
-        for fragment in ["  五。", "5", "嗯嗯", "啊！", "一二三"] {
+        for fragment in ["  五。", "5", "嗯嗯", "啊！", "一二三", "车"] {
             assert!(speech_fragment(fragment));
         }
-        for complete in ["好", "五点提醒我", "打开谷歌浏览器使用百度搜索", "你好"]
-        {
+        for complete in [
+            "好",
+            "停",
+            "停止",
+            "天津",
+            "五点提醒我",
+            "打开谷歌浏览器使用百度搜索",
+            "你好",
+        ] {
             assert!(!speech_fragment(complete));
         }
     }

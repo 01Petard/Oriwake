@@ -21,9 +21,17 @@ pub struct Job {
     fallback: Option<String>,
     planner_goal: Option<String>,
     pub agent: bool,
+    inbox: Option<Sender<String>>,
     desktop_active: Arc<AtomicBool>,
 }
 impl Job {
+    pub(super) fn supplement(&self, text: &str) -> bool {
+        self.agent
+            && self
+                .inbox
+                .as_ref()
+                .is_some_and(|tx| tx.send(text.into()).is_ok())
+    }
     fn passive_takeover(&self) -> bool {
         !self.agent || self.desktop_active.load(Ordering::Acquire)
     }
@@ -38,6 +46,7 @@ fn background_research_does_not_claim_the_mouse() {
         fallback: None,
         planner_goal: None,
         agent: true,
+        inbox: None,
         desktop_active: Arc::default(),
     };
     assert!(!job.passive_takeover());
@@ -70,6 +79,70 @@ impl Drop for Job {
     }
 }
 impl App {
+    pub(super) unsafe fn check_voice_continuation(&mut self) {
+        self.headless = true;
+        self.settings.speak_enabled = false;
+        self.mic_on = false;
+        self.clear_log();
+        self.session.reset();
+        self.begin_job();
+        let (tx, rx) = mpsc::channel();
+        let job = self.job.as_mut().unwrap();
+        job.agent = true;
+        job.goal = Some("搜索明天天气，写入当前 Excel".into());
+        job.inbox = Some(tx);
+        let token = job.cancel.clone();
+        let revision = self.session.revision;
+        let started = self.start;
+        for done in [false, true] {
+            self.tx
+                .send(Event::Speech(self.mic, vec!["车".into()], done))
+                .unwrap();
+            self.tick();
+            assert!(self.job.is_some() && self.utterance.is_none());
+            assert_eq!(self.session.revision, revision);
+        }
+        self.tx
+            .send(Event::Speech(self.mic, vec!["天津".into()], false))
+            .unwrap();
+        self.tick();
+        assert!(self.job.is_some() && self.utterance.is_some());
+        assert!(rx.try_recv().is_err());
+        self.tx
+            .send(Event::Speech(self.mic, vec!["天津".into()], true))
+            .unwrap();
+        self.tick();
+        assert_eq!(rx.try_recv().unwrap(), "天津");
+        assert!(self.job.is_some() && token.check().is_ok());
+        assert_eq!(self.session.revision, revision);
+        assert_eq!(self.start, started);
+        self.tx
+            .send(Event::Speech(self.mic, vec!["嗯".into()], true))
+            .unwrap();
+        self.tick();
+        assert!(self.job.is_some() && rx.try_recv().is_err());
+        self.tx
+            .send(Event::Speech(
+                self.mic,
+                vec!["不对，应该是北京".into()],
+                true,
+            ))
+            .unwrap();
+        self.tick();
+        assert_eq!(rx.try_recv().unwrap(), "不对，应该是北京");
+        assert!(self.job.is_some() && token.check().is_ok());
+        self.submit("然后打开计算器".into());
+        assert!(self.job.is_some() && self.session.queued() == 1);
+        self.tx
+            .send(Event::Speech(self.mic, vec!["停止".into()], true))
+            .unwrap();
+        self.tick();
+        assert!(self.job.is_none() && token.check().is_err());
+        assert_eq!(self.session.queued(), 0);
+        println!(
+            "voice continuation verified: fragments ignored, partials previewed, city/correction delivered, new task queued, explicit stop cancels"
+        );
+    }
     pub(super) unsafe fn check_task_presentation(&mut self) {
         self.headless = true;
         self.settings.speak_enabled = false;
@@ -228,6 +301,7 @@ impl App {
             fallback: None,
             planner_goal: None,
             agent: false,
+            inbox: None,
             desktop_active: Arc::default(),
         });
     }
@@ -305,7 +379,12 @@ impl App {
         if let Some(query) = &self.last_search {
             context.push_str(&format!("\n上次搜索关键词：{query}"));
         }
+        if let Some(name) = navigation::running_name(self.pid) {
+            context.push_str(&format!("\n本轮开始时目标应用：{name}。“这个表/当前文档”优先指本轮原有目标，切到浏览器后仍需返回原目标核实。"));
+        }
         let Some(job) = self.job.as_mut() else { return };
+        let (inbox_tx, inbox_rx) = mpsc::channel();
+        job.inbox = Some(inbox_tx);
         job.agent = true;
         let desktop_active = job.desktop_active.clone();
         job.goal = Some(goal.into());
@@ -351,7 +430,7 @@ impl App {
                 &goal,
                 Some(&context),
                 &cancel,
-                &mut || None,
+                &mut || inbox_rx.try_recv().ok(),
                 &mut log,
             );
             if let Ok(total) = usage.lock() {
@@ -693,6 +772,7 @@ impl App {
             fallback: None,
             planner_goal: None,
             agent: false,
+            inbox: None,
             desktop_active: Arc::default(),
         });
         self.start_plan(plan);
@@ -1408,7 +1488,10 @@ impl AgentBridge {
                 if value.is_empty() || value.chars().count() > 500 {
                     return Err("文本需为 1 至 500 个字符".into());
                 }
-                if value.chars().any(|c| c.is_control() && c != '\n') {
+                if value
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+                {
                     return Err("文本包含不支持的控制字符".into());
                 }
                 let screen = self.screen;
