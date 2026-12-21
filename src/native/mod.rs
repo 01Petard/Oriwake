@@ -20,6 +20,7 @@ use std::{
 mod archive;
 use crate::history::Item;
 mod controls;
+mod conversation;
 mod events;
 mod navigation;
 mod permissions;
@@ -78,6 +79,8 @@ enum Event {
     AgentLog(u64, String, String),
     AgentCapture(u64, navigation::Reply),
     Usage(u64, u64, u64),
+    ConversationDelta(u64, String),
+    ConversationReply(u64, Result<(String, crate::model::Usage), String>),
     Hot,
     Escape,
 }
@@ -118,7 +121,6 @@ struct App {
     playback: crate::dialogue::Playback,
     restart_after_read: bool,
     echo_tail: Option<Instant>,
-    ducked: Option<Instant>,
     final_utterance: bool,
     start: Instant,
     refreshed: Option<Instant>,
@@ -147,6 +149,10 @@ struct App {
     agent_steps: usize,
     run_prompt: u64,
     run_completion: u64,
+    conversation: conversation::Channel,
+    task_activity: String,
+    attention: crate::attention::Attention,
+    attention_clock: Instant,
 }
 unsafe extern "C-unwind" fn action(_: &AnyObject, _: Sel, sender: Obj) {
     let tag: isize = msg_send![sender, tag];
@@ -235,6 +241,7 @@ impl App {
         let _: () = msg_send![self.overlay,orderOut:NIL];
     }
     unsafe fn pause(&mut self) {
+        self.attention.reset();
         self.cancel_request();
         self.mic_on = false;
         self.utterance = None;
@@ -247,7 +254,6 @@ impl App {
     unsafe fn interrupt_playback(&mut self) {
         self.playback = crate::dialogue::Playback::default();
         self.resume_voice = None;
-        self.ducked = None;
         self.restart_after_read = false;
         let _: () = msg_send![self.speaker, stopSpeaking];
     }
@@ -268,11 +274,20 @@ impl App {
         if trimmed.is_empty() {
             return;
         }
+        if crate::attention::silence(crate::attention::invocation(&trimmed).unwrap_or(&trimmed)) {
+            if !from_queue {
+                self.add("你", &trimmed);
+            }
+            self.cancel_conversation();
+            self.interrupt_playback();
+            set(self.status, "已停止朗读 · 任务状态保持");
+            return;
+        }
         use crate::intent::{self, Act};
         let act = intent::classify(&trimmed);
         let task_active = self.job.is_some();
         let busy = task_active || self.suspended.is_some();
-        let replying = self.session.busy && !busy;
+        let replying = (self.session.busy || self.conversation.session.busy) && !busy;
         if !busy && !replying {
             self.start = Instant::now();
         }
@@ -412,6 +427,22 @@ impl App {
                 let cleaned = intent::strip_connector(&text);
                 self.dispatch(&cleaned, false);
             }
+            Act::Chat(_) if busy && crate::intent::progress_question(&trimmed) => {
+                if !from_queue {
+                    self.add("你", &trimmed);
+                }
+                let progress = self.task_progress();
+                self.conversation_answer(&progress, crate::model::Usage::default(), 0.);
+            }
+            Act::Chat(_)
+                if (busy || self.conversation.session.busy)
+                    && crate::intent::concurrent_question(&trimmed) =>
+            {
+                if !from_queue {
+                    self.add("你", &trimmed);
+                }
+                self.start_conversation(&trimmed);
+            }
             Act::Chat(_)
                 if self
                     .job
@@ -477,7 +508,7 @@ impl App {
         if trimmed.is_empty() {
             return;
         }
-        self.cancel_request();
+        self.cancel_execution();
         // Keep execution in the compact voice surface. Details are available
         // only when the user expands the panel; submitting text must not
         // implicitly open the transcript.
@@ -662,14 +693,15 @@ impl App {
     unsafe fn handle(&mut self, tag: isize) {
         match tag {
             1 => {
+                self.attention.open(self.attention_clock.elapsed());
                 let s = text(self.entry);
                 self.utterance = None;
                 self.final_utterance = false;
-                self.mic_on = false;
-                self.voice = None;
-                self.mic += 1;
                 set(self.entry, "");
-                self.submit(s)
+                self.submit(s);
+                // Typing does not revoke the user's listening choice. Renew
+                // recognition so a late final cannot submit the same draft.
+                self.resume_mic();
             }
             42 | 43 => self.choose_option(tag),
             30..=38 => self.access_action(tag),
@@ -719,11 +751,13 @@ impl App {
                 self.voice = None;
                 self.mic_on = !self.mic_on;
                 if self.mic_on {
+                    self.attention.open(self.attention_clock.elapsed());
                     self.last_input = Instant::now();
                     let _: () = msg_send![self.speaker, stopSpeaking];
                     set(self.status, "开启中文听写…");
                     voice::authorize(self.tx.clone(), self.mic)
                 } else {
+                    self.attention.reset();
                     set(self.status, "麦克风已关闭")
                 }
             }
@@ -844,8 +878,11 @@ impl App {
                     }
                     self.add(&kind, &detail);
                     let busy = workflow::agent_activity(&kind, &detail, &mut self.agent_steps);
+                    self.task_activity = busy.clone();
                     set(self.status, &busy);
                 }
+                Event::ConversationDelta(id, delta) => self.conversation_delta(id, &delta),
+                Event::ConversationReply(id, result) => self.finish_conversation(id, result),
                 Event::Notice(id, n) if id == self.session.revision => self.notice(n),
                 Event::AgentCapture(id, reply) if id == self.session.revision => {
                     self.agent_capture(reply)
@@ -891,7 +928,7 @@ impl App {
                     Ok(handle) if id == self.vid => {
                         self.video_pending = false;
                         self.video = Some(video::accept(handle));
-                        set(self.status, "感知已开启 · 仅本地处理");
+                        set(self.status, "感知已开启 · 看屏任务会发送至所选模型");
                         if let Some(reply) = self.agent_capture.take() {
                             let _ = reply.send(Ok(std::process::id() as i32));
                         }
@@ -980,11 +1017,42 @@ impl App {
                         }
                         continue;
                     }
+                    let s = if self.mic_on {
+                        match self.attention.hear(
+                            &s,
+                            self.attention_clock.elapsed(),
+                            self.resume_voice.is_some() || self.playback.has_pending(),
+                            done,
+                        ) {
+                            crate::attention::Speech::Ignore => {
+                                if done {
+                                    self.resume_mic();
+                                }
+                                continue;
+                            }
+                            crate::attention::Speech::Wake | crate::attention::Speech::Silence => {
+                                self.last_input = Instant::now();
+                                self.cancel_conversation();
+                                self.interrupt_playback();
+                                if done {
+                                    self.resume_mic();
+                                }
+                                set(self.status, "已停止朗读 · 任务状态保持，可以继续说");
+                                continue;
+                            }
+                            crate::attention::Speech::Text(text) => text,
+                        }
+                    } else {
+                        s
+                    };
                     // Two parallel paths: live dialogue (listen, recognize,
                     // speak) never cancels a background task. Real user
                     // speech stops spoken playback at once (barge-in), while
                     // only a committed utterance in tick() replaces work.
-                    if self.resume_voice.is_some() || self.ducked.is_some() {
+                    if self.conversation.session.busy {
+                        self.cancel_conversation();
+                    }
+                    if self.resume_voice.is_some() {
                         self.interrupt_playback();
                     }
                     self.last_input = Instant::now();
@@ -1124,6 +1192,9 @@ pub fn run() {
             menus(app);
             video::register();
             let mut a = ui::build();
+            if arg(1) == Some("--check-duplex") {
+                return a.check_duplex();
+            }
             if arg(1) == Some("--check-voice-continuation") {
                 return a.check_voice_continuation();
             }

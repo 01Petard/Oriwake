@@ -15,5 +15,5 @@
 <key>NSDownloadsFolderUsageDescription</key><string>按指令打开或整理下载目录中的文件。</string>
 <key>NSMicrophoneUsageDescription</key><string>开启中文语音输入。听写文字会发送至你选择的模型。</string>
 <key>NSSpeechRecognitionUsageDescription</key><string>在本机识别中文语音，用于连续对话。</string>
-<key>NSScreenCaptureUsageDescription</key><string>仅在本机连续查找和标注主屏文字。</string>
+<key>NSScreenCaptureUsageDescription</key><string>按指令观察和标注主屏。看屏任务会将识别文字或图片发送至你选择的模型。</string>
 </dict></plist>

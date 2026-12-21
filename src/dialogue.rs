@@ -40,7 +40,15 @@ impl Playback {
         !self.recent.is_empty()
             && !input.is_empty()
             && self.recent.contains(&input)
-            && !matches!(input.as_str(), "停止" | "停一下" | "暂停" | "等等")
+            && !matches!(
+                crate::intent::classify(spoken),
+                crate::intent::Act::Stop | crate::intent::Act::Pause
+            )
+            && !crate::attention::silence(spoken)
+            && crate::attention::invocation(spoken).is_none()
+    }
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty() || !self.queue.is_empty()
     }
 }
 fn normalize(s: &str) -> String {

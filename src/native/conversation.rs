@@ -1,0 +1,272 @@
+// The conversational channel has its own generation, request and transcript
+// block. It cannot dispatch tools or invalidate the desktop executor.
+use super::*;
+
+pub(super) struct Channel {
+    pub session: Session,
+    request: Option<tokio::task::AbortHandle>,
+    block: Option<usize>,
+    started: Instant,
+    model: String,
+    text: String,
+    question: String,
+}
+impl Default for Channel {
+    fn default() -> Self {
+        Self {
+            session: Session::default(),
+            request: None,
+            block: None,
+            started: Instant::now(),
+            model: String::new(),
+            text: String::new(),
+            question: String::new(),
+        }
+    }
+}
+
+impl App {
+    pub(super) fn task_progress(&self) -> String {
+        if let Some(job) = &self.job {
+            format!(
+                "正在执行：{}\n当前阶段：{}。任务仍在继续，尚未收到最终完成回执。",
+                job.goal.as_deref().unwrap_or("桌面任务"),
+                if self.task_activity.is_empty() {
+                    "处理中"
+                } else {
+                    &self.task_activity
+                },
+            )
+        } else if self.suspended.is_some() {
+            "任务已暂停，输入“继续”后重新观察并执行。".into()
+        } else {
+            self.last_action
+                .clone()
+                .unwrap_or_else(|| "当前没有正在执行的任务。".into())
+        }
+    }
+
+    pub(super) unsafe fn cancel_conversation(&mut self) {
+        if let Some(request) = self.conversation.request.take() {
+            request.abort();
+        }
+        if let Some(index) = self.conversation.block.take() {
+            self.transcript.borrow_mut().end_parallel(index, "已打断");
+            if !self.conversation.text.is_empty() {
+                self.remember_item(Item::Line(
+                    "WaLi · 对话".into(),
+                    format!("{}\n\n_已打断_", self.conversation.text),
+                ));
+            }
+        }
+        self.conversation.session.interrupt();
+        self.conversation.text.clear();
+    }
+
+    pub(super) unsafe fn start_conversation(&mut self, question: &str) {
+        let context = format!("{}\n{}", self.session.recent(6), self.task_progress());
+        let (id, history) = self.begin_conversation(question);
+        let profile = self.profile.clone();
+        let question = question.to_owned();
+        let tx = self.tx.clone();
+        self.conversation.request = Some(crate::model::spawn(async move {
+            let result = profile
+                .conversation(&question, &context, &history, |delta| {
+                    let _ = tx.send(Event::ConversationDelta(id, delta));
+                })
+                .await;
+            let _ = tx.send(Event::ConversationReply(id, result));
+        }));
+        set(self.status, "正在回答 · 执行状态保持");
+    }
+
+    unsafe fn begin_conversation(&mut self, question: &str) -> (u64, Vec<(String, String)>) {
+        self.cancel_conversation();
+        self.interrupt_playback();
+        let (id, history) = self.conversation.session.begin(question.into());
+        self.conversation.question = question.to_owned();
+        self.conversation.block = Some(self.transcript.borrow_mut().begin_parallel());
+        self.conversation.started = Instant::now();
+        self.conversation.model = self.profile.model.clone();
+        (id, history)
+    }
+
+    pub(super) unsafe fn conversation_delta(&mut self, id: u64, delta: &str) {
+        if !self.conversation.session.busy || self.conversation.session.revision != id {
+            return;
+        }
+        self.conversation.text.push_str(delta);
+        if let Some(index) = self.conversation.block {
+            self.transcript.borrow_mut().parallel_delta(index, delta);
+        }
+        if self.settings.speak_enabled {
+            self.playback.feed(delta, false);
+        }
+    }
+
+    pub(super) unsafe fn finish_conversation(
+        &mut self,
+        id: u64,
+        result: Result<(String, crate::model::Usage), String>,
+    ) {
+        if !self.conversation.session.busy || self.conversation.session.revision != id {
+            return;
+        }
+        self.conversation.request = None;
+        let elapsed = self.conversation.started.elapsed().as_secs_f64();
+        match result {
+            Ok((answer, usage)) => {
+                // JSON fallback may not have emitted streaming deltas.
+                if self.conversation.text.is_empty() {
+                    self.conversation_delta(id, &answer);
+                }
+                self.conversation.session.finish(id, &answer);
+                self.session.remember(&self.conversation.question, &answer);
+                if let Some(index) = self.conversation.block.take() {
+                    self.transcript.borrow_mut().finish_parallel(
+                        index,
+                        &self.conversation.model,
+                        usage,
+                        elapsed,
+                    );
+                }
+                self.fragment("WaLi · 对话\n", true);
+                self.append(&format!("{answer}\n\n"));
+                self.remember_item(Item::Line("WaLi · 对话".into(), answer));
+                if self.settings.speak_enabled {
+                    self.playback.feed("", true);
+                }
+            }
+            Err(error) => {
+                self.cancel_conversation();
+                self.conversation_answer(
+                    &format!("暂时无法回答：{error}。桌面任务状态未改变。"),
+                    crate::model::Usage::default(),
+                    elapsed,
+                );
+            }
+        }
+        self.conversation.text.clear();
+        set(self.status, &self.task_progress());
+    }
+
+    pub(super) unsafe fn conversation_answer(
+        &mut self,
+        answer: &str,
+        usage: crate::model::Usage,
+        elapsed: f64,
+    ) {
+        self.add("WaLi · 对话", answer);
+        let mut transcript = self.transcript.borrow_mut();
+        let index = transcript.last_index();
+        transcript.finish_parallel(index, &self.profile.model, usage, elapsed);
+    }
+
+    // Synthetic main-thread integration check: no model, microphone, capture,
+    // external app, or formal conversation history is used.
+    pub(super) unsafe fn check_duplex(&mut self) {
+        self.headless = true;
+        self.demo.active = true;
+        self.settings.speak_enabled = false;
+        self.begin_job();
+        self.job.as_mut().unwrap().goal = Some("整理资料到桌面".into());
+        let token = self.job.as_ref().unwrap().cancel.clone();
+        let revision = self.session.revision;
+        self.add("智能体 · 调用", r#"web_search {"query":"Rust"}"#);
+        self.add("你", "为什么用 Rust？");
+        let (first, _) = self.begin_conversation("为什么用 Rust？");
+        self.conversation_delta(first, "因为");
+        self.add("智能体 · 结果", "已获得搜索结果");
+        self.transcript.borrow().check_running_steps(1);
+        self.add(
+            "智能体 · 调用",
+            r#"read_page {"url":"https://example.com"}"#,
+        );
+        self.conversation_delta(first, "安全。");
+        self.finish_conversation(
+            first,
+            Ok((
+                "因为安全。".into(),
+                crate::model::Usage {
+                    prompt: 4,
+                    completion: 3,
+                },
+            )),
+        );
+        self.transcript.borrow().check_running_steps(2);
+        assert!(self.job.is_some() && token.check().is_ok());
+        assert_eq!(self.session.revision, revision);
+        assert!(self.session.recent(6).contains("因为安全"));
+        self.submit("做到哪一步了？".into());
+        assert!(self.job.is_some() && token.check().is_ok());
+        self.transcript.borrow().check_running_steps(2);
+
+        let (old, _) = self.begin_conversation("第一问");
+        self.conversation_delta(old, "旧回答");
+        let (current, _) = self.begin_conversation("第二问");
+        self.conversation_delta(old, "不应显示");
+        self.finish_conversation(old, Ok(("不应记住".into(), crate::model::Usage::default())));
+        assert!(self.conversation.text.is_empty());
+        assert!(self.conversation.session.busy);
+        self.conversation_delta(current, "新回答");
+        self.cancel_conversation();
+        assert!(self.job.is_some() && token.check().is_ok());
+        self.finish_conversation(
+            current,
+            Ok(("迟到回答".into(), crate::model::Usage::default())),
+        );
+        assert!(!self.conversation.session.busy);
+        assert!(!self.session.recent(6).contains("迟到回答"));
+
+        let (last, _) = self.begin_conversation("还在吗？");
+        self.stop();
+        self.conversation_delta(last, "停止后旧事件");
+        assert!(self.job.is_none() && token.check().is_err());
+        assert!(!self.conversation.session.busy && self.conversation.text.is_empty());
+        // Completing one task and starting the next must not cancel a
+        // conversation already in progress (including queued follow-ups).
+        self.begin_job();
+        let (continuing, _) = self.begin_conversation("继续解释一下");
+        self.complete(Ok("合成任务已完成".into()));
+        assert!(self.job.is_none() && self.conversation.session.busy);
+        self.cancel_execution();
+        self.begin_job();
+        let next_token = self.job.as_ref().unwrap().cancel.clone();
+        self.conversation_delta(continuing, "跨任务回答");
+        self.finish_conversation(
+            continuing,
+            Ok(("跨任务回答".into(), crate::model::Usage::default())),
+        );
+        assert!(self.job.is_some() && next_token.check().is_ok());
+        // Real Speech events must pass the addressing gate before touching
+        // playback or execution. Partials don't renew or authorize devices.
+        self.mic_on = true;
+        self.attention.open(self.attention_clock.elapsed());
+        self.resume_voice = Some(Instant::now());
+        self.tx
+            .send(Event::Speech(
+                self.mic,
+                vec!["今天晚上吃什么".into()],
+                false,
+            ))
+            .unwrap();
+        self.tick();
+        assert!(self.resume_voice.is_some() && self.utterance.is_none());
+        assert!(self.job.is_some() && next_token.check().is_ok());
+        self.tx
+            .send(Event::Speech(self.mic, vec!["瓦力".into()], false))
+            .unwrap();
+        self.tick();
+        assert!(self.resume_voice.is_none() && self.utterance.is_none());
+        assert!(self.job.is_some() && next_token.check().is_ok());
+        self.resume_voice = Some(Instant::now());
+        self.submit("别读了".into());
+        assert!(self.resume_voice.is_none());
+        assert!(self.job.is_some() && next_token.check().is_ok());
+        self.mic_on = false;
+        self.stop();
+        println!(
+            "duplex check: dialogue/task isolation, interleaved activity, addressed speech, local progress, generation fencing and stop verified"
+        );
+    }
+}

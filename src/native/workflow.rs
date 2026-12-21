@@ -15,7 +15,7 @@ fn controls_desktop(tool: &str) -> bool {
 
 pub struct Job {
     pub pid: i32,
-    cancel: Cancel,
+    pub(super) cancel: Cancel,
     plan: Option<Plan>,
     pub goal: Option<String>,
     fallback: Option<String>,
@@ -233,6 +233,11 @@ impl App {
         video::start(self.tx.clone(), self.vid);
     }
     pub(super) unsafe fn cancel_request(&mut self) {
+        self.cancel_conversation();
+        self.conversation.session.reset();
+        self.cancel_execution();
+    }
+    pub(super) unsafe fn cancel_execution(&mut self) {
         self.end_task_capture();
         self.close_access();
         self.suspended = None;
@@ -251,10 +256,9 @@ impl App {
             self.remember_item(Item::Interrupted);
         }
         self.job = None;
-        self.ducked = None;
-        self.resume_voice = None;
-        self.playback = crate::dialogue::Playback::default();
-        self.restart_after_read = false;
+        if !self.conversation.session.busy {
+            self.interrupt_playback();
+        }
         self.session.interrupt();
         if self.streaming {
             self.append("  · 已打断\n\n");
@@ -265,7 +269,6 @@ impl App {
         }
         self.transcript.borrow_mut().stop_busy();
         self.clear_target();
-        let _: () = msg_send![self.speaker, stopSpeaking];
     }
     pub(super) unsafe fn clear_confirm(&self) {
         let _: () = msg_send![self.confirm,setEnabled:Bool::NO];
@@ -312,6 +315,7 @@ impl App {
         }));
     }
     pub(super) unsafe fn begin_job(&mut self) {
+        self.task_activity.clear();
         self.last_action = None;
         self.unmatched_app = None;
         self.last_label = None;
@@ -428,6 +432,7 @@ impl App {
             self.transcript.borrow_mut().start_busy(&model);
         }
         set(self.status, "智能体正在分析并执行…");
+        self.task_activity = "正在分析任务".into();
         std::thread::spawn(move || {
             let usage = std::sync::Arc::new(std::sync::Mutex::new(crate::model::Usage::default()));
             let bridge_profile = profile.clone();
@@ -637,6 +642,7 @@ impl App {
         }
         match n {
             Notice::Progress(s) => {
+                self.task_activity = s.clone();
                 self.clear_target();
                 set(self.status, &s)
             }
@@ -648,6 +654,7 @@ impl App {
                 )
             }
             Notice::Confirm(b, s, tx, until) => {
+                self.task_activity = s.clone();
                 if Instant::now() >= until {
                     return;
                 }

@@ -1,0 +1,203 @@
+// Addressing is a local interaction policy, not speaker identification. VAD
+// only detects sound; an explicit invocation establishes who it is meant for.
+use std::time::Duration;
+
+#[derive(Debug, PartialEq)]
+pub enum Speech {
+    Ignore,
+    Wake,
+    Silence,
+    Text(String),
+}
+
+pub fn invocation(raw: &str) -> Option<&str> {
+    let raw = raw.trim_start();
+    for name in ["嘿瓦力", "你好瓦力", "小瓦", "瓦力", "hey wali", "wali"] {
+        if raw
+            .get(..name.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(name))
+        {
+            let tail = &raw[name.len()..];
+            // Don't treat names such as Waline as an invocation.
+            if name.is_ascii() && tail.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                continue;
+            }
+            return Some(
+                tail.trim_start_matches(|c: char| {
+                    c.is_whitespace() || "，,。.!！:：?？".contains(c)
+                }),
+            );
+        }
+    }
+    None
+}
+
+pub fn silence(raw: &str) -> bool {
+    let key: String = raw.chars().filter(|c| c.is_alphanumeric()).collect();
+    [
+        "别读了",
+        "不用读了",
+        "停止朗读",
+        "暂停朗读",
+        "先别读",
+        "先别说话",
+        "别说了",
+        "停止播报",
+        "不用念了",
+    ]
+    .contains(&key.as_str())
+}
+
+#[derive(Default)]
+pub struct Attention {
+    until: Option<Duration>,
+    admitted: bool,
+    rejected: bool,
+}
+impl Attention {
+    pub fn open(&mut self, now: Duration) {
+        self.until = Some(now + Duration::from_secs(20));
+        self.admitted = false;
+        self.rejected = false;
+    }
+    pub fn end_utterance(&mut self) {
+        self.admitted = false;
+        self.rejected = false;
+    }
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+    pub fn hear(&mut self, raw: &str, now: Duration, speaking: bool, done: bool) -> Speech {
+        let wake = invocation(raw);
+        let text = wake.unwrap_or(raw).trim();
+        let explicit_stop = silence(text)
+            || matches!(
+                crate::intent::classify(text),
+                crate::intent::Act::Stop | crate::intent::Act::Pause
+            );
+        let allowed = wake.is_some()
+            || (explicit_stop && done)
+            || (!self.rejected
+                && (self.admitted || (!speaking && self.until.is_some_and(|until| now <= until))));
+        if wake.is_some() {
+            self.open(now);
+        }
+        if !allowed || crate::intent::is_ignorable(text) || text.is_empty() {
+            if !allowed && !done {
+                self.rejected = true;
+            }
+            if done {
+                self.end_utterance();
+            }
+            return if wake.is_some() {
+                Speech::Wake
+            } else {
+                Speech::Ignore
+            };
+        }
+        self.admitted = true;
+        if done {
+            self.open(now);
+            self.end_utterance();
+        }
+        if silence(text) {
+            return if done {
+                Speech::Silence
+            } else if wake.is_some() {
+                Speech::Wake
+            } else {
+                Speech::Ignore
+            };
+        }
+        Speech::Text(text.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn background_speech_during_reading_never_opens_attention() {
+        let mut gate = Attention::default();
+        gate.open(Duration::ZERO);
+        for text in ["今天晚上吃什么", "打开电视", "嗯", "[BLANK_AUDIO]", "北京"] {
+            for done in [false, true] {
+                assert_eq!(
+                    gate.hear(text, Duration::from_secs(1), true, done),
+                    Speech::Ignore
+                );
+            }
+        }
+        assert_eq!(
+            gate.hear("停止", Duration::from_secs(1), true, false),
+            Speech::Ignore
+        );
+        assert_eq!(
+            gate.hear("停止播放电视里的节目", Duration::from_secs(1), true, true),
+            Speech::Ignore
+        );
+        assert_eq!(
+            gate.hear("打开", Duration::from_secs(2), true, false),
+            Speech::Ignore
+        );
+        assert_eq!(
+            gate.hear("打开电视", Duration::from_secs(3), false, true),
+            Speech::Ignore
+        );
+    }
+    #[test]
+    fn explicit_invocation_admits_the_whole_utterance() {
+        let mut gate = Attention::default();
+        assert_eq!(gate.hear("瓦力", Duration::ZERO, true, false), Speech::Wake);
+        assert_eq!(
+            gate.hear("瓦力，为什么用柱状图？", Duration::ZERO, true, true),
+            Speech::Text("为什么用柱状图？".into())
+        );
+        assert_eq!(
+            gate.hear("北京", Duration::from_secs(2), false, true),
+            Speech::Text("北京".into())
+        );
+        assert_eq!(
+            gate.hear("打开电视", Duration::from_secs(23), false, true),
+            Speech::Ignore
+        );
+        gate.reset();
+        assert_eq!(
+            gate.hear("北京", Duration::ZERO, false, true),
+            Speech::Ignore
+        );
+    }
+    #[test]
+    fn stop_reading_is_separate_from_stopping_the_task() {
+        let mut gate = Attention::default();
+        assert_eq!(
+            gate.hear("别读了", Duration::ZERO, true, true),
+            Speech::Silence
+        );
+        assert_eq!(
+            gate.hear("瓦力，停止任务", Duration::ZERO, true, true),
+            Speech::Text("停止任务".into())
+        );
+        assert!(invocation("WALI，打开计算器").is_some());
+        assert!(invocation("打开瓦力 API").is_none());
+        assert!(invocation("Waline 网站").is_none());
+    }
+    #[test]
+    fn expired_or_noise_input_does_not_extend_the_window() {
+        let mut gate = Attention::default();
+        gate.open(Duration::ZERO);
+        assert_eq!(
+            gate.hear("嗯", Duration::from_secs(19), false, true),
+            Speech::Ignore
+        );
+        assert_eq!(
+            gate.hear("为什么这样", Duration::from_secs(21), false, true),
+            Speech::Ignore
+        );
+        gate.open(Duration::from_secs(22));
+        assert_eq!(
+            gate.hear("为什么这样", Duration::from_secs(23), false, true),
+            Speech::Text("为什么这样".into())
+        );
+    }
+}

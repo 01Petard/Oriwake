@@ -819,6 +819,61 @@ pub fn is_ignorable(raw: &str) -> bool {
     matches!(classify(raw), Act::Filler | Act::Ack)
 }
 
+// Questions use a read-only conversation lane while a task is running.
+// Short parameters (cities, dates, names) still belong to the active goal.
+pub fn concurrent_question(raw: &str) -> bool {
+    matches!(classify(raw), Act::Chat(_))
+        && (is_question(raw)
+            || raw.trim_end().ends_with(['?', '？'])
+            || ["解释一下", "讲讲", "聊聊", "你觉得"]
+                .iter()
+                .any(|p| raw.starts_with(p)))
+}
+
+pub fn progress_question(raw: &str) -> bool {
+    let key = compact(raw);
+    [
+        "进度怎么样",
+        "现在进度",
+        "做到哪了",
+        "做到哪一步了",
+        "你在做什么",
+        "你在干什么",
+        "完成了吗",
+        "做好了吗",
+        "做完了吗",
+        "还在执行吗",
+    ]
+    .contains(&key.as_str())
+}
+
+#[test]
+fn questions_and_task_parameters_use_different_lanes() {
+    for question in [
+        "为什么用柱状图？",
+        "这是什么意思",
+        "聊聊 Rust",
+        "你觉得怎么样",
+        "进度怎么样？",
+    ] {
+        assert!(concurrent_question(question), "{question}");
+    }
+    for parameter in [
+        "天津",
+        "明天",
+        "2026年12月22日",
+        "不对，改成北京",
+        "然后打开计算器",
+        "嗯",
+        "停止",
+    ] {
+        assert!(!concurrent_question(parameter), "{parameter}");
+    }
+    assert!(progress_question("做到哪一步了？"));
+    assert!(progress_question("你在做什么"));
+    assert!(!progress_question("完成了吗？然后打开浏览器"));
+}
+
 fn strip_connector_once(s: &str) -> Option<&str> {
     for w in CONNECTORS {
         if let Some(rest) = s.strip_prefix(w) {

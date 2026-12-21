@@ -335,6 +335,7 @@ impl App {
         }
         if !v.ready
             || self.session.busy
+            || self.conversation.session.busy
             || self.job.is_some()
             || self.suspended.is_some()
             || self.resume_voice.is_some()
@@ -499,6 +500,7 @@ impl App {
     }
 
     pub(super) unsafe fn speech_failure(&mut self, reason: &str) {
+        self.attention.reset();
         self.mic += 1;
         self.voice = None;
         self.mic_on = false;
@@ -526,6 +528,7 @@ impl App {
             || self.suspended.is_some()
             || self.utterance.is_some()
             || self.session.busy
+            || self.conversation.session.busy
         {
             return;
         }
@@ -546,6 +549,7 @@ impl App {
         self.settings.speak_enabled && self.settings.duplex_enabled
     }
     pub(super) unsafe fn resume_mic(&mut self) {
+        self.attention.end_utterance();
         if !self.mic_on {
             return;
         }
@@ -558,24 +562,10 @@ impl App {
         }
     }
     pub(super) unsafe fn playback_tick(&mut self) {
-        let signal = self
-            .voice
-            .as_ref()
-            .is_some_and(|v| v.onset.swap(false, Ordering::AcqRel));
-        if let Some(at) = self.ducked {
-            if at.elapsed().as_millis() < 420 && self.voice.is_some() {
-                return;
-            }
-            self.ducked = None;
-            let _: () = msg_send![self.speaker, continueSpeaking];
-            self.resume_voice = Some(Instant::now());
-        } else if signal && self.resume_voice.is_some() {
-            let speaking: Bool = msg_send![self.speaker, isSpeaking];
-            if speaking.as_bool() {
-                let _: () = msg_send![self.speaker,pauseSpeakingAtBoundary:0usize];
-                self.ducked = Some(Instant::now());
-                return;
-            }
+        // An energy spike is not evidence of addressing the assistant. Only
+        // accepted speech, the interruption button or shortcut stops playback.
+        if let Some(voice) = &self.voice {
+            voice.onset.store(false, Ordering::Release);
         }
         if let Some(start) = self.resume_voice {
             if start.elapsed().as_millis() < 180 {
@@ -587,7 +577,11 @@ impl App {
             }
             self.resume_voice = None;
             self.echo_tail = Some(Instant::now());
-            if self.voice.is_some() && !self.session.busy {
+            if self.voice.is_some()
+                && !self.session.busy
+                && !self.conversation.session.busy
+                && self.job.is_none()
+            {
                 set(self.status, "正在听 · 可以继续提问")
             }
         }
@@ -614,13 +608,14 @@ impl App {
                 set(
                     self.status,
                     if live {
-                        "边听边读 · 直接说话或按 Cmd+D 打断"
+                        "边听边读 · 说“瓦力”或按 Cmd+D 打断"
                     } else {
-                        "朗读中 · Cmd+D 打断并续听"
+                        "朗读中 · 语音打断受限，按 Cmd+D"
                     },
                 );
             }
         } else if !self.session.busy
+            && !self.conversation.session.busy
             && self.mic_on
             && self.voice.is_none()
             && self.restart_after_read

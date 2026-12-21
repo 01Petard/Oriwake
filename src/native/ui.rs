@@ -315,7 +315,6 @@ pub unsafe fn build() -> App {
         playback: crate::dialogue::Playback::default(),
         restart_after_read: false,
         echo_tail: None,
-        ducked: None,
         final_utterance: false,
         start: Instant::now(),
         refreshed: None,
@@ -363,6 +362,10 @@ pub unsafe fn build() -> App {
         agent_steps: 0,
         run_prompt: 0,
         run_completion: 0,
+        conversation: conversation::Channel::default(),
+        task_activity: String::new(),
+        attention: crate::attention::Attention::default(),
+        attention_clock: Instant::now(),
     };
     if let Err(e) = app.init_archive() {
         app.history_error(&e)

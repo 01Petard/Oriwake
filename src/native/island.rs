@@ -729,6 +729,7 @@ impl App {
         let idle = self.job.is_none() && self.suspended.is_none();
         let busy = !idle
             || self.session.busy
+            || self.conversation.session.busy
             || self.resume_voice.is_some()
             || self.mic_on
             || self.video.is_some()
@@ -737,17 +738,21 @@ impl App {
         let landing = empty == 0 && !self.demo.active && idle;
         let stopping = !idle
             || self.session.busy
+            || self.conversation.session.busy
             || self.resume_voice.is_some()
             || self.query.is_some()
             || self.video.is_some()
             || self.video_pending;
         self.refresh_options(stopping);
+        // A drafted follow-up needs a visible send action even during work.
+        // The compact bar retains its dedicated stop control.
+        let stop_button = stopping && text(self.entry).trim().is_empty();
         let ui = &mut self.island;
         hide(ui.welcome, !landing || self.access.visible);
         hide(ui.scroll, landing || self.access.visible);
-        if ui.last_stopping != Some(stopping) {
-            ui.last_stopping = Some(stopping);
-            let (symbol, title, tag, pt) = if stopping {
+        if ui.last_stopping != Some(stop_button) {
+            ui.last_stopping = Some(stop_button);
+            let (symbol, title, tag, pt) = if stop_button {
                 ("stop.fill", "停止", 2isize, 14.)
             } else {
                 ("arrow.up", "发送", 1isize, 17.)
@@ -775,7 +780,7 @@ impl App {
             } else {
                 ("mic.fill", "语音")
             };
-            hide(self.listen_button, self.resume_voice.is_some());
+            hide(self.listen_button, false);
             glyph(
                 self.listen_button,
                 mic.0,
@@ -817,7 +822,18 @@ impl App {
         if self.compact {
             hide(ui.mini_stop, !busy);
             hide(ui.mini_hint, busy);
-            let hint = if busy
+            let hint = if self.job.is_some() && !self.task_activity.is_empty() {
+                let mode = if self.conversation.session.busy {
+                    "正在回答"
+                } else if self.mic_on {
+                    "正在听"
+                } else {
+                    "可继续输入"
+                };
+                format!("{mode} · {}", self.task_activity)
+            } else if self.conversation.session.busy {
+                "正在回答 · 可继续输入".into()
+            } else if busy
                 || text(self.status).contains("失败")
                 || text(self.status).contains("权限")
                 || text(self.status).contains("请")

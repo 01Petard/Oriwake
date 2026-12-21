@@ -222,7 +222,7 @@ impl Settings {
             voice,
             d,
             "允许语音打断",
-            "朗读时继续听写，建议佩戴耳机",
+            "说“瓦力”或“别读了”打断，建议佩戴耳机",
             47.,
             "waveform",
         );
@@ -359,8 +359,11 @@ impl Settings {
                 v == 1
             },
             duplex_enabled: {
-                let v: isize = msg_send![defaults(),integerForKey:&*ns("duplex")];
-                v == 1
+                let stored: Obj = msg_send![defaults(),objectForKey:&*ns("duplex")];
+                stored.is_null() || {
+                    let v: isize = msg_send![defaults(),integerForKey:&*ns("duplex")];
+                    v == 1
+                }
             },
         };
         form.reset(p);

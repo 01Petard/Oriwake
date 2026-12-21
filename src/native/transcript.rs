@@ -1179,8 +1179,8 @@ impl Transcript {
     }
     unsafe fn push_step(&mut self, tv: ToolView, state: State) -> usize {
         let follow = self.at_bottom();
-        let index = match self.blocks.last() {
-            Some(Block::Activity(_)) => self.blocks.len() - 1,
+        let index = match self.running_activity() {
+            Some(index) => index,
             _ => {
                 self.ensure_header();
                 let act = self.make_activity(self.blocks.len());
@@ -1190,7 +1190,6 @@ impl Transcript {
         };
         if let Some(Block::Activity(act)) = self.blocks.get_mut(index) {
             act.running = true;
-            act.failed = false;
             if state == State::Failed {
                 act.failed = true;
             }
@@ -1287,9 +1286,8 @@ impl Transcript {
         let _ = index;
     }
     unsafe fn finish_activity(&mut self) {
-        let idx = match self.blocks.last() {
-            Some(Block::Activity(a)) if a.running => self.blocks.len() - 1,
-            _ => return,
+        let Some(idx) = self.running_activity() else {
+            return;
         };
         if let Some(Block::Activity(act)) = self.blocks.get_mut(idx) {
             act.running = false;
@@ -1316,8 +1314,8 @@ impl Transcript {
     }
     pub unsafe fn end_activity(&mut self) {
         let follow = self.at_bottom();
-        if let Some(Block::Activity(act)) = self.blocks.last_mut()
-            && act.running
+        if let Some(index) = self.running_activity()
+            && let Some(Block::Activity(act)) = self.blocks.get_mut(index)
         {
             act.interrupted = true;
         }
@@ -1509,7 +1507,6 @@ impl Transcript {
         }
         match who {
             "你" => {
-                self.finish_activity();
                 let view = flip(self.doc, rect(PAD_X, 0., CONTENT_W, 40.));
                 let (b, g) = bubble(view);
                 let l = make_label(view, msg, BODY, 0., rgb(255, 255, 255), false);
@@ -1537,6 +1534,7 @@ impl Transcript {
                 self.finish_activity();
                 self.push_assistant(msg.to_owned(), false);
             }
+            "WaLi · 对话" => self.push_assistant(msg.to_owned(), false),
             "智能体 · 任务" => {}
             "智能体 · 调用" => {
                 let (name, args) = msg.split_once(' ').unwrap_or((msg, ""));
@@ -1549,9 +1547,8 @@ impl Transcript {
             }
             "智能体 · 结果" => {
                 let failed = failed_note(msg);
-                let idx = match self.blocks.last() {
-                    Some(Block::Activity(a)) if a.running => self.blocks.len() - 1,
-                    _ => return,
+                let Some(idx) = self.running_activity() else {
+                    return;
                 };
                 let follow = self.at_bottom();
                 if let Some(Block::Activity(act)) = self.blocks.get_mut(idx) {
@@ -1606,8 +1603,8 @@ impl Transcript {
             }
             "已停止" => {
                 let follow = self.at_bottom();
-                let idx = match self.blocks.last() {
-                    Some(Block::Activity(_)) => self.blocks.len() - 1,
+                let idx = match self.running_activity() {
+                    Some(index) => index,
                     _ => {
                         self.ensure_header();
                         let act = self.make_activity(self.blocks.len());
@@ -1661,6 +1658,67 @@ impl Transcript {
     pub unsafe fn begin_assistant(&mut self) {
         self.finish_activity();
         self.push_assistant(String::new(), true);
+    }
+    fn running_activity(&self) -> Option<usize> {
+        self.blocks
+            .iter()
+            .rposition(|b| matches!(b, Block::Activity(a) if a.running))
+    }
+    pub(super) fn check_running_steps(&self, expected: usize) {
+        let index = self
+            .running_activity()
+            .expect("activity was prematurely finished by dialogue");
+        let Block::Activity(activity) = &self.blocks[index] else {
+            unreachable!()
+        };
+        assert_eq!(activity.steps.len(), expected);
+        assert!(!activity.interrupted);
+    }
+    pub(super) fn last_index(&self) -> usize {
+        self.blocks.len().saturating_sub(1)
+    }
+    pub(super) unsafe fn begin_parallel(&mut self) -> usize {
+        self.push_assistant(String::new(), true);
+        self.last_index()
+    }
+    pub(super) unsafe fn parallel_delta(&mut self, index: usize, delta: &str) {
+        let follow = self.at_bottom();
+        if let Some(Block::Assistant(answer)) = self.blocks.get_mut(index)
+            && answer.streaming
+        {
+            answer.text.push_str(delta);
+        }
+        self.relayout(follow);
+    }
+    pub(super) unsafe fn end_parallel(&mut self, index: usize, note: &str) {
+        let follow = self.at_bottom();
+        if let Some(Block::Assistant(answer)) = self.blocks.get_mut(index) {
+            answer.streaming = false;
+            answer.text.push_str(&format!("\n\n_{note}_"));
+        }
+        self.relayout(follow);
+    }
+    pub(super) unsafe fn finish_parallel(
+        &mut self,
+        index: usize,
+        model: &str,
+        usage: crate::model::Usage,
+        elapsed: f64,
+    ) {
+        let follow = self.at_bottom();
+        if let Some(Block::Assistant(answer)) = self.blocks.get_mut(index) {
+            answer.streaming = false;
+            answer.set_tags(&[format!(
+                "并行对话 · {model} · {} · 输入 {} / 输出 {} tokens",
+                format_elapsed(elapsed),
+                usage.prompt,
+                usage.completion
+            )]);
+        }
+        self.session_prompt += usage.prompt;
+        self.session_completion += usage.completion;
+        self.update_summary();
+        self.relayout(follow);
     }
     pub unsafe fn stream(&mut self, delta: &str) {
         let follow = self.at_bottom();
