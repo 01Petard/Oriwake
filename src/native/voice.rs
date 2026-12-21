@@ -310,6 +310,13 @@ pub(super) fn speech_fragment(s: &str) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_digit() || "零〇一二两三四五六七八九十".contains(c)))
 }
+// Local endpoint detection depends on the bundled recognizer emitting a final.
+// A noisy room can keep that final from arriving; once the partial has stopped
+// changing past the recognizer's endpoint window, the draft still counts as a
+// complete spoken request so the recognized command actually executes.
+pub(super) fn draft_timed_out(offline: bool, since_partial_ms: u128) -> bool {
+    since_partial_ms > if offline { 1300 } else { 650 }
+}
 impl App {
     pub(super) unsafe fn input_tick(&mut self) {
         let Some(v) = &mut self.voice else { return };
@@ -377,7 +384,16 @@ impl App {
         }
         if inline {
             self.write_preview(&spoken);
-            set(self.status, "正在听写 · 停顿后发送");
+            set(
+                self.status,
+                if self.job.is_some() || self.suspended.is_some() {
+                    "正在听写 · 当前任务继续执行"
+                } else if self.session.busy {
+                    "正在听写 · 当前回复继续"
+                } else {
+                    "正在听写 · 停顿后发送"
+                },
+            );
         } else {
             set(self.status, &spoken);
         }
@@ -577,9 +593,17 @@ impl App {
         }
         if let Some(part) = self.playback.next() {
             let live = self.voice.as_ref().is_some_and(|l| l.processed);
-            if self.mic_on && !live && self.voice.take().is_some() {
+            if self.mic_on && !live && self.voice.is_some() {
+                if self.utterance.is_some() {
+                    // Never drop the microphone mid-utterance to read aloud:
+                    // that stranded the recognized draft and left it unexecuted.
+                    // Treat it as barge-in: stop this spoken reply, keep listening.
+                    self.interrupt_playback();
+                    return;
+                }
                 self.mic += 1;
                 self.restart_after_read = true;
+                self.voice = None;
             }
             let ok: Bool = msg_send![self.speaker,startSpeakingString:&*ns(&part)];
             self.resume_voice = Some(Instant::now());
@@ -822,6 +846,15 @@ mod tests {
         ] {
             assert!(!speech_fragment(complete));
         }
+    }
+    #[test]
+    fn quiet_offline_draft_eventually_commits() {
+        assert!(!draft_timed_out(true, 1300));
+        assert!(draft_timed_out(true, 1301));
+        assert!(draft_timed_out(true, 2000));
+        // System dictation keeps its shorter 650 ms partial timeout.
+        assert!(!draft_timed_out(false, 650));
+        assert!(draft_timed_out(false, 651));
     }
     #[test]
     fn only_rerank_matching_commands() {

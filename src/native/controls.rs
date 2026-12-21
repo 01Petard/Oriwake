@@ -7,7 +7,14 @@ pub(super) unsafe fn own_event(e: Obj) -> bool {
     unsafe extern "C" {
         fn CGEventGetIntegerValueField(e: Obj, k: u32) -> i64;
     }
-    !cg.is_null() && CGEventGetIntegerValueField(cg, 42) == pilot::EVENT_TAG
+    if cg.is_null() {
+        return false;
+    }
+    // 42 = kCGEventSourceUserData (pilot tag); 41 = source process id.
+    // The source pid catches synthetic events even if the user-data field is
+    // dropped when the event crosses process boundaries.
+    CGEventGetIntegerValueField(cg, 42) == pilot::EVENT_TAG
+        || CGEventGetIntegerValueField(cg, 41) == std::process::id() as i64
 }
 use crate::scene::{self, Region};
 use crate::task::{Bounds, Cancel, Desktop, Op, Step};

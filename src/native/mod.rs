@@ -242,6 +242,15 @@ impl App {
         self.voice = None;
         self.mic += 1;
     }
+    // Barge-in stops the spoken/streamed front-end answer only. The session
+    // and any background task keep running, matching the two execution paths.
+    unsafe fn interrupt_playback(&mut self) {
+        self.playback = crate::dialogue::Playback::default();
+        self.resume_voice = None;
+        self.ducked = None;
+        self.restart_after_read = false;
+        let _: () = msg_send![self.speaker, stopSpeaking];
+    }
     unsafe fn stop(&mut self) {
         self.pause();
         self.session.clear_queue();
@@ -692,7 +701,7 @@ impl App {
                     return self.show_access(Some(permissions::Pending::Mic));
                 }
                 if self.resume_voice.is_some() {
-                    self.cancel_request();
+                    self.interrupt_playback();
                     if self.mic_on {
                         self.resume_mic()
                     }
@@ -971,15 +980,12 @@ impl App {
                         }
                         continue;
                     }
-                    // ASR partials preview text only. Completed utterances go
-                    // through route_input, which handles stop/correction/queue.
-                    // Speech may still interrupt an ordinary streamed answer.
-                    if self.utterance.is_none()
-                        && self.job.is_none()
-                        && self.suspended.is_none()
-                        && self.session.busy
-                    {
-                        self.cancel_request();
+                    // Two parallel paths: live dialogue (listen, recognize,
+                    // speak) never cancels a background task. Real user
+                    // speech stops spoken playback at once (barge-in), while
+                    // only a committed utterance in tick() replaces work.
+                    if self.resume_voice.is_some() || self.ducked.is_some() {
+                        self.interrupt_playback();
                     }
                     self.last_input = Instant::now();
                     self.show_transcript(s, done);
@@ -1019,8 +1025,9 @@ impl App {
         }
         if self.utterance.as_ref().is_some_and(|draft| {
             self.final_utterance
-                || (self.voice.as_ref().is_some_and(|v| !v.offline())
-                    && draft.changed.elapsed().as_millis() > 650)
+                || self.voice.as_ref().is_some_and(|v| {
+                    voice::draft_timed_out(v.offline(), draft.changed.elapsed().as_millis())
+                })
         }) {
             self.commit_transcript();
         }
@@ -1199,9 +1206,11 @@ pub fn run() {
                     .unwrap();
                 a.tx.send(Event::Reply(old, Ok("过时回答".into()))).unwrap();
                 a.tick();
-                assert!(!a.session.busy && a.utterance.is_some() && a.session.revision != old);
+                // A partial never cancels an in-flight answer; it only previews,
+                // and the current reply still finishes.
+                assert!(!a.session.busy && a.session.revision == old && a.utterance.is_some());
                 a.stop();
-                println!("partial speech interrupts previous answer");
+                println!("partial speech previews without interrupting the answer");
                 set(a.entry, "");
                 a.tx.send(Event::Speech(a.mic, vec!["点击".into()], false))
                     .unwrap();
@@ -1329,7 +1338,7 @@ pub fn run() {
                     } else if kind == 22 {
                         a.passive_input("检测到滚轮操作")
                     } else {
-                        a.takeover("检测到鼠标按下或拖动")
+                        a.passive_input("检测到鼠标按下或拖动")
                     }
                 });
             });
@@ -1343,7 +1352,7 @@ pub fn run() {
                 let code: u16 = msg_send![e, keyCode];
                 let flags: usize = msg_send![e, modifierFlags];
                 if code != 49 || flags & 0x60000 != 0x60000 {
-                    dispatch(|a| a.takeover("检测到键盘输入"));
+                    dispatch(|a| a.passive_input("检测到键盘输入"));
                 }
                 if code == 53 {
                     let _ = tx.send(Event::Escape);
@@ -1389,13 +1398,9 @@ pub fn run() {
                     }
                     return NIL;
                 }
-                dispatch(|a| {
-                    let responder: Obj = msg_send![a.w, firstResponder];
-                    if matches!(code, 36 | 49 | 76) && responder == a.confirm {
-                        return;
-                    }
-                    a.takeover("检测到键盘输入");
-                });
+                // Key events delivered to WaLi's own window belong to its
+                // input box and controls. Typing or sending a follow-up here
+                // must never be mistaken for taking over another app.
                 e
             });
             let _: Obj = msg_send![class!(NSEvent),addLocalMonitorForEventsMatchingMask:1024usize,handler:&*local];

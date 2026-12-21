@@ -544,7 +544,7 @@ impl Settings {
             );
         }
         let pb: Obj = msg_send![class!(NSPasteboard), generalPasteboard];
-        let _: () = msg_send![pb, clearContents];
+        let _: isize = msg_send![pb, clearContents];
         let ok: Bool = msg_send![
             pb,
             setString:&*ns(&secret),

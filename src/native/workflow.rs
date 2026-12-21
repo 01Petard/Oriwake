@@ -102,6 +102,19 @@ impl App {
             assert!(self.job.is_some() && self.utterance.is_none());
             assert_eq!(self.session.revision, revision);
         }
+        // A real utterance stops spoken playback at once but leaves the
+        // background task running; recognition never cancels execution.
+        self.resume_voice = Some(Instant::now());
+        self.tx
+            .send(Event::Speech(self.mic, vec!["天津".into()], false))
+            .unwrap();
+        self.tick();
+        assert!(self.resume_voice.is_none() && self.utterance.is_some());
+        assert!(self.job.is_some() && token.check().is_ok());
+        // Pressing the mic button during playback is barge-in only.
+        self.resume_voice = Some(Instant::now());
+        self.handle(4);
+        assert!(self.resume_voice.is_none() && self.job.is_some() && token.check().is_ok());
         self.tx
             .send(Event::Speech(self.mic, vec!["天津".into()], false))
             .unwrap();
@@ -131,6 +144,19 @@ impl App {
         self.tick();
         assert_eq!(rx.try_recv().unwrap(), "不对，应该是北京");
         assert!(self.job.is_some() && token.check().is_ok());
+        // Preset visual reply while a desktop tool is running: mouse move,
+        // wheel, click and stray keystrokes must not cancel the agent task.
+        self.job
+            .as_mut()
+            .unwrap()
+            .desktop_active
+            .store(true, Ordering::Release);
+        self.moving(8., 0.);
+        self.passive_input("检测到滚轮操作");
+        self.passive_input("检测到鼠标按下或拖动");
+        self.passive_input("检测到键盘输入");
+        assert!(self.job.is_some() && token.check().is_ok());
+        assert_eq!(self.session.revision, revision);
         self.submit("然后打开计算器".into());
         assert!(self.job.is_some() && self.session.queued() == 1);
         self.tx
@@ -721,8 +747,17 @@ impl App {
         }
         self.finish_turn();
     }
+    // Passive mouse/keyboard activity must never cancel a background agent
+    // task. The agent has no resumable plan, so yielding to a stray pointer
+    // move or wheel event would kill the whole job while the user is only
+    // listening or thinking. Explicit controls (stop, pause, Esc, shortcut)
+    // still end an agent task.
     pub(super) unsafe fn passive_input(&mut self, reason: &str) {
-        if !self.job.as_ref().is_some_and(Job::passive_takeover) {
+        if !self
+            .job
+            .as_ref()
+            .is_some_and(|job| !job.agent && job.passive_takeover())
+        {
             self.motion = None;
             return;
         }
