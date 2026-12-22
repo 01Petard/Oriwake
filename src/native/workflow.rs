@@ -1669,6 +1669,7 @@ impl AgentBridge {
                 let draft = crate::document::Draft {
                     title,
                     content: content.to_owned(),
+        ext: String::new(),
                 }
                 .validate()?;
                 let home = std::env::var_os("HOME").ok_or("找不到用户主目录")?;

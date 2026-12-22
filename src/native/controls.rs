@@ -1038,6 +1038,7 @@ impl Desktop for Ax {
                 let draft = crate::document::Draft {
                     title: step.label.clone(),
                     content: step.text.clone().ok_or("缺少正文")?,
+        ext: String::new(),
                 }
                 .validate()?;
                 let root = if launch_args().get(1).map(String::as_str) == Some("--check-document") {

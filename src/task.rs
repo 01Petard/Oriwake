@@ -59,7 +59,20 @@ impl Step {
                     self.text.as_deref().unwrap_or_default()
                 );
             }
-            Op::Document => return format!("在桌面新建「{}.txt」并用文本编辑打开", self.label),
+            Op::Document => {
+                let has_ext = self
+                    .label
+                    .to_ascii_lowercase()
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|e| crate::document::TEXT_EXTS.contains(&e));
+                let name = if has_ext {
+                    self.label.clone()
+                } else {
+                    format!("{}.txt", self.label)
+                };
+                return format!("在桌面新建「{name}」并用文本编辑打开");
+            }
             Op::Digest => return format!("整理搜索结果并保存到桌面「{}」", self.label),
             Op::Shortcut => "按键",
             Op::Web => "访问",
@@ -370,9 +383,15 @@ impl Plan {
     }
     pub fn document(draft: crate::document::Draft) -> Result<Self, String> {
         let draft = draft.validate()?;
+        // 扩展名带着走：资源层据此选扩展名（validate 会剥后缀并还原 ext）。
+        let label = if draft.ext.is_empty() || draft.ext == "txt" {
+            draft.title
+        } else {
+            format!("{}.{}", draft.title, draft.ext)
+        };
         Self::validate(vec![Step {
             op: Op::Document,
-            label: draft.title,
+            label,
             text: Some(draft.content),
         }])
     }

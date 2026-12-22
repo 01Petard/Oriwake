@@ -8,11 +8,14 @@ use std::{
 };
 
 pub const SAMPLE: &str = "给未来的自己\n\n今天，留一点时间做一件真正想做的事。哪怕只走一小步，也值得记录。\n\n今天最想完成的事：\n1. 整理一个想法\n2. 把它变成一个小行动\n3. 睡前写下今天的收获\n";
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Draft {
     pub title: String,
     pub content: String,
+    // 空串等同于 txt；.md/.markdown 显式请求会变成 md。
+    #[serde(default)]
+    pub ext: String,
 }
 
 pub fn requested(s: &str) -> bool {
@@ -107,16 +110,40 @@ fn clean(s: &str) -> &str {
     s
 }
 
+/// 允许显式指定扩展名的纯文本家族（代码/文档），白名单外一律落成 txt。
+pub(crate) const TEXT_EXTS: &[&str] = &[
+    "txt", "md", "markdown", "py", "js", "ts", "html", "css", "json", "sh", "sql", "yml",
+    "yaml",
+];
+fn normalize_ext(ext: &str) -> Option<&'static str> {
+    let low = ext.trim_start_matches('.').to_ascii_lowercase();
+    let hit = match low.as_str() {
+        "md" | "markdown" => "md",
+        "txt" => "txt",
+        "py" => "py",
+        "js" => "js",
+        "ts" => "ts",
+        "html" => "html",
+        "css" => "css",
+        "json" => "json",
+        "sh" => "sh",
+        "sql" => "sql",
+        "yml" | "yaml" => "yml",
+        _ => return None,
+    };
+    Some(hit)
+}
+
 impl Draft {
     pub fn validate(mut self) -> Result<Self, String> {
         self.title = clean(&self.title).trim().to_string();
-        if let Some(stem) = self
-            .title
-            .strip_suffix(".txt")
-            .or_else(|| self.title.strip_suffix(".md"))
-            .or_else(|| self.title.strip_suffix(".markdown"))
+        let lower = self.title.to_ascii_lowercase();
+        if let Some(dot) = lower.rfind('.')
+            && let Some(ext) = normalize_ext(&lower[dot + 1..])
+            && lower[..dot].chars().count() >= 1
         {
-            self.title = stem.to_string();
+            self.title.truncate(dot);
+            self.ext = ext.into();
         }
         if self.title.is_empty()
             || self.title.starts_with('.')
@@ -136,20 +163,42 @@ impl Draft {
     // draft it rather than silently substituting a generic note.
     pub fn literal(goal: &str) -> Option<Self> {
         let head = goal.split(['，', ',', '。', '\n']).next()?;
-        let title = ["命名为", "名字叫", "名为", "叫做", "叫"]
-            .iter()
-            .find_map(|k| head.split_once(k))
-            .map(|(_, s)| {
-                let s = s.split(['：', ':']).next().unwrap_or(s);
-                let s = s
-                    .strip_suffix("的文本文件")
-                    .or_else(|| s.strip_suffix("的文件"))
-                    .or_else(|| s.strip_suffix("的文档"))
-                    .unwrap_or(s);
-                clean(s)
+        // 显式给了带后缀的文件名（如 wali-测试笔记.md）就照用户的来。
+        let explicit = goal
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '，' | '。' | '：' | ':' | '「' | '」' | '“' | '”' | '、' | '；' | ';'
+                    )
             })
-            .unwrap_or("WaLi 随笔")
-            .to_string();
+            .find(|tok| {
+                let t = clean(tok);
+                t.contains('.')
+                    && t.rsplit('.')
+                        .next()
+                        .is_some_and(|e| normalize_ext(e).is_some())
+                    && t.rsplit('.').nth(1).is_some_and(|stem| !stem.is_empty())
+                    && t.chars().count() > 4
+                    && !t.contains('/')
+            })
+            .map(|t| clean(t).to_string());
+        let title = explicit
+            .unwrap_or_else(|| {
+                ["命名为", "名字叫", "名为", "叫做", "叫"]
+                    .iter()
+                    .find_map(|k| head.split_once(k))
+                    .map(|(_, s)| {
+                        let s = s.split(['：', ':']).next().unwrap_or(s);
+                        let s = s
+                            .strip_suffix("的文本文件")
+                            .or_else(|| s.strip_suffix("的文件"))
+                            .or_else(|| s.strip_suffix("的文档"))
+                            .unwrap_or(s);
+                        clean(s).to_string()
+                    })
+                    .unwrap_or_else(|| "WaLi 随笔".to_string())
+            });
         let body = [
             "内容为",
             "内容是",
@@ -171,12 +220,23 @@ impl Draft {
                 && !s.starts_with("一些")
                 && !s.starts_with("一篇")
         }) {
-            clean(s)
+            let s = clean(s);
+            let s = s
+                .trim_start_matches("如下：")
+                .trim_start_matches("如下:")
+                .trim_start();
+            s.strip_prefix("代码：")
+                .or_else(|| s.strip_prefix("代码:"))
+                .or_else(|| s.strip_prefix("代码如下："))
+                .or_else(|| s.strip_prefix("代码如下:"))
+                .unwrap_or(s)
+                .trim()
+                .to_string()
         } else if ["随意", "随便", "任意内容", "随手写"]
             .iter()
             .any(|w| goal.contains(w))
         {
-            SAMPLE
+            SAMPLE.to_string()
         } else if goal.contains("空白")
             || ![
                 "写",
@@ -193,29 +253,57 @@ impl Draft {
             .iter()
             .any(|w| goal.contains(w))
         {
-            ""
+            String::new()
         } else {
             return None;
         };
+        // 「写标题「X」」— 保留用户点名的标题；md 写成 # 标题，txt 写成首行。
+        let heading = goal
+            .split("标题")
+            .nth(1)
+            .map(|rest| {
+                let rest = rest.trim_start();
+                for (l, r) in [('「', '」'), ('“', '”'), ('"', '"')] {
+                    if let Some(v) = rest.strip_prefix(l).and_then(|x| x.split(r).next()) {
+                        return clean(v).to_string();
+                    }
+                }
+                rest.split(['，', ',', '。', '：', ':', '\n'])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            })
+            .filter(|h| !h.is_empty() && h.chars().count() <= 40);
+        let mut content = content;
+        if let Some(h) = heading
+            && !content.is_empty()
+            && !content.starts_with(&h)
+        {
+            let lower = title.to_ascii_lowercase();
+            content = if lower.ends_with(".md") || lower.ends_with(".markdown") {
+                format!("# {h}\n\n{content}")
+            } else {
+                format!("{h}\n\n{content}")
+            };
+        }
         Some(Self {
             title,
-            content: content.into(),
+            content,
+            ext: String::new(),
         })
     }
     pub fn create(&self, root: &Path) -> Result<PathBuf, String> {
-        self.create_as(root, "txt")
+        let ext = if self.ext.is_empty() {
+            "txt"
+        } else {
+            self.ext.as_str()
+        };
+        self.create_as(root, ext)
     }
     // Plain text and Markdown share the same safety rules; only the suffix differs.
     pub fn create_as(&self, root: &Path, ext: &str) -> Result<PathBuf, String> {
-        let ext = match ext
-            .trim()
-            .trim_start_matches('.')
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "md" | "markdown" => "md",
-            _ => "txt",
-        };
+        let ext = normalize_ext(ext).unwrap_or("txt");
         create_verified(root, &self.title, ext, self.content.as_bytes())
     }
 }
@@ -288,12 +376,32 @@ mod tests {
         }
     }
     #[test]
+    fn explicit_md_filename_is_honoured() {
+        let draft = Draft::literal("在桌面新建一个 Markdown 文件 wali-测试笔记.md，内容：第一行今天测试了计算器").unwrap();
+        assert_eq!(draft.title, "wali-测试笔记.md");
+        let draft = draft.validate().unwrap();
+        assert_eq!(draft.title, "wali-测试笔记");
+        assert_eq!(draft.ext, "md");
+        let plan = crate::task::Plan::document(draft).unwrap();
+        assert_eq!(plan.summary(), "在桌面新建「wali-测试笔记.md」并用文本编辑打开");
+    }
+    #[test]
+    fn code_file_extension_and_payload() {
+        let draft = Draft::literal("在桌面创建 hello.py 文件，写入代码：print(\"hello wali\")").unwrap();
+        assert_eq!(draft.title, "hello.py");
+        let draft = draft.validate().unwrap();
+        assert_eq!(draft.ext, "py");
+        assert_eq!(draft.title, "hello");
+        assert_eq!(draft.content, "print(\"hello wali\")");
+    }
+    #[test]
     fn markdown_files_use_md_suffix() {
         let dir = std::env::temp_dir().join(format!("wali-md-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let draft = Draft {
             title: "小傅哥技术博客.md".into(),
             content: "# 小傅哥技术博客\n\n- 博客：bugstack.cn\n".into(),
+            ext: String::new(),
         }
         .validate()
         .unwrap();
@@ -302,7 +410,7 @@ mod tests {
         assert_eq!(path.extension().and_then(|e| e.to_str()), Some("md"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), draft.content);
         // Unknown suffixes fall back to txt, never to an arbitrary extension.
-        let fallback = draft.create_as(&dir, "sh").unwrap();
+        let fallback = draft.create_as(&dir, "exe").unwrap();
         assert_eq!(fallback.extension().and_then(|e| e.to_str()), Some("txt"));
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(fallback).unwrap();
@@ -315,6 +423,7 @@ mod tests {
         let draft = Draft {
             title: "周报.txt".into(),
             content: "第一行\n第二行 🌿".into(),
+            ext: String::new(),
         }
         .validate()
         .unwrap();
@@ -326,7 +435,8 @@ mod tests {
             assert!(
                 Draft {
                     title: n.into(),
-                    content: String::new()
+                    content: String::new(),
+                    ext: String::new()
                 }
                 .validate()
                 .is_err()

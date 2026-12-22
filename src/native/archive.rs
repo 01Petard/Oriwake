@@ -447,6 +447,7 @@ fn write_markdown(r: &Record, root: &std::path::Path) -> Result<PathBuf, String>
     let draft = crate::document::Draft {
         title: "WaLi 对话".into(),
         content,
+        ext: String::new(),
     };
     draft.create_as(root, "md")
 }

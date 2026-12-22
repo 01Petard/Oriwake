@@ -173,6 +173,7 @@ pub fn create(args: &Value, root: &Path, cancel: &crate::task::Cancel) -> Result
     let title = crate::document::Draft {
         title: spec.title.trim_end_matches(".xlsx").into(),
         content: String::new(),
+        ext: String::new(),
     }
     .validate()?
     .title;
