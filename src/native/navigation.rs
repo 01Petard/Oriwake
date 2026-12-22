@@ -446,7 +446,14 @@ impl App {
                 matches.push((rank, (pid, app)));
             }
         }
-        let (pid, app) = select_app(matches)?.ok_or("找不到匹配的运行中应用，请核对名称")?;
+        let (pid, app) = match select_app(matches)? {
+            Some(found) => found,
+            None => {
+                // Not running: a human would just open it —「切换到备忘录」
+                // with Notes closed means launch Notes, not an error.
+                return self.open_app(name, baidu_query, reply);
+            }
+        };
         if active() != pid {
             let own: Obj = msg_send![class!(NSApplication), sharedApplication];
             let _: () = msg_send![own,yieldActivationToApplication:app];

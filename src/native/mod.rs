@@ -153,6 +153,7 @@ struct App {
     confirm: Obj,
     listen_button: Obj,
     last_label: Option<(i32, String)>,
+    last_reply: Option<String>,
     last_action: Option<String>,
     last_search: Option<String>,
     last_utterance: Option<(String, Instant)>,
@@ -570,6 +571,11 @@ impl App {
                 append_report(&ch.report, &format!("   定位: {label}\n"));
             }
             self.last_label = None;
+            if let Some(reply) = self.last_reply.take()
+                && reply.trim() != text(self.status)
+            {
+                append_report(&ch.report, &format!("   回复: {}\n", reply.trim()));
+            }
         }
         if let Some(task) = ch.tasks.first().cloned() {
             append_report(&ch.report, &format!("== 任务 {task}\n"));
@@ -825,6 +831,7 @@ impl App {
     }
     unsafe fn show_answer(&mut self, answer: &str) {
         self.add("WaLi", answer);
+        self.last_reply = Some(answer.to_string());
         if self.settings.speak_enabled {
             self.playback.feed(answer, true)
         }
@@ -1242,8 +1249,10 @@ impl App {
                                 self.streaming = false;
                                 self.transcript.borrow_mut().finish_stream();
                                 self.remember_item(Item::Line("WaLi".into(), s.clone()));
+                                self.last_reply = Some(s.clone());
                             } else {
-                                self.add("WaLi", &s)
+                                self.add("WaLi", &s);
+                                self.last_reply = Some(s.clone());
                             }
                             self.finish_turn();
                             set(self.status, "已回答 · 可以继续追问");

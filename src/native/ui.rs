@@ -339,6 +339,7 @@ pub unsafe fn build() -> App {
         utterance: None,
         job: None,
         run_channel: None,
+        last_reply: None,
         suspended: None,
         switching: None,
         motion: None,

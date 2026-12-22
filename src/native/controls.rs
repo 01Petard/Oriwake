@@ -589,7 +589,41 @@ impl Ax {
             candidates.retain(|(_, _, r)| *r == hit);
         }
         if candidates.len() > 1 {
-            return Err("多个控件重叠，无法唯一定位".into());
+            // Same-name duplicates: a human picks the most prominent one
+            // actually on screen (baidu.com exposes two「百度一下」buttons
+            // and the big one is the real search). Restrict to visible
+            // controls, then keep the largest; only ties stay ambiguous.
+            let on_screen = |f: &NSRect| {
+                f.origin.x < self.screen.width
+                    && f.origin.x + f.size.width > 0.
+                    && f.origin.y < self.screen.height
+                    && f.origin.y + f.size.height > 0.
+            };
+            let pool: Vec<usize> = (0..candidates.len())
+                .filter(|&i| on_screen(&candidates[i].1))
+                .collect();
+            let pool: Vec<usize> = if pool.is_empty() {
+                (0..candidates.len()).collect()
+            } else {
+                pool
+            };
+            let best = pool
+                .iter()
+                .map(|&i| (i, (candidates[i].1.size.width * candidates[i].1.size.height) as i64))
+                .max_by_key(|&(_, a)| a)
+                .expect("pool is non-empty");
+            let winners: Vec<usize> = pool
+                .into_iter()
+                .filter(|&i| {
+                    (candidates[i].1.size.width * candidates[i].1.size.height) as i64 == best.1
+                })
+                .collect();
+            if winners.len() == 1 {
+                let keep = best.0;
+                candidates = vec![candidates.remove(keep)];
+            } else {
+                return Err("多个同名控件，请指定所在行或方向".into());
+            }
         }
         let Some((node, frame, _)) = candidates.pop() else {
             return Ok(None);
@@ -774,9 +808,6 @@ impl Ax {
             if candidate || reference {
                 if candidate && reference {
                     return Err("目标与参照重叠".into());
-                }
-                if candidate && !spatial && !candidates.is_empty() {
-                    return Err("多个同名控件，请指定所在行或方向".into());
                 }
                 let mut f = NSRect::default();
                 let p = attr(node.0, "AXPosition").ok_or("控件没有位置")?;
