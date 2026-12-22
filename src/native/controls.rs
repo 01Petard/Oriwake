@@ -135,7 +135,10 @@ pub(super) unsafe fn dump_tree(pid: i32, limit: usize, needle: &str, out: Option
             summary = "no app\n".into();
         } else {
             let app = Owned(ptr);
-            AXUIElementSetMessagingTimeout(app.0, 0.15);
+            // First contact with the target's AX server can take longer than
+            // a warm client's round trip; a short timeout here reads as
+            // cannotComplete for every attribute.
+            AXUIElementSetMessagingTimeout(app.0, 2.);
             let mut stack: Vec<(Owned, usize)> = Vec::new();
             let mut wininfo = String::new();
             for key in [
@@ -446,7 +449,10 @@ impl Ax {
                 return Err("请在系统设置 → 隐私与安全性 → 辅助功能中启用 WaLi-Skydive；若已开启仍未生效，请点电脑权限里的「重启应用」".into());
             }
         }
-        AXUIElementSetMessagingTimeout(app.0, 0.08);
+        // The messaging timeout must absorb a throttled target: a locked
+        // session or occluded window serves AX replies slowly, and an 80 ms
+        // cap turns valid controls into "没有位置/没有尺寸" failures.
+        AXUIElementSetMessagingTimeout(app.0, 0.5);
         // Right after launch the target app may not have built its window tree
         // yet; give AXFocusedWindow a short grace period before giving up.
         let mut window = current_window(app.0)?;

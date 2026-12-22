@@ -338,6 +338,7 @@ pub unsafe fn build() -> App {
         mic: 0,
         utterance: None,
         job: None,
+        run_channel: None,
         suspended: None,
         switching: None,
         motion: None,

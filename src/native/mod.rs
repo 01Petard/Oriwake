@@ -92,6 +92,25 @@ mod transcript;
 mod ui;
 use ui::*;
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
+// File-triggered end-to-end test channel: a plain text spec lists desktop
+// tasks ("TASK <指令>" lines) and a report path; the running (TCC-trusted)
+// instance picks it up in tick(), executes each task through the normal
+// pipeline and appends outcomes to the report. Lets automated tests drive
+// real desktop operations without voice input, which `open --args` cannot
+// provide because LaunchServices app prewarming drops argv.
+struct RunChannel {
+    tasks: Vec<String>,
+    report: std::path::PathBuf,
+    waiting: Option<Instant>,
+    begin: Instant,
+}
+const RUN_TRIGGER: &str = "/tmp/wali-run.txt";
+fn append_report(path: &std::path::Path, line: &str) {
+    use std::io::Write as _;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
 struct App {
     headless: bool,
     w: Obj,
@@ -125,6 +144,7 @@ struct App {
     start: Instant,
     refreshed: Option<Instant>,
     job: Option<workflow::Job>,
+    run_channel: Option<RunChannel>,
     switching: Option<navigation::Switch>,
     suspended: Option<(i32, crate::task::Plan)>,
     motion: Option<(Instant, f64)>,
@@ -480,8 +500,96 @@ impl App {
             }
         }
     }
-    unsafe fn submit(&mut self, s: String) {
-        self.route_input(s, false);
+    unsafe fn run_channel_tick(&mut self) {
+        if self.run_channel.is_none() {
+            let Ok(spec) = std::fs::read_to_string(RUN_TRIGGER) else {
+                return;
+            };
+            let mut tasks = Vec::new();
+            let mut report = std::path::PathBuf::from("/tmp/wali-run-report.txt");
+            for line in spec.lines() {
+                if let Some(t) = line.strip_prefix("TASK ") {
+                    tasks.push(t.to_string());
+                } else if let Some(p) = line.strip_prefix("REPORT ") {
+                    report = p.into();
+                } else if let Some(d) = line.strip_prefix("AXDUMP ") {
+                    // AXDUMP <pid> <limit> <needle> <out> — tree diagnostics
+                    // from the trusted instance, where shell runs lack AX.
+                    let t: Vec<&str> = d.splitn(4, ' ').collect();
+                    let pid: i32 = t.first().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let limit: usize = t.get(1).and_then(|s| s.parse().ok()).unwrap_or(4000);
+                    if pid > 0 {
+                        controls::dump_tree(pid, limit, t.get(2).copied().unwrap_or(""), t.get(3).copied());
+                    }
+                } else if let Some(p) = line.strip_prefix("PID ") {
+                    // Seed the addressed app directly: AX operations do not
+                    // need the frontmost verification that 切换到 performs,
+                    // which cannot pass while the screen is locked.
+                    if let Ok(pid) = p.trim().parse::<i32>()
+                        && pid > 0
+                    {
+                        self.pid = pid;
+                    }
+                } else if line.trim() == "END" {
+                    break;
+                }
+            }
+            if tasks.is_empty() {
+                let _ = std::fs::remove_file(RUN_TRIGGER);
+                return;
+            }
+            let _ = std::fs::remove_file(RUN_TRIGGER);
+            let _ = std::fs::write(
+                &report,
+                format!("== 开始 {} 项任务\n", tasks.len()),
+            );
+            self.run_channel = Some(RunChannel {
+                tasks,
+                report,
+                waiting: None,
+                begin: Instant::now(),
+            });
+            return;
+        }
+        if self.job.is_some() || self.switching.is_some() {
+            return;
+        }
+        let Some(mut ch) = self.run_channel.take() else {
+            return;
+        };
+        if let Some(started) = ch.waiting.take() {
+            append_report(
+                &ch.report,
+                &format!(
+                    "   用时{}ms 「{}」\n",
+                    started.elapsed().as_millis(),
+                    text(self.status)
+                ),
+            );
+            if let Some((_, label)) = &self.last_label {
+                append_report(&ch.report, &format!("   定位: {label}\n"));
+            }
+            self.last_label = None;
+        }
+        if let Some(task) = ch.tasks.first().cloned() {
+            append_report(&ch.report, &format!("== 任务 {task}\n"));
+            ch.tasks.remove(0);
+            self.submit(task);
+            ch.waiting = Some(Instant::now());
+            self.run_channel = Some(ch);
+        } else {
+            let log: *const NSString = msg_send![self.log, string];
+            append_report(
+                &ch.report,
+                &format!(
+                    "== 应用日志\n{}\n== 完成 总耗时{}ms\n",
+                    (*log).to_string(),
+                    ch.begin.elapsed().as_millis()
+                ),
+            );
+        }
+    }
+    unsafe fn submit(&mut self, s: String) {        self.route_input(s, false);
     }
     // Run the next queued follow-up once nothing is running, replying or paused.
     unsafe fn advance_queue(&mut self) {
@@ -668,6 +776,46 @@ impl App {
             self.attention.open(self.attention_clock.elapsed());
         }
     }
+    // Text-driven end-to-end verification: submit real desktop commands one
+    // by one through the normal pipeline, pump both runloops, and write a
+    // per-command report plus the in-app log to `out`. Launched via `open
+    // --args --run <file> <task>…` so the process keeps its TCC grants.
+    unsafe fn run_tasks(&mut self, out: &std::path::Path, tasks: &[String]) {
+        use std::fmt::Write;
+        self.headless = true;
+        self.settings.speak_enabled = false;
+        let mut report = String::new();
+        for task in tasks {
+            let _ = writeln!(report, "== 任务 {task}");
+            let begin = Instant::now();
+            self.submit(task.clone());
+            let start = Instant::now();
+            while (self.job.is_some() || self.switching.is_some())
+                && start.elapsed().as_secs() < 60
+            {
+                let run: Obj = msg_send![class!(NSRunLoop), currentRunLoop];
+                let until: Obj = msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: 0.01f64];
+                let _: () = msg_send![run, runUntilDate:until];
+                self.tick();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if self.job.is_some() || self.switching.is_some() {
+                self.stop();
+                let _ = writeln!(report, "   超时60s · 状态「{}」", text(self.status));
+            } else {
+                let _ = writeln!(report, "   用时{}ms 「{}」", begin.elapsed().as_millis(), text(self.status));
+            }
+            if let Some((_, label)) = &self.last_label {
+                let _ = writeln!(report, "   定位: {label}");
+            }
+            self.last_label = None;
+        }
+        let log: *const NSString = msg_send![self.log, string];
+        let _ = writeln!(report, "== 应用日志\n{}", (*log).to_string());
+        let _ = std::fs::write(out, &report);
+        println!("{report}");
+        std::process::exit(0);
+    }
     unsafe fn local_answer(&mut self, answer: &str) {
         self.show_answer(answer);
         let secs = self.start.elapsed().as_secs_f64();
@@ -814,6 +962,7 @@ impl App {
         }
     }
     unsafe fn tick(&mut self) {
+        self.run_channel_tick();
         self.archive.tick();
         self.transcript
             .borrow_mut()
@@ -829,7 +978,8 @@ impl App {
         self.access.refresh();
         let pid = active();
         self.check_switch(pid);
-        if self.switching.is_none()
+        if self.run_channel.is_none()
+            && self.switching.is_none()
             && pid > 0
             && pid != std::process::id() as i32
             && pid != self.pid
@@ -1208,6 +1358,7 @@ pub fn run() {
             menus(app);
             video::register();
             let mut a = ui::build();
+            events::idle_pump();
             if arg(1) == Some("--check-duplex") {
                 return a.check_duplex();
             }
@@ -1219,6 +1370,15 @@ pub fn run() {
             }
             if arg(1) == Some("--check-ui-loop") {
                 return workflow::check_ui_loop(&mut a);
+            }
+            if arg(1) == Some("--run") {
+                let out = std::path::PathBuf::from(cli.get(2).expect("输出文件路径"));
+                let tasks: Vec<String> = cli.iter().skip(3).cloned().collect();
+                if tasks.is_empty() {
+                    eprintln!("用法: --run 输出文件 任务1 [任务2 ...]");
+                    std::process::exit(2);
+                }
+                return a.run_tasks(&out, &tasks);
             }
             if let Some(
                 kind @ ("--check-open-excel"

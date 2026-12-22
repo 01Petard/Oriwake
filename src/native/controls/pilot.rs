@@ -71,17 +71,39 @@ pub(crate) enum Decision {
 }
 fn chord(key: &str) -> Option<(u16, u64)> {
     let command = 1 << 20;
-    Some(match key {
+    // Models write the long modifier names (command+2, control+a); normalize
+    // before matching so a correct shortcut is never rejected as unsupported.
+    let key = key
+        .to_ascii_lowercase()
+        .replace("command+", "cmd+")
+        .replace("control+", "ctrl+")
+        .replace("option+", "alt+");
+    const DIGITS: &[(&str, u16)] = &[
+        ("0", 29),
+        ("1", 18),
+        ("2", 19),
+        ("3", 20),
+        ("4", 21),
+        ("5", 23),
+        ("6", 22),
+        ("7", 26),
+        ("8", 28),
+        ("9", 25),
+    ];
+    let digit = |d: &str| DIGITS.iter().find(|(k, _)| *k == d).map(|(_, c)| *c);
+    Some(match key.as_str() {
         "tab" => (48, 0),
         "shift+tab" => (48, 1 << 17),
         "escape" => (53, 0),
-        "return" => (36, 0),
+        "return" | "enter" => (36, 0),
         "left" => (123, 0),
         "right" => (124, 0),
         "up" => (126, 0),
         "down" => (125, 0),
         "pageup" => (116, 0),
         "pagedown" => (121, 0),
+        "delete" | "backspace" => (51, 0),
+        "space" => (49, 0),
         "cmd+f" => (3, command),
         "cmd+l" => (37, command),
         "cmd+t" => (17, command),
@@ -89,9 +111,31 @@ fn chord(key: &str) -> Option<(u16, u64)> {
         "cmd+s" => (1, command),
         "cmd+a" => (0, command),
         "cmd+z" => (6, command),
+        "cmd+w" => (13, command),
+        "cmd+q" => (12, command),
+        "cmd+c" => (8, command),
+        "cmd+v" => (9, command),
+        "cmd+x" => (7, command),
+        "cmd+p" => (35, command),
+        "cmd+o" => (31, command),
+        "cmd+r" => (15, command),
+        "cmd+h" => (4, command),
+        "cmd+m" => (46, command),
+        "cmd+comma" | "cmd+," => (43, command),
         "cmd+plus" => (24, command),
         "cmd+minus" => (27, command),
-        _ => return None,
+        other => {
+            // cmd+<digit> drives app modes (Calculator cmd+2 = 科学), and a
+            // bare digit types itself into the focused control.
+            if let Some(rest) = other.strip_prefix("cmd+") {
+                let code = digit(rest)?;
+                (code, command)
+            } else if let Some(code) = digit(other) {
+                (code, 0)
+            } else {
+                return None;
+            }
+        }
     })
 }
 fn point(size: NSSize, x: u16, y: u16) -> Result<NSPoint, String> {
@@ -362,6 +406,26 @@ unsafe fn cg_frame(pid: i32) -> Option<NSRect> {
     }
     best.or(other)
 }
+// Menu bar height in points (top strip of the main screen, CG top-left
+// coordinates match the planner's points).
+unsafe fn menu_bar_height() -> f64 {
+    let main: Obj = msg_send![class!(NSScreen), mainScreen];
+    if main.is_null() {
+        return 0.;
+    }
+    let frame: NSRect = msg_send![main, frame];
+    let visible: NSRect = msg_send![main, visibleFrame];
+    (frame.size.height - visible.size.height).max(0.)
+}
+unsafe fn frontmost(pid: i32) -> bool {
+    let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
+    let app: Obj = msg_send![ws, frontmostApplication];
+    if app.is_null() {
+        return false;
+    }
+    let p: i32 = msg_send![app, processIdentifier];
+    p == pid
+}
 unsafe fn hit(app: Obj, window: Obj, at: NSPoint, pid: i32) -> Result<Owned, String> {
     let ax_geometry = frame_of(window);
     let mut verified = None;
@@ -389,6 +453,14 @@ unsafe fn hit(app: Obj, window: Obj, at: NSPoint, pid: i32) -> Result<Owned, Str
             && at.y >= f.origin.y
             && at.y <= f.origin.y + f.size.height
     };
+    // The menu bar lives above every window and is owned by WindowServer,
+    // but its menus belong to the frontmost app — planner clicks on menu
+    // bar items (显示 → 科学) are legitimate targets.
+    if at.y <= unsafe { menu_bar_height() }
+        && unsafe { frontmost(pid) }
+    {
+        return Ok(verified.unwrap_or_else(|| Owned(CFRetain(window))));
+    }
     // Custom-drawn apps expose no inner AX elements, so AX hit-testing cannot
     // confirm the target. Accept points that fall inside the foreground
     // window's own frame instead; events are posted to that app only.
@@ -1043,9 +1115,25 @@ mod tests {
             serde_json::from_str::<Decision>(r#"{"action":"click","x":100,"y":200,"then":"press"}"#)
                 .is_ok()
         );
+        // cmd+q (退出应用) and cmd+<digit> (模式切换) are legitimate; long
+        // modifier names normalize to short ones. Unknown combos still fail.
         assert!(
             Decision::Key {
-                key: "cmd+q".into()
+                key: "cmd+2".into()
+            }
+            .caption()
+            .is_ok()
+        );
+        assert!(
+            Decision::Key {
+                key: "command+2".into()
+            }
+            .caption()
+            .is_ok()
+        );
+        assert!(
+            Decision::Key {
+                key: "cmd+shift+4".into()
             }
             .caption()
             .is_err()

@@ -28,6 +28,39 @@ extern "C" fn wake(_: *mut c_void) {
     SCHEDULED.store(false, Ordering::Release);
     objc2::rc::autoreleasepool(|_| dispatch(|app| unsafe { app.tick() }));
 }
+// An idle cadence for work that must progress without UI events: the file
+// triggered test channel, transcript timers and status refreshes. Prewarmed
+// launches drop `open --args` argv, so automated tests drive the trusted GUI
+// instance through a watched file instead of CLI flags.
+pub(super) unsafe fn idle_pump() {
+    unsafe extern "C" {
+        static _dispatch_source_type_timer: u8;
+        fn dispatch_source_create(
+            type_: *const u8,
+            handle: u64,
+            mask: u64,
+            queue: *const u8,
+        ) -> Obj;
+        fn dispatch_source_set_timer(source: Obj, start: u64, interval: u64, leeway: u64);
+        fn dispatch_source_set_event_handler_f(source: Obj, work: extern "C" fn(*mut c_void));
+        fn dispatch_resume(source: Obj);
+    }
+    let src = dispatch_source_create(
+        &raw const _dispatch_source_type_timer,
+        0,
+        0,
+        &raw const _dispatch_main_q,
+    );
+    if src.is_null() {
+        return;
+    }
+    dispatch_source_set_timer(src, 0, 500_000_000, 100_000_000);
+    dispatch_source_set_event_handler_f(src, idle_wake);
+    dispatch_resume(src);
+}
+extern "C" fn idle_wake(_: *mut c_void) {
+    objc2::rc::autoreleasepool(|_| dispatch(|app| unsafe { app.tick() }));
+}
 unsafe extern "C" {
     static kCFRunLoopDefaultMode: Obj;
     fn CFRunLoopRunInMode(mode: Obj, seconds: f64, return_after: bool) -> i32;
