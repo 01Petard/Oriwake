@@ -315,6 +315,7 @@ unsafe fn cg_frame(pid: i32) -> Option<NSRect> {
     }
     let count: usize = msg_send![list.0, count];
     let mut best: Option<NSRect> = None;
+    let mut other: Option<NSRect> = None;
     for i in 0..count {
         let item: Obj = msg_send![list.0, objectAtIndex:i];
         let owner: Obj = msg_send![item, objectForKey:kCGWindowOwnerPID];
@@ -326,12 +327,11 @@ unsafe fn cg_frame(pid: i32) -> Option<NSRect> {
             continue;
         }
         let layer: Obj = msg_send![item, objectForKey:kCGWindowLayer];
-        if !layer.is_null() {
-            let layer: isize = msg_send![layer, integerValue];
-            if layer != 0 {
-                continue;
-            }
-        }
+        let layer: isize = if layer.is_null() {
+            0
+        } else {
+            msg_send![layer, integerValue]
+        };
         let bounds: Obj = msg_send![item, objectForKey:kCGWindowBounds];
         if bounds.is_null() {
             continue;
@@ -349,13 +349,18 @@ unsafe fn cg_frame(pid: i32) -> Option<NSRect> {
         if w <= 0. || h <= 0. {
             continue;
         }
-        // The main window is the largest normal-layer surface of this app.
+        // The main window is the largest normal-layer surface of this app;
+        // menu windows sit on a higher layer (popups are 101) while open.
         let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
-        if best.is_none_or(|f| w * h > f.size.width * f.size.height) {
-            best = Some(frame);
+        if layer == 0 {
+            if best.is_none_or(|f| w * h > f.size.width * f.size.height) {
+                best = Some(frame);
+            }
+        } else if other.is_none_or(|f| w * h > f.size.width * f.size.height) {
+            other = Some(frame);
         }
     }
-    best
+    best.or(other)
 }
 unsafe fn hit(app: Obj, window: Obj, at: NSPoint, pid: i32) -> Result<Owned, String> {
     let ax_geometry = frame_of(window);
@@ -893,9 +898,19 @@ fn drive(
         {
             return Err("模型重复了上一步操作，已停止，请核对屏幕".into());
         }
-        objc2::rc::autoreleasepool(|_| unsafe {
+        if let Err(e) = objc2::rc::autoreleasepool(|_| unsafe {
             step(pid, size, &action, cancel, notify, reference.as_ref())
-        })?;
+        }) {
+            // Menus and popovers opened by the previous action change pixels
+            // near the next target without invalidating the intent. Re-observe
+            // on the next round instead of aborting the whole run.
+            if !e.contains("画面已变化") {
+                return Err(e);
+            }
+            notify(Notice::Progress("目标附近画面已变化 · 重新观察".to_string()));
+            history.push(format!("{caption} 未提交：目标附近画面已变化，已重新观察"));
+            continue;
+        }
         after = Some(video::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
         previous = Some(action);
         history.push(format!("已提交 {caption}，请检查本轮画面"));

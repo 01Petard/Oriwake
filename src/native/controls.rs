@@ -358,6 +358,58 @@ pub struct Ax {
     screen: NSSize,
     after: u64,
 }
+// One depth-first AX scan result: candidate targets with frames plus every
+// named element seen, used for spatial (参照) resolution across roots.
+struct Scan {
+    candidates: Vec<(Owned, NSRect, NSRect)>,
+    zones: Vec<Region>,
+}
+// Roots that may contain open menus, which live outside the focused window:
+// every app window (the popup itself may be listed), menu bars, AXMenu
+// children of the application element and AXShownMenu handles collected from
+// buttons while scanning.
+unsafe fn menu_roots(app: Obj, main: Obj, shown: Vec<Owned>) -> Vec<Owned> {
+    let mut roots: Vec<Owned> = Vec::new();
+    let mut keep = |r: Owned| {
+        if !r.0.is_null()
+            && !CFEqual(r.0, main)
+            && !roots.iter().any(|x| CFEqual(x.0, r.0))
+        {
+            roots.push(r);
+        }
+    };
+    if let Some(list) = attr(app, "AXWindows")
+        && CFGetTypeID(list.0) == CFArrayGetTypeID()
+    {
+        let count: usize = msg_send![list.0, count];
+        for i in 0..count {
+            let w: Obj = msg_send![list.0, objectAtIndex:i];
+            if !w.is_null() {
+                keep(Owned(CFRetain(w)));
+            }
+        }
+    }
+    for bar in ["AXMenuBar", "AXExtrasMenuBar"] {
+        if let Some(bar) = attr(app, bar) {
+            keep(bar);
+        }
+    }
+    if let Some(children) = attr(app, "AXChildren")
+        && CFGetTypeID(children.0) == CFArrayGetTypeID()
+    {
+        let count: usize = msg_send![children.0, count];
+        for i in 0..count {
+            let child: Obj = msg_send![children.0, objectAtIndex:i];
+            if !child.is_null() && string(child, "AXRole") == "AXMenu" {
+                keep(Owned(CFRetain(child)));
+            }
+        }
+    }
+    for menu in shown {
+        keep(menu);
+    }
+    roots
+}
 impl Ax {
     pub(super) fn new(pid: i32, tx: UiSender, id: u64, screen: NSSize) -> Self {
         Self {
@@ -412,15 +464,124 @@ impl Ax {
         let Some(window) = window else {
             return Ok(None);
         };
-        let mut nodes = vec![Owned(CFRetain(window.0))];
-        let mut candidates = Vec::new();
-        let mut zones = Vec::new();
         let label = scene::target(&step.label);
         let anchor = scene::relation(&step.label).map(|v| v.0);
         let spatial = label != step.label;
         if label.is_empty() || anchor == Some("") || anchor == Some(label) {
             return Err("请明确参照文字和目标".into());
         }
+        // An open menu lives outside the focused window's AX subtree, so a
+        // plain window scan can never see its items (Calculator's view menu
+        // 「科学」 was invisible here). Scan the focused window first; on a
+        // miss, retry from menu roots: the app's other windows (the popup
+        // itself), menu bars, AXMenu children of the app element and
+        // AXShownMenu handles collected from buttons while scanning.
+        let mut shown = Vec::new();
+        let mut zones = Vec::new();
+        let mut scan = self.scan_root(&window, step, cancel, &label, anchor, spatial, &mut shown)?;
+        zones.append(&mut scan.zones);
+        let mut root = Owned(CFRetain(window.0));
+        if scan.candidates.is_empty() {
+            for candidate_root in menu_roots(app.0, window.0, std::mem::take(&mut shown)) {
+                cancel.check()?;
+                let mut retry = self.scan_root(
+                    &candidate_root,
+                    step,
+                    cancel,
+                    &label,
+                    anchor,
+                    spatial,
+                    &mut shown,
+                )?;
+                zones.append(&mut retry.zones);
+                if !retry.candidates.is_empty() {
+                    scan = retry;
+                    root = candidate_root;
+                    break;
+                }
+            }
+        }
+        let mut candidates = scan.candidates;
+        if spatial {
+            let Some(hit) = scene::resolve(&zones, &step.label) else {
+                return Ok(None);
+            };
+            candidates.retain(|(_, _, r)| *r == hit);
+        }
+        if candidates.len() > 1 {
+            return Err("多个控件重叠，无法唯一定位".into());
+        }
+        let Some((node, frame, _)) = candidates.pop() else {
+            return Ok(None);
+        };
+        // The window that actually contained the target: a menu item found in
+        // a popup keeps that popup as its window, so hit() agrees later.
+        let window = root;
+        let value = if step.wanted().is_some() {
+            boolean(node.0, "AXValue")
+        } else {
+            None
+        };
+        let field = if step.op == Op::Type {
+            if string(node.0, "AXSubrole") == "AXSecureTextField"
+                || boolean(node.0, "AXProtectedContent") == Some(true)
+            {
+                return Err("该字段受保护，无法填写".into());
+            }
+            let key = ns("AXValue");
+            let mut settable = 0;
+            if boolean(node.0, "AXEnabled") != Some(true)
+                || AXUIElementIsAttributeSettable(
+                    node.0,
+                    Retained::as_ptr(&key) as Obj,
+                    &mut settable,
+                ) != 0
+                || settable == 0
+            {
+                return Err("该字段无法通过辅助功能填写".into());
+            }
+            let value = string_value(node.0, "AXValue").ok_or("无法读取字段，已停止")?;
+            Some(Field {
+                focus: attr(app.0, "AXFocusedUIElement"),
+                app,
+                value,
+            })
+        } else {
+            None
+        };
+        Ok(Some((
+            Target {
+                node,
+                frame,
+                window,
+                value,
+                field,
+            },
+            Bounds(
+                frame.origin.x,
+                frame.origin.y,
+                frame.size.width,
+                frame.size.height,
+            ),
+        )))
+    }
+    // Depth-first scan of one AX root for the step's target. Candidates carry
+    // the node, its frame and a normalized region; zones hold every named
+    // element for spatial resolution. Menu handles spotted on buttons are
+    // collected for the menu-root retry in lookup().
+    unsafe fn scan_root(
+        &self,
+        root: &Owned,
+        step: &Step,
+        cancel: &Cancel,
+        label: &str,
+        anchor: Option<&str>,
+        spatial: bool,
+        shown: &mut Vec<Owned>,
+    ) -> Result<Scan, String> {
+        let mut nodes = vec![Owned(CFRetain(root.0))];
+        let mut candidates = Vec::new();
+        let mut zones = Vec::new();
         let start = Instant::now();
         let mut n = 0;
         while let Some(node) = nodes.pop() {
@@ -430,6 +591,13 @@ impl Ax {
                 return Err("窗口过于复杂，无法确认唯一控件".into());
             }
             let role = string(node.0, "AXRole");
+            // A button currently showing a popup exposes it here; plain
+            // AXChildren descent does not reach menus opened this way.
+            if matches!(role.as_str(), "AXButton" | "AXPopUpButton" | "AXMenuButton")
+                && let Some(menu) = attr(node.0, "AXShownMenu")
+            {
+                shown.push(menu);
+            }
             let supported = match step.op {
                 Op::Enable | Op::Disable => role == "AXCheckBox",
                 Op::Type => text_role(&role),
@@ -541,66 +709,15 @@ impl Ax {
                     nodes.push(Owned(CFRetain(child)));
                 }
             }
-        }
-        if spatial {
-            let Some(hit) = scene::resolve(&zones, &step.label) else {
-                return Ok(None);
-            };
-            candidates.retain(|(_, _, r)| *r == hit);
-        }
-        if candidates.len() > 1 {
-            return Err("多个控件重叠，无法唯一定位".into());
-        }
-        let Some((node, frame, _)) = candidates.pop() else {
-            return Ok(None);
-        };
-        let value = if step.wanted().is_some() {
-            boolean(node.0, "AXValue")
-        } else {
-            None
-        };
-        let field = if step.op == Op::Type {
-            if string(node.0, "AXSubrole") == "AXSecureTextField"
-                || boolean(node.0, "AXProtectedContent") == Some(true)
+            // Open menus hang off bar items and items with submenus via the
+            // AXMenu attribute, not AXChildren.
+            if matches!(role.as_str(), "AXMenuBarItem" | "AXMenuItem")
+                && let Some(menu) = attr(node.0, "AXMenu")
             {
-                return Err("该字段受保护，无法填写".into());
+                nodes.push(menu);
             }
-            let key = ns("AXValue");
-            let mut settable = 0;
-            if boolean(node.0, "AXEnabled") != Some(true)
-                || AXUIElementIsAttributeSettable(
-                    node.0,
-                    Retained::as_ptr(&key) as Obj,
-                    &mut settable,
-                ) != 0
-                || settable == 0
-            {
-                return Err("该字段无法通过辅助功能填写".into());
-            }
-            let value = string_value(node.0, "AXValue").ok_or("无法读取字段，已停止")?;
-            Some(Field {
-                focus: attr(app.0, "AXFocusedUIElement"),
-                app,
-                value,
-            })
-        } else {
-            None
-        };
-        Ok(Some((
-            Target {
-                node,
-                frame,
-                window,
-                value,
-                field,
-            },
-            Bounds(
-                frame.origin.x,
-                frame.origin.y,
-                frame.size.width,
-                frame.size.height,
-            ),
-        )))
+        }
+        Ok(Scan { candidates, zones })
     }
     fn activate(
         &mut self,
