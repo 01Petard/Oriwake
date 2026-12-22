@@ -692,12 +692,15 @@ pub fn run<D: Desktop>(
             continue;
         }
         if let Some(wanted) = step.wanted() {
-            let actual = desktop.checked(&target).ok_or("复选框状态未知，已停止")?;
-            if actual == wanted {
+            if desktop.checked(&target) == Some(wanted) {
                 cancel.change(i, i + 1)?;
                 tell(Notice::Verified(format!("{caption} · 已是目标状态")));
                 continue;
             }
+            // An unknown state no longer stops the plan: the desktop layer
+            // either writes the wanted value idempotently (Chromium web AX
+            // hides AXValue but accepts writes) or refuses outright — it
+            // never blind-toggles.
         }
         let (tx, rx) = mpsc::channel();
         let deadline = Instant::now() + CONFIRM;
@@ -718,10 +721,26 @@ pub fn run<D: Desktop>(
                 approved.elapsed().as_millis()
             )));
         } else if step.wanted().is_some() {
+            let was_known = desktop.checked(&target).is_some();
             desktop.press(step, target, cancel)?;
-            observe(desktop, step, cancel, Duration::from_secs(2), true)?;
-            cancel.change(i | IN_FLIGHT, i + 1)?;
-            tell(Notice::Verified(format!("{caption} · 状态已核实")));
+            match observe(desktop, step, cancel, Duration::from_secs(2), true) {
+                Ok(_) => {
+                    cancel.change(i | IN_FLIGHT, i + 1)?;
+                    tell(Notice::Verified(format!("{caption} · 状态已核实")));
+                }
+                Err(e) => {
+                    if was_known {
+                        return Err(e);
+                    }
+                    // The app never exposed the checkbox state, so the
+                    // post-write lookup can never confirm it. The action was
+                    // committed once — report honestly instead of looping.
+                    cancel.change(i | IN_FLIGHT, i + 1)?;
+                    tell(Notice::Verified(format!(
+                        "{caption} · 已提交（应用未暴露复选框状态，无法核实）"
+                    )));
+                }
+            }
         } else {
             desktop.press(step, target, cancel)?;
             cancel.change(i | IN_FLIGHT, i + 1)?;
@@ -1167,10 +1186,16 @@ mod tests {
         assert_eq!((d.presses, d.calls, d.checked), (1, 3, Some(false)))
     }
     #[test]
-    fn unknown_checkbox_never_toggles() {
+    fn unknown_checkbox_lands_on_target_via_set() {
+        // The desktop layer writes the wanted state idempotently (or refuses)
+        // when the current state is unreadable — never a blind toggle. The
+        // Fake's press already records the wanted state, so the plan verifies.
         let mut d = Fake::default();
-        assert!(run(&mut d, plan("勾选 A"), &Cancel::default(), approve).is_err());
-        assert_eq!(d.presses, 0)
+        run(&mut d, plan("勾选 A"), &Cancel::default(), approve).unwrap();
+        assert_eq!((d.presses, d.checked), (1, Some(true)));
+        // Already at the target state: no second click.
+        run(&mut d, plan("勾选 A"), &Cancel::default(), approve).unwrap();
+        assert_eq!(d.presses, 1)
     }
     #[test]
     fn changed_target_stops_plan() {

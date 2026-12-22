@@ -41,14 +41,27 @@ pub(crate) fn next_clause(s: &str) -> (&str, &str) {
 }
 
 pub(crate) fn named_input(s: &str) -> Option<(&str, &str)> {
-    let (label, text) = s.strip_prefix("在")?.split_once("输入")?;
+    let rest = s.strip_prefix("在")?;
+    let (label, _) = rest.split_once("输入")?;
     let (first, _) = next_clause(label);
     if first != label {
         return None;
     }
     let label = label.trim();
     let label = label.strip_suffix(['中', '里']).unwrap_or(label).trim_end();
-    Some((label, text))
+    // The verb is the LAST 输入 that is not part of a compound word:
+    // 「在备注输入框中输入 X」 must fill X, not the leftover「框中输入 X」.
+    let mut text: Option<&str> = None;
+    let mut from = 0;
+    while let Some(pos) = rest[from..].find("输入") {
+        let at = from + pos + "输入".len();
+        let after = &rest[at..];
+        if !after.starts_with('框') && !after.starts_with('法') {
+            text = Some(after);
+        }
+        from = at;
+    }
+    Some((label, text?))
 }
 
 pub(crate) fn folder(name: &str) -> Option<&'static str> {
@@ -602,6 +615,33 @@ pub(crate) fn select_app<T>(mut matches: Vec<(AppRank, T)>) -> Result<Option<T>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_input_splits_at_the_verb_not_the_compound() {
+        // 输入框/输入法 inside the field name must not leak into the text.
+        assert_eq!(
+            named_input("在备注输入框中输入 WALI-FOCUS-2026"),
+            Some(("备注", " WALI-FOCUS-2026"))
+        );
+        assert_eq!(
+            named_input("在备注输入框输入WALI"),
+            Some(("备注", "WALI"))
+        );
+        assert_eq!(
+            named_input("在 搜索框 输入 你好"),
+            Some(("搜索框", " 你好"))
+        );
+        assert_eq!(
+            named_input("在搜索框中输入你好"),
+            Some(("搜索框", "你好"))
+        );
+        // 输入法 inside the text stays data.
+        assert_eq!(
+            named_input("在搜索框输入苹果输入法很好用"),
+            Some(("搜索框", "苹果输入法很好用"))
+        );
+        assert_eq!(named_input("定位 搜索框，然后输入 你好"), None);
+    }
 
     #[test]
     fn baidu_query_remains_data() {

@@ -45,8 +45,30 @@ unsafe extern "C" {
     fn CFRetain(o: Obj) -> Obj;
     fn CFEqual(a: Obj, b: Obj) -> bool;
 }
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFBooleanTrue: Obj;
+    static kCFBooleanFalse: Obj;
+}
 pub(super) unsafe fn trusted() -> bool {
     AXIsProcessTrusted()
+}
+// Walk up to 30 ancestors looking for an AXWebArea — Chromium's container for
+// page content. Web elements need real CG clicks; AXPress silently no-ops.
+unsafe fn under_web_area(node: Obj) -> bool {
+    let mut keep: Vec<Owned> = Vec::new();
+    let mut cur = node;
+    for _ in 0..30 {
+        let Some(parent) = attr(cur, "AXParent") else {
+            return false;
+        };
+        if string(parent.0, "AXRole") == "AXWebArea" {
+            return true;
+        }
+        cur = parent.0;
+        keep.push(parent);
+    }
+    false
 }
 pub(super) unsafe fn ax_ready() -> bool {
     trusted() || usable()
@@ -203,6 +225,10 @@ pub(super) unsafe fn dump_tree(pid: i32, limit: usize, needle: &str, out: Option
                 let title = string(node, "AXTitle");
                 let desc = string(node, "AXDescription");
                 let value = string_value(node, "AXValue").unwrap_or_default();
+                // The state a checkbox exposes is often a CFBoolean/CFNumber
+                // that string_value cannot render — surface what the checker
+                // itself would read so dumps diagnose「复选框状态未知」.
+                let flag = boolean(node, "AXValue");
                 let placeholder = string(node, "AXPlaceholderValue");
                 let help = string(node, "AXHelp");
                 let mut f = NSRect::default();
@@ -212,10 +238,28 @@ pub(super) unsafe fn dump_tree(pid: i32, limit: usize, needle: &str, out: Option
                 if let Some(s) = attr(node, "AXSize") {
                     AXValueGetValue(s.0, 2, (&mut f.size as *mut NSSize).cast());
                 }
+                let clipped = value.chars().take(40).collect::<String>();
+                // Chromium web checkboxes keep AXValue empty; probe where the
+                // checked state actually lives before assuming it is absent.
+                let probe = if matches!(role.as_str(), "AXCheckBox" | "AXRadioButton") {
+                    let mut settable: u8 = 0;
+                    let key = ns("AXValue");
+                    let st = AXUIElementIsAttributeSettable(
+                        node,
+                        Retained::as_ptr(&key) as Obj,
+                        &mut settable,
+                    );
+                    format!(
+                        " mark={:?} vdesc={:?} set={st}/{settable}",
+                        string(node, "AXMenuItemMarkChar"),
+                        string_value(node, "AXValueDescription").unwrap_or_default()
+                    )
+                } else {
+                    String::new()
+                };
                 let line = format!(
-                    "{}[{role}] title={title:?} desc={desc:?} val={:?} ph={placeholder:?} help={help:?} @({:.0},{:.0} {:.0}x{:.0})",
+                    "{}[{role}] title={title:?} desc={desc:?} val={clipped:?} b={flag:?} ph={placeholder:?} help={help:?} @({:.0},{:.0} {:.0}x{:.0}){probe}",
                     "  ".repeat(depth),
-                    value.chars().take(40).collect::<String>(),
                     f.origin.x,
                     f.origin.y,
                     f.size.width,
@@ -325,6 +369,10 @@ pub struct Target {
     window: Owned,
     frame: NSRect,
     value: Option<bool>,
+    // A checkbox the app refuses to describe (Chromium web AX keeps AXValue
+    // empty) but allows writing: set the wanted state directly instead of a
+    // blind toggle that could undo it.
+    set: Option<bool>,
     field: Option<Field>,
 }
 struct Field {
@@ -549,8 +597,24 @@ impl Ax {
         // The window that actually contained the target: a menu item found in
         // a popup keeps that popup as its window, so hit() agrees later.
         let window = root;
-        let value = if step.wanted().is_some() {
-            boolean(node.0, "AXValue")
+        let wanted = step.wanted();
+        let value = wanted.and_then(|_| boolean(node.0, "AXValue"));
+        // Chromium web checkboxes: AXValue reads as nothing yet accepts
+        // writes — an idempotent set beats a blind toggle there.
+        let set = if value.is_none() && wanted.is_some() {
+            let mut writeable = 0;
+            let key = ns("AXValue");
+            if AXUIElementIsAttributeSettable(
+                node.0,
+                Retained::as_ptr(&key) as Obj,
+                &mut writeable,
+            ) == 0
+                && writeable != 0
+            {
+                wanted
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -587,6 +651,7 @@ impl Ax {
                 frame,
                 window,
                 value,
+                set,
                 field,
             },
             Bounds(
@@ -691,8 +756,13 @@ impl Ax {
                     title.trim() == name
                         || desc.trim() == name
                         || value.trim() == name
-                        || placeholder.trim() == name
                         || help.trim() == name
+                        // A web field usually only exposes its placeholder
+                        // (Chrome's AXTextArea: title/desc all empty, ph=
+                        // "请输入备注") — accept a contained phrase so short
+                        // labels like「备注」still reach the field. Ambiguous
+                        // repeats still fail loudly via the duplicate check.
+                        || (name.chars().count() >= 2 && placeholder.trim().contains(name))
                 };
                 (
                     supported && named(label),
@@ -901,10 +971,58 @@ impl Desktop for Ax {
             }
             cancel.check()?;
             self.after = video::FRAMES.load(Ordering::Relaxed);
+            let mut node = now.node.0;
+            // Chromium web content ignores AXPress (reports success, fires no
+            // event) and silently drops AXValue writes on checkboxes — a real
+            // CG click is the only reliable actuator inside an AXWebArea.
+            let web = under_web_area(node);
+            let role = string(node, "AXRole");
+            let at = |f: NSRect| {
+                NSPoint::new(
+                    f.origin.x + f.size.width / 2.,
+                    f.origin.y + f.size.height / 2.,
+                )
+            };
+            if web && matches!(role.as_str(), "AXButton" | "AXLink" | "AXRadioButton") {
+                return pilot::cg_click(self.pid, at(now.frame));
+            }
+            // Chromium web checkboxes keep AXValue unreadable but writable —
+            // set the wanted state directly. A blind AXPress toggle could
+            // undo the user's desired state when the current one is unknown.
+            if let Some(wanted) = now.set {
+                let key = ns("AXValue");
+                if AXUIElementSetAttributeValue(
+                    node,
+                    Retained::as_ptr(&key) as Obj,
+                    if wanted {
+                        kCFBooleanTrue
+                    } else {
+                        kCFBooleanFalse
+                    },
+                ) != 0
+                {
+                    return Err("复选框状态无法通过辅助功能设置".into());
+                }
+                match boolean(node, "AXValue") {
+                    Some(actual) if actual != wanted => {
+                        return Err("复选框设置未生效，已停止".into());
+                    }
+                    Some(_) => return Ok(()),
+                    // The write was accepted but the state stays unreadable
+                    // (Chromium drops checkbox writes) — one real click at
+                    // the box applies it; the set was a no-op so the toggle
+                    // cannot undo a committed value.
+                    None if web => return pilot::cg_click(self.pid, at(now.frame)),
+                    None => return Ok(()),
+                }
+            }
+            // Never toggle a checkbox that is neither readable nor writable.
+            if now.value.is_none() && step.wanted().is_some() {
+                return Err("复选框状态未知且不可设置，已停止".into());
+            }
             // Catalyst toolbar pop-ups (计算器的「模式」): AXPress on the
             // wrapping AXButton reports success but never opens the menu.
             // The real opener is an inner AXMenuButton — press that instead.
-            let mut node = now.node.0;
             // Catalyst menu items (弹出菜单里的「科学」等) return success from
             // AXPress but never activate. Post a real CG click at the item
             // center instead — AX frames are bottom-left, CG events top-left.
