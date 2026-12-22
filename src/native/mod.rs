@@ -735,7 +735,7 @@ impl App {
                 self.desktop(goal, plan);
             }
             _ if plan
-                || ["等待", "勾选", "取消勾选"]
+                || ["等待", "勾选", "取消勾选", "向下滚动", "向上滚动", "滚动"]
                     .iter()
                     .any(|k| goal.starts_with(k)) =>
             {

@@ -17,7 +17,7 @@ pub(super) unsafe fn own_event(e: Obj) -> bool {
         || CGEventGetIntegerValueField(cg, 41) == std::process::id() as i64
 }
 use crate::scene::{self, Region};
-use crate::task::{Bounds, Cancel, Desktop, Op, Step};
+use crate::task::{Bounds, Cancel, Desktop, Notice, Op, Step};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -50,6 +50,23 @@ unsafe extern "C" {
     static kCFBooleanTrue: Obj;
     static kCFBooleanFalse: Obj;
 }
+/// 计算器基础型/科学型对同一运算符暴露不同标签（+ vs 加、= vs 等于），
+/// 两侧归一到同一键再比较，任一模式的按钮都能被任一叫法命中。
+fn op_label_canon(v: &str) -> &str {
+    match v.trim() {
+        "+" | "加" => "\u{1}加",
+        "-" | "减" => "\u{1}减",
+        "*" | "×" | "乘" => "\u{1}乘",
+        "/" | "÷" | "除" => "\u{1}除",
+        "=" | "等于" => "\u{1}等于",
+        "." | "点" => "\u{1}点",
+        "%" | "百分比" => "\u{1}百分比",
+        "(" | "左括号" => "\u{1}左括号",
+        ")" | "右括号" => "\u{1}右括号",
+        _ => v.trim(),
+    }
+}
+
 pub(super) unsafe fn trusted() -> bool {
     AXIsProcessTrusted()
 }
@@ -639,11 +656,87 @@ impl Ax {
             }
         }
         let Some((node, frame, _)) = candidates.pop() else {
+            // 「在文本编辑中输入 X」— the label names the app itself, not a
+            // control. Fall back to the focused text element, else the first
+            // editable text area in the focused window (an untitled TextEdit
+            // document exposes no matching title).
+            if step.op == Op::Type {
+                if let Some(hit) = self.document_target(&app, &window, step, cancel)? {
+                    return Ok(Some(hit));
+                }
+            }
             return Ok(None);
         };
         // The window that actually contained the target: a menu item found in
         // a popup keeps that popup as its window, so hit() agrees later.
         let window = root;
+        Self::finish_target(&app, window, node, frame, step)
+    }
+
+    // 「在文本编辑中输入 X」— the label names the app itself, not a control.
+    // Prefer the focused text element; otherwise take the first editable text
+    // area found in the focused window (an untitled TextEdit document exposes
+    // no matching title).
+    unsafe fn document_target(
+        &self,
+        app: &Owned,
+        window: &Owned,
+        step: &Step,
+        cancel: &Cancel,
+    ) -> Result<Option<(Target, Bounds)>, String> {
+        let focused = attr(app.0, "AXFocusedUIElement");
+        let node = match focused {
+            Some(el) if text_role(&string(el.0, "AXRole")) => Some(el),
+            _ => {
+                // Breadth-first scan for the first text field in the window.
+                let mut frontier = vec![Owned(CFRetain(window.0))];
+                let mut found = None;
+                let mut visited = 0;
+                while let Some(el) = frontier.pop() {
+                    visited += 1;
+                    if visited > 300 {
+                        break;
+                    }
+                    cancel.check()?;
+                    if visited > 1 && text_role(&string(el.0, "AXRole")) {
+                        found = Some(el);
+                        break;
+                    }
+                    if let Some(children) = attr(el.0, "AXChildren") {
+                        let count: usize = msg_send![children.0, count];
+                        for i in 0..count {
+                            let child: Obj = msg_send![children.0, objectAtIndex:i];
+                            // Keep every child alive: the AX array can drop
+                            // them once we move on (see menu_button_descendant).
+                            frontier.push(Owned(CFRetain(child)));
+                        }
+                    }
+                }
+                found
+            }
+        };
+        let Some(node) = node else {
+            return Ok(None);
+        };
+        let mut f = NSRect::default();
+        if let Some(p) = attr(node.0, "AXPosition") {
+            AXValueGetValue(p.0, 1, (&mut f.origin as *mut NSPoint).cast());
+        }
+        if let Some(s) = attr(node.0, "AXSize") {
+            AXValueGetValue(s.0, 2, (&mut f.size as *mut NSSize).cast());
+        }
+        Self::finish_target(app, Owned(CFRetain(window.0)), node, f, step)
+    }
+
+    // Shared tail of lookup(): validate the node for the step's operation and
+    // assemble the Target plus its bounds.
+    unsafe fn finish_target(
+        app: &Owned,
+        window: Owned,
+        node: Owned,
+        frame: NSRect,
+        step: &Step,
+    ) -> Result<Option<(Target, Bounds)>, String> {
         let wanted = step.wanted();
         let value = wanted.and_then(|_| boolean(node.0, "AXValue"));
         // Chromium web checkboxes: AXValue reads as nothing yet accepts
@@ -673,20 +766,27 @@ impl Ax {
             }
             let key = ns("AXValue");
             let mut settable = 0;
-            if boolean(node.0, "AXEnabled") != Some(true)
-                || AXUIElementIsAttributeSettable(
-                    node.0,
-                    Retained::as_ptr(&key) as Obj,
-                    &mut settable,
-                ) != 0
-                || settable == 0
-            {
-                return Err("该字段无法通过辅助功能填写".into());
+            let enabled = boolean(node.0, "AXEnabled");
+            let rc = AXUIElementIsAttributeSettable(
+                node.0,
+                Retained::as_ptr(&key) as Obj,
+                &mut settable,
+            );
+            if enabled == Some(false) || rc != 0 || settable == 0 {
+                let settable = if rc == 0 {
+                    settable.to_string()
+                } else {
+                    format!("错误{rc}")
+                };
+                return Err(format!(
+                    "该字段无法通过辅助功能填写（role={} enabled={enabled:?} settable={settable}）",
+                    string(node.0, "AXRole"),
+                ));
             }
             let value = string_value(node.0, "AXValue").ok_or("无法读取字段，已停止")?;
             Some(Field {
                 focus: attr(app.0, "AXFocusedUIElement"),
-                app,
+                app: Owned(CFRetain(app.0)),
                 value,
             })
         } else {
@@ -800,16 +900,29 @@ impl Ax {
                 };
                 let help = string(node.0, "AXHelp");
                 let named = |name: &str| {
-                    title.trim() == name
-                        || desc.trim() == name
-                        || value.trim() == name
-                        || help.trim() == name
+                    // 运算符标签两侧都归一：查询名「+」与按钮 desc「加」
+                    // 映射到同一键。canon 只对别名生效，普通名原样返回。
+                    let side = |v: &str| {
+                        let c = op_label_canon(v);
+                        c.to_owned()
+                    };
+                    let (name, t, d, v, h) = (
+                        side(name),
+                        side(&title),
+                        side(&desc),
+                        side(&value),
+                        side(&help),
+                    );
+                    t == name
+                        || d == name
+                        || v == name
+                        || h == name
                         // A web field usually only exposes its placeholder
                         // (Chrome's AXTextArea: title/desc all empty, ph=
                         // "请输入备注") — accept a contained phrase so short
                         // labels like「备注」still reach the field. Ambiguous
                         // repeats still fail loudly via the duplicate check.
-                        || (name.chars().count() >= 2 && placeholder.trim().contains(name))
+                        || (name.chars().count() >= 2 && placeholder.trim().contains(&name))
                 };
                 (
                     supported && named(label),
@@ -899,6 +1012,16 @@ impl Ax {
 }
 impl Desktop for Ax {
     type Target = Target;
+    fn scroll(&mut self, lines: i32, cancel: &Cancel) -> Result<(), String> {
+        // 本地直达滚动是用户明说的无破坏动作，pilot 层的确认自动批准；
+        // 否则 15 秒无人应答失败后会升级到慢速看屏路径。
+        let mut notify = |notice: Notice| {
+            if let Notice::Confirm(_, _, tx, _) = notice {
+                let _ = tx.send(());
+            }
+        };
+        pilot::scroll_step(self.pid, self.screen, lines, cancel, &mut notify).map(|_| ())
+    }
     fn switch(&mut self, name: &str, launch: bool, cancel: &Cancel) -> Result<(), String> {
         self.activate(name, launch, None, cancel)
     }

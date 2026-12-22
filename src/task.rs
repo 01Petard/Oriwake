@@ -20,6 +20,7 @@ pub enum Op {
     Enable,
     Disable,
     Type,
+    Scroll,
     Baidu,
     Document,
     Assist,
@@ -50,6 +51,7 @@ impl Step {
             Op::Enable => "勾选",
             Op::Disable => "取消勾选",
             Op::Type => "填写",
+            Op::Scroll => return format!("滚动 {} 行", self.label),
             Op::Assist => {
                 return format!(
                     "{} · {}",
@@ -104,6 +106,15 @@ impl Plan {
                 return Err("无效控件名，请缩短或补全名称".into());
             }
             step.label = s.into();
+            if step.op == Op::Scroll {
+                let n: i32 = step
+                    .label
+                    .parse()
+                    .map_err(|_| "滚动行数无效".to_string())?;
+                if !(1..=12).contains(&n.unsigned_abs()) {
+                    return Err("滚动行数必须在 1 到 12 行".into());
+                }
+            }
             if step.op == Op::Digest
                 && step
                     .text
@@ -233,7 +244,8 @@ impl Plan {
                 Op::Assist => {
                     return Err("协作必须是计划的最后一步，其后步骤不会执行".into());
                 }
-                Op::Find | Op::Wait | Op::Press | Op::Enable | Op::Disable | Op::Type => {}
+                Op::Find | Op::Wait | Op::Press | Op::Enable | Op::Disable | Op::Type
+                | Op::Scroll => {}
                 _ => return Err("仅允许首步切换应用，随后操作窗口控件或搜索".into()),
             }
         }
@@ -371,6 +383,7 @@ impl Plan {
                 matches!(
                     s.op,
                     Op::Press | Op::Find | Op::Type | Op::Wait | Op::Enable | Op::Disable
+                        | Op::Scroll
                 )
             })
     }
@@ -435,8 +448,8 @@ impl Plan {
             if piece.is_empty() {
                 continue;
             }
-            let (label, mut op) = if let Some(name) = crate::navigation::object_first_open(piece) {
-                (name, Op::Open)
+            let (verb, label, mut op) = if let Some(name) = crate::navigation::object_first_open(piece) {
+                ("打开", name, Op::Open)
             } else {
                 [
                     ("打开", Op::Open),
@@ -451,10 +464,13 @@ impl Plan {
                     ("等待", Op::Wait),
                     ("勾选", Op::Enable),
                     ("取消勾选", Op::Disable),
+                    ("向下滚动", Op::Scroll),
+                    ("向上滚动", Op::Scroll),
+                    ("滚动", Op::Scroll),
                 ]
                 .into_iter()
-                .find_map(|(k, op)| piece.strip_prefix(k).map(|v| (v, op)))
-                .ok_or("请指定打开、切换到、定位、圈出、等待、点击、勾选或取消勾选")?
+                .find_map(|(k, op)| piece.strip_prefix(k).map(|v| (k, v, op)))
+                .ok_or("请指定打开、切换到、定位、圈出、滚动、等待、点击、勾选或取消勾选")?
             };
             let name = label.trim().trim_end_matches(['。', '！', '!']).trim_end();
             let label = if matches!(op, Op::Open | Op::Switch) {
@@ -463,6 +479,22 @@ impl Plan {
                     op = Op::Folder
                 }
                 app.into()
+            } else if op == Op::Scroll {
+                // 「向下滚动 5 行」「向上滚动 3 行」「滚动 2 行」— plain
+                // 滚动 defaults downward, the natural reading direction.
+                let digits: String = name
+                    .chars()
+                    .skip_while(|c| !c.is_ascii_digit())
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                let n: i32 = digits
+                    .parse()
+                    .map_err(|_| "请说明滚动行数，例如「向下滚动 5 行」".to_string())?;
+                if verb == "向上滚动" {
+                    n.to_string()
+                } else {
+                    (-n).to_string()
+                }
             } else if op == Op::Press && matches!(name, "它" | "这个") {
                 let prior = steps
                     .last()
@@ -563,6 +595,9 @@ pub trait Desktop {
     fn mark(&mut self, _label: &str, _cancel: &Cancel) -> Result<Bounds, String> {
         Err("练习中不能标注屏幕".into())
     }
+    fn scroll(&mut self, _lines: i32, _cancel: &Cancel) -> Result<(), String> {
+        Err("练习中不能滚动窗口".into())
+    }
     fn find(
         &mut self,
         step: &Step,
@@ -662,6 +697,17 @@ pub fn run<D: Desktop>(
                 } else {
                     "已向浏览器提交百度搜索".into()
                 });
+            }
+            Op::Scroll => {
+                cancel.change(i, i | IN_FLIGHT)?;
+                let lines = step
+                    .label
+                    .parse::<i32>()
+                    .map_err(|_| "滚动行数无效".to_string())?;
+                desktop.scroll(lines, cancel)?;
+                cancel.change(i | IN_FLIGHT, i + 1)?;
+                tell(Notice::Verified(format!("{caption} · 已完成")));
+                continue;
             }
             Op::Switch | Op::Open => {
                 cancel.change(i, i | IN_FLIGHT)?;
@@ -834,6 +880,16 @@ mod tests {
     }
     fn plan(s: &str) -> Plan {
         Plan::local(s).unwrap()
+    }
+    #[test]
+    fn scroll_parses_lines_and_direction() {
+        assert_eq!(plan("向下滚动 5 行").summary(), "滚动 -5 行");
+        assert_eq!(plan("向上滚动 3 行").summary(), "滚动 3 行");
+        assert_eq!(plan("滚动 2 行").summary(), "滚动 -2 行");
+        let p = plan("切换到 Chrome，向下滚动 5 行");
+        assert_eq!(p.0[1].describe(), "滚动 -5 行");
+        assert!(Plan::local("向下滚动 0 行").is_err());
+        assert!(Plan::local("向下滚动 13 行").is_err());
     }
     #[test]
     fn compound_search_then_desktop_digest() {
