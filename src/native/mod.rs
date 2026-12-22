@@ -660,6 +660,13 @@ impl App {
             .borrow_mut()
             .finish_answer(&model, prompt, completion, secs);
         self.remember_item(Item::Usage(model, prompt, completion, secs));
+        // The assistant just answered, so the next utterance continues the
+        // same dialogue and is addressed to WaLi. A 30s task otherwise leaves
+        // the 20s addressing window expired, and every follow-up is then
+        // silently swallowed and reported as "未听清 · 请再说一次".
+        if self.mic_on && self.voice.is_some() {
+            self.attention.open(self.attention_clock.elapsed());
+        }
     }
     unsafe fn local_answer(&mut self, answer: &str) {
         self.show_answer(answer);
@@ -713,6 +720,7 @@ impl App {
                 }
             }
             16 => self.toggle_compact(),
+            46 => self.toggle_blade(),
             14 => self.toggle_demo(!self.demo.active),
             15 => set(self.demo.result, "预览完成"),
             2 => self.stop(),
@@ -1027,6 +1035,15 @@ impl App {
                             crate::attention::Speech::Ignore => {
                                 if done {
                                     self.resume_mic();
+                                    // A swallowed utterance must not surface
+                                    // as "未听清": with the mic on and nothing
+                                    // being read, the gate expired — say so.
+                                    if self.mic_on
+                                        && self.resume_voice.is_none()
+                                        && !self.playback.has_pending()
+                                    {
+                                        set(self.status, "请说「瓦力」唤醒，或点麦克风重新开始");
+                                    }
                                 }
                                 continue;
                             }

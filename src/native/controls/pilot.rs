@@ -26,7 +26,7 @@ unsafe extern "C" {
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq)]
-#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+#[serde(tag = "action", rename_all = "lowercase")]
 pub(crate) enum Decision {
     Point {
         x: u16,
@@ -299,7 +299,67 @@ unsafe fn ax_hit(app: Obj, at: NSPoint) -> Option<Owned> {
     }
     Some(Owned(node))
 }
-unsafe fn hit(app: Obj, window: Obj, at: NSPoint) -> Result<Owned, String> {
+// CG window bounds are independent of the AX tree, so they stay reliable for
+// Catalyst and custom-drawn apps whose AX hit-testing or window geometry is
+// broken or partial. Top-left origin, same space the planner's points use.
+unsafe fn cg_frame(pid: i32) -> Option<NSRect> {
+    unsafe extern "C" {
+        fn CGWindowListCopyWindowInfo(option: u32, relativeTo: u32) -> Obj;
+        static kCGWindowOwnerPID: Obj;
+        static kCGWindowLayer: Obj;
+        static kCGWindowBounds: Obj;
+    }
+    let list = Owned(CGWindowListCopyWindowInfo(1, 0)); // on-screen, all windows
+    if list.0.is_null() {
+        return None;
+    }
+    let count: usize = msg_send![list.0, count];
+    let mut best: Option<NSRect> = None;
+    for i in 0..count {
+        let item: Obj = msg_send![list.0, objectAtIndex:i];
+        let owner: Obj = msg_send![item, objectForKey:kCGWindowOwnerPID];
+        if owner.is_null() {
+            continue;
+        }
+        let owner: isize = msg_send![owner, integerValue];
+        if owner != pid as isize {
+            continue;
+        }
+        let layer: Obj = msg_send![item, objectForKey:kCGWindowLayer];
+        if !layer.is_null() {
+            let layer: isize = msg_send![layer, integerValue];
+            if layer != 0 {
+                continue;
+            }
+        }
+        let bounds: Obj = msg_send![item, objectForKey:kCGWindowBounds];
+        if bounds.is_null() {
+            continue;
+        }
+        let edge = |key: &str| -> f64 {
+            let k = ns(key);
+            let v: Obj = msg_send![bounds, objectForKey:Retained::as_ptr(&k)];
+            if v.is_null() {
+                0.
+            } else {
+                msg_send![v, doubleValue]
+            }
+        };
+        let (x, y, w, h) = (edge("X"), edge("Y"), edge("Width"), edge("Height"));
+        if w <= 0. || h <= 0. {
+            continue;
+        }
+        // The main window is the largest normal-layer surface of this app.
+        let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        if best.is_none_or(|f| w * h > f.size.width * f.size.height) {
+            best = Some(frame);
+        }
+    }
+    best
+}
+unsafe fn hit(app: Obj, window: Obj, at: NSPoint, pid: i32) -> Result<Owned, String> {
+    let ax_geometry = frame_of(window);
+    let mut verified = None;
     if let Some(node) = ax_hit(app, at) {
         let inside = CFEqual(window, node.0)
             || attr(node.0, "AXWindow").is_some_and(|w| CFEqual(w.0, window));
@@ -314,19 +374,37 @@ unsafe fn hit(app: Obj, window: Obj, at: NSPoint) -> Result<Owned, String> {
             }
             return Ok(node);
         }
+        // An element without a usable AXWindow back-reference cannot confirm
+        // or refute the target; keep it as a last-resort answer below.
+        verified = Some(node);
     }
+    let inside = |f: NSRect| {
+        at.x >= f.origin.x
+            && at.x <= f.origin.x + f.size.width
+            && at.y >= f.origin.y
+            && at.y <= f.origin.y + f.size.height
+    };
     // Custom-drawn apps expose no inner AX elements, so AX hit-testing cannot
     // confirm the target. Accept points that fall inside the foreground
     // window's own frame instead; events are posted to that app only.
-    if let Some(f) = frame_of(window)
-        && at.x >= f.origin.x
-        && at.x <= f.origin.x + f.size.width
-        && at.y >= f.origin.y
-        && at.y <= f.origin.y + f.size.height
+    if let Some(f) = ax_geometry
+        && inside(f)
     {
-        return Ok(Owned(CFRetain(window)));
+        return Ok(verified.unwrap_or_else(|| Owned(CFRetain(window))));
     }
-    Err("无法核实该位置属于目标应用".into())
+    if let Some(f) = unsafe { cg_frame(pid) }
+        && inside(f)
+    {
+        return Ok(verified.unwrap_or_else(|| Owned(CFRetain(window))));
+    }
+    let geometry = ax_geometry.map_or_else(
+        || "AX 无窗口几何".to_string(),
+        |f| format!("AX 窗口 ({:.0},{:.0}) {}×{}", f.origin.x, f.origin.y, f.size.width, f.size.height),
+    );
+    Err(format!(
+        "无法核实该位置属于目标应用（落点 {:.0},{:.0} · {geometry}）",
+        at.x, at.y
+    ))
 }
 unsafe fn post(pid: i32, ev: Obj, flags: u64) -> Result<(), String> {
     if ev.is_null() {
@@ -497,7 +575,7 @@ const SYSTEM: &str = r#"你是 WaLi 的单步 Mac 操作规划器。每轮根据
 {"action":"drag","x":50,"y":40,"to_x":200,"to_y":300}
 {"action":"key","key":"cmd+f"}，可用 tab、shift+tab、escape、return、left、right、up、down、pageup、pagedown、cmd+f/l/t/n/s/a/z/plus/minus。
 {"action":"type","text":"完整内容"}，只替换已聚焦的普通文本框。
-{"action":"done","note":"可见的结果依据"}，必须观察到目标已达成。一次按键或点击提交不表示成功。不能确定或需要用户接管时返回 {"action":"stop","note":"具体原因"}。"#;
+{"action":"done","note":"可见的结果依据"}，必须观察到目标已达成。一次按键或点击提交不表示成功。读取或确认类目标也只用动作返回：把读到的可见内容写进 {"action":"done","note":"读到的结果"}，不要用普通文字回答。不能确定或需要用户接管时返回 {"action":"stop","note":"具体原因"}。"#;
 
 fn request(
     profile: &Profile,
@@ -515,14 +593,56 @@ fn request(
     };
     json!({"model":profile.model,"messages":[{"role":"system","content":SYSTEM},{"role":"user","content":content}]})
 }
+// Models on unstable channels wrap the single JSON object in reasoning
+// blocks, markdown fences or prose, and add harmless extra fields. Tolerate
+// all of that; only a missing or malformed action fails.
 fn parse_decision(raw: &str) -> Result<Decision, serde_json::Error> {
-    let raw = raw.trim();
-    let body = raw
+    let text = raw.trim();
+    let body = match (text.find("<think>"), text.find("</think>")) {
+        (Some(start), Some(end)) if end > start => text[end + "</think>".len()..].trim(),
+        _ => text,
+    };
+    let body = body
         .strip_prefix("```json")
-        .or_else(|| raw.strip_prefix("```"))
-        .and_then(|s| s.strip_suffix("```"))
-        .unwrap_or(raw);
-    serde_json::from_str(body.trim())
+        .or_else(|| body.strip_prefix("```"))
+        .unwrap_or(body)
+        .trim();
+    match serde_json::from_str::<Decision>(body) {
+        Ok(decision) => Ok(decision),
+        Err(first) => match extract_object(body) {
+            // Prose or a closing fence around the object: accept, unless the
+            // reply contains a second JSON object, which stays ambiguous.
+            Some((object, rest)) if !rest.contains('{') => serde_json::from_str(object),
+            _ => Err(first),
+        },
+    }
+}
+// First balanced {...}: string- and escape-aware, so braces inside a note do
+// not end the object early.
+fn extract_object(text: &str) -> Option<(&str, &str)> {
+    let start = text.find('{')?;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, c) in text[start..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if in_string => escaped = true,
+            '"' => in_string = !in_string,
+            '{' if !in_string => depth += 1,
+            '}' if !in_string => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&text[start..=start + i], &text[start + i + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 #[test]
 fn fenced_single_action_only() {
@@ -535,6 +655,23 @@ fn fenced_single_action_only() {
         .is_ok()
     );
     assert!(parse_decision(r#"{"action":"click","x":1,"y":2} {}"#).is_err());
+}
+#[test]
+fn parse_tolerates_wrapped_and_annotated_replies() {
+    // Reasoning-model leak into the content channel.
+    assert!(parse_decision(
+        "<think>目标是读取结果，应返回 done</think>\n{\"action\":\"done\",\"note\":\"显示 8\"}"
+    )
+    .is_ok());
+    // Prose after the object.
+    assert!(parse_decision(
+        "{\"action\":\"done\",\"note\":\"显示 8\"}\n以上为读取结果。"
+    )
+    .is_ok());
+    // A harmless extra field no longer fails the whole step.
+    assert!(parse_decision("{\"action\":\"click\",\"x\":1,\"y\":2,\"note\":\"加号\"}").is_ok());
+    // A second object stays ambiguous.
+    assert!(parse_decision("{\"action\":\"done\",\"note\":\"8\"} {}").is_err());
 }
 
 #[test]
@@ -560,8 +697,10 @@ fn ask(profile: &Profile, body: serde_json::Value, cancel: &Cancel) -> Result<De
         let result = async {
             let res = p.request(body, None).await?;
             let raw = crate::model::message(res).await?;
-            parse_decision(&raw)
-                .map_err(|_| String::from("未收到有效的单步操作，请检查模型支持情况"))
+            parse_decision(&raw).map_err(|_| {
+                let shown: String = raw.chars().take(50).collect();
+                format!("未收到有效的单步操作，请检查模型支持情况（返回：{shown}）")
+            })
         }
         .await;
         let _ = tx.send(result);
@@ -589,13 +728,13 @@ unsafe fn step(
 ) -> Result<(), String> {
     let (app, window) = target(pid)?;
     let pos = decision.target(size)?;
-    let before = pos.map(|at| hit(app.0, window.0, at)).transpose()?;
+    let before = pos.map(|at| hit(app.0, window.0, at, pid)).transpose()?;
     let end = if let Decision::Drag { to_x, to_y, .. } = decision {
         Some(point(size, *to_x, *to_y)?)
     } else {
         None
     };
-    let destination = end.map(|to| hit(app.0, window.0, to)).transpose()?;
+    let destination = end.map(|to| hit(app.0, window.0, to, pid)).transpose()?;
     let field = attr(app.0, "AXFocusedUIElement");
     let original = if matches!(decision, Decision::Type { .. }) {
         match field.as_ref() {
@@ -648,12 +787,12 @@ unsafe fn step(
         return Err("窗口已变化，请重新发起任务".into());
     }
     if let Some(at) = pos {
-        let after = hit(now.0, current.0, at)?;
+        let after = hit(now.0, current.0, at, pid)?;
         if !same_element(before.as_ref(), Some(&after)) {
             return Err("点击目标已变化".into());
         }
         if let Some(to) = end {
-            let after = hit(now.0, current.0, to)?;
+            let after = hit(now.0, current.0, to, pid)?;
             if !same_element(destination.as_ref(), Some(&after)) {
                 return Err("拖动终点已变化".into());
             }
@@ -746,6 +885,9 @@ fn drive(
             }
             _ => {}
         }
+        // Surface the intent before the action lands: the card shows what is
+        // about to happen, the Verified notice below reports what did happen.
+        notify(Notice::Progress(format!("第 {i} 轮 · {caption}")));
         if previous.as_ref() == Some(&action)
             && !matches!(action, Decision::Scroll { .. } | Decision::Key { .. })
         {
@@ -876,12 +1018,16 @@ mod tests {
         let s = NSSize::new(1440., 900.);
         assert_eq!(point(s, 500, 500).unwrap(), NSPoint::new(720., 450.));
         assert!(point(s, 1000, 100).is_err());
-        for raw in [
-            r#"{"action":"shell","cmd":"echo"}"#,
-            r#"{"action":"click","x":100,"y":200,"then":"press"}"#,
-        ] {
-            assert!(serde_json::from_str::<Decision>(raw).is_err())
-        }
+        // An unknown action name is still rejected outright.
+        assert!(serde_json::from_str::<Decision>(r#"{"action":"shell","cmd":"echo"}"#).is_err());
+        // Extra fields are ignored instead of failing the whole step: the
+        // executor parses exactly one Decision, so a chained "then" can never
+        // dispatch a second command — it runs the click only, and the post
+        // verification decides whether the goal advanced.
+        assert!(
+            serde_json::from_str::<Decision>(r#"{"action":"click","x":100,"y":200,"then":"press"}"#)
+                .is_ok()
+        );
         assert!(
             Decision::Key {
                 key: "cmd+q".into()

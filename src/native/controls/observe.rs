@@ -157,7 +157,9 @@ unsafe fn scan(pid: i32, cancel: &Cancel) -> Result<View, String> {
 
 pub(in crate::native) fn read(pid: i32, cancel: &Cancel, wait: bool) -> Result<View, String> {
     cancel.check()?;
-    if !unsafe { ax_ready() } {
+    // Only a settled failure is a real permission problem; a single probe can
+    // misfire while focus switches or a new app builds its window tree.
+    if !unsafe { settled() } {
         return Err("需要辅助功能权限才能观察窗口".into());
     }
     let start = Instant::now();

@@ -1285,6 +1285,21 @@ impl Transcript {
         let _: () = msg_send![act.dot, setHidden: Bool::new(flat)];
         let _ = index;
     }
+    // Live process line: while a tool step is running, the executor's progress
+    // captions (观察/定位/提交/写入) overwrite the running step's result label
+    // in place. Transient on purpose — completion restores the step's own
+    // inline_detail, so the final result still wins.
+    pub unsafe fn progress(&mut self, caption: &str) {
+        let Some(idx) = self.running_activity() else {
+            return;
+        };
+        if let Some(Block::Activity(act)) = self.blocks.get_mut(idx)
+            && let Some(step) = act.steps.iter_mut().rev().find(|s| s.state == State::Running)
+        {
+            let text = clip(caption, 30);
+            let _: () = msg_send![step.detail, setStringValue: &*ns(&text)];
+        }
+    }
     unsafe fn finish_activity(&mut self) {
         let Some(idx) = self.running_activity() else {
             return;

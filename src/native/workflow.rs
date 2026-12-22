@@ -644,6 +644,9 @@ impl App {
             Notice::Progress(s) => {
                 self.task_activity = s.clone();
                 self.clear_target();
+                // The running step's detail line doubles as the process line:
+                // captions stream there, not only to the status bar.
+                self.transcript.borrow_mut().progress(&s);
                 set(self.status, &s)
             }
             Notice::Located(b, s) => {
@@ -1632,6 +1635,15 @@ impl AgentBridge {
                     return Err("找不到桌面目录".into());
                 }
                 cancel.check()?;
+                // Content generation happens inside the model turn and is
+                // invisible; the write itself at least announces its size.
+                let _ = self.tx.send(Event::Notice(
+                    self.id,
+                    Notice::Progress(format!(
+                        "正文已生成（{} 字）· 正在写入桌面",
+                        content.chars().count()
+                    )),
+                ));
                 let path = draft.create_as(&desktop, ext)?;
                 let file = path
                     .file_name()

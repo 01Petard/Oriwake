@@ -25,7 +25,17 @@ lib="$contents/Frameworks/libvosk.dylib"
 unzip -p "$cache/vosk.jar" darwin/libvosk.dylib > "$lib"
 chmod 755 "$lib"
 codesign --force --sign "${CODESIGN_IDENTITY:--}" --timestamp=none "$lib"
-unzip -qo "$cache/chinese.zip" -d "$contents/Resources"
+# Extract the vosk model once into the build cache; staging then uses APFS
+# clones (zero-copy), so a rebuild needs no extra scratch space on a full disk.
+model="vosk-model-cn-kaldi-multicn-0.15"
+if [[ ! -d "$cache/$model" ]]; then
+    rm -rf "$cache/$model.tmp"
+    unzip -qo "$cache/chinese.zip" -d "$cache/$model.tmp"
+    mv "$cache/$model.tmp/$model" "$cache/$model"
+    rm -rf "$cache/$model.tmp"
+fi
+cp -cR "$cache/$model" "$contents/Resources/" 2>/dev/null ||
+    cp -R "$cache/$model" "$contents/Resources/"
 cp resources/{LICENSE-2.0.txt,Speech-NOTICE.txt} "$contents/Resources/"
 
 if [[ "$(uname -m)" == arm64 ]]; then

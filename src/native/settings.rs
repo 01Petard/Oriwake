@@ -4,6 +4,12 @@ use crate::connection::{CUSTOM, PROVIDERS, endpoint};
 
 const SIDEBAR: f64 = 140.;
 
+// A field filled only with asterisks mirrors the on-screen key mask and
+// never counts as a typed secret.
+fn is_mask(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c == '*')
+}
+
 pub(super) struct Settings {
     pub view: Obj,
     model_page: Obj,
@@ -93,7 +99,7 @@ pub(super) unsafe fn register(b: &mut ClassBuilder) {
 }
 impl Settings {
     pub unsafe fn build(parent: Obj, d: Obj, p: &Profile) -> Self {
-        let root = base(parent, Surface::Config);
+        let (root, _) = base(parent, Surface::Config);
         let side = SIDEBAR;
         card(root, rect(0., 0., side, CONFIG), wash(), 25., false);
         card(root, rect(side - 20., 0., 20., CONFIG), wash(), 0., false);
@@ -197,7 +203,7 @@ impl Settings {
         let fetch = pill(w, d, "拉取模型", 21, rect(394., 315., 104., 32.), false);
         let voice = group(w, rect(22., 80., 492., 205.));
         label(voice, "语音对话", rect(2., 171., 150., 23.), 14., true);
-        label(voice, "本地听写", rect(215., 171., 72., 23.), 12., false);
+        label(voice, "本地听写", rect(215., 169.5, 72., 23.), 12., false);
         let popup: Retained<AnyObject> = msg_send![class!(NSPopUpButton), new];
         let asr = add(
             voice,
@@ -504,18 +510,17 @@ impl Settings {
         };
         Profile::stored_key(&account)
     }
-    // Mask the saved key as "***" (empty when nothing is stored yet).
+    // Mask the saved key with one asterisk per stored character (empty when
+    // nothing is saved yet), so the field hints at its length like a password
+    // field would.
     unsafe fn refresh_key(&mut self) {
         self.key_shown = false;
         glyph(self.eye, "eye", "查看密钥", 16., ink());
-        set(
-            self.key,
-            if self.stored_key().is_some() {
-                "***"
-            } else {
-                ""
-            },
-        );
+        let mask = self
+            .stored_key()
+            .map(|s| "*".repeat(s.chars().count()))
+            .unwrap_or_default();
+        set(self.key, &mask);
     }
     unsafe fn toggle_key(&mut self) {
         if self.key_shown {
@@ -535,7 +540,7 @@ impl Settings {
     }
     unsafe fn copy_key(&mut self) {
         let typed = text(self.key).trim().to_owned();
-        let secret = if typed.is_empty() || typed == "***" {
+        let secret = if typed.is_empty() || is_mask(&typed) {
             self.stored_key().unwrap_or_default()
         } else {
             typed
@@ -574,8 +579,17 @@ impl Settings {
     pub unsafe fn reset(&mut self, p: &Profile) {
         self.fill(&p.host, &p.model);
         let _: () = msg_send![self.read,setState:self.speak_enabled as isize];
-        let mode: isize = msg_send![defaults(),integerForKey:&*ns("asrMode")];
-        let _: () = msg_send![self.asr,selectItemAtIndex:mode.clamp(0,2)];
+        let d = defaults();
+        let stored: Obj = msg_send![d, objectForKey:&*ns("asrMode")];
+        // Unset preference defaults to SenseVoice (index 1); Apple's own
+        // dictation ranks behind it for this app's vocabulary.
+        let mode = if stored.is_null() {
+            1
+        } else {
+            let m: isize = msg_send![d, integerForKey:&*ns("asrMode")];
+            m.clamp(0, 2)
+        };
+        let _: () = msg_send![self.asr,selectItemAtIndex:mode];
         let _: () = msg_send![self.duplex,setState:self.duplex_enabled as isize];
         self.show_tab(0);
     }
@@ -660,9 +674,9 @@ impl App {
             Ok(p) => p,
             Err(e) => return form.finish(id, Err(e)),
         };
-        // "***" only masks the stored key on screen; treat it as empty.
+        // All-asterisk text only mirrors the on-screen mask; treat it as empty.
         let key = match text(form.key).trim() {
-            "***" => String::new(),
+            typed if is_mask(typed) => String::new(),
             typed => typed.to_owned(),
         };
         if key.chars().any(char::is_control) {
@@ -751,12 +765,12 @@ impl Settings {
         set(self.key, "dummy");
         set(self.host, "https://gateway.example/v1");
         self.edited(self.host);
-        // The key now shows the "***" mask (or stays empty) for the host.
-        assert!(matches!(text(self.key).as_str(), "" | "***"));
+        // The key now shows the asterisk mask (or stays empty) for the host.
+        assert!(text(self.key).is_empty() || is_mask(&text(self.key)));
         let old = self.revision;
         set(self.key, "temporary-demo-key");
         self.fill("https://gateway.example/v1", "test");
-        assert!(matches!(text(self.key).as_str(), "" | "***"));
+        assert!(text(self.key).is_empty() || is_mask(&text(self.key)));
         self.finish(old, Ok("stale".into()));
         assert!(text(self.tip).is_empty());
         assert_eq!(
@@ -790,11 +804,11 @@ impl Settings {
         set(self.key, "typed-secret");
         self.copy_key();
         assert_eq!(text(self.tip), "密钥已复制");
-        // The "***" mask never leaks into a saved key.
-        set(self.key, "***");
+        // The asterisk mask never leaks into a saved key.
+        set(self.key, "*****");
         assert_eq!(
             match text(self.key).trim() {
-                "***" => String::new(),
+                typed if is_mask(typed) => String::new(),
                 typed => typed.to_owned(),
             },
             String::new()

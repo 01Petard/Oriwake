@@ -51,6 +51,16 @@ pub(super) unsafe fn trusted() -> bool {
 pub(super) unsafe fn ax_ready() -> bool {
     trusted() || usable()
 }
+// kAXErrorAPIDisabled is the only reply an untrusted process can get from an
+// AX request. Any other reply — cannotComplete (-25204), timeout, even err==0
+// with no element — proves the AX server accepted the request, so
+// Accessibility is granted and the failure is transient: focus is switching or
+// a freshly launched app is still building its window tree. Pure so tests can
+// cover it without a live AX session.
+const API_DISABLED: i32 = -25211;
+fn probe_grants(err: i32) -> bool {
+    err != API_DISABLED
+}
 // Live probe for the permission panel: a long-running process may keep the old
 // cached answer after the toggle is flipped. A system-wide read that fails
 // only with kAXErrorAPIDisabled (-25211) means Accessibility is usable now.
@@ -73,15 +83,26 @@ pub(super) unsafe fn usable() -> bool {
         Retained::as_ptr(&ns("AXFocusedApplication")) as Obj,
         &mut probe,
     );
-    // Without Accessibility the system-wide read fails: either
-    // kAXErrorAPIDisabled (-25211) or cannotComplete (-25204) when no
-    // focused application can be resolved. Only a real reply (err == 0 with
-    // an element) proves the permission is live.
-    let ok = err == 0 && !probe.is_null();
+    let ok = probe_grants(err);
     if !probe.is_null() {
         CFRelease(probe);
     }
     ok
+}
+// A transient probe failure (focus switching, a freshly launched app) must not
+// surface as a permission error. Give the live probe a few chances to settle
+// before any caller reports "no Accessibility". Worker-thread only: sleeps.
+pub(super) unsafe fn settled() -> bool {
+    let start = Instant::now();
+    loop {
+        if ax_ready() {
+            return true;
+        }
+        if start.elapsed() >= Duration::from_millis(400) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(90));
+    }
 }
 pub(super) unsafe fn accessibility_ready() -> bool {
     static PROMPTED: AtomicBool = AtomicBool::new(false);
@@ -369,7 +390,7 @@ impl Ax {
         // permission problem.
         if !ax_ready() {
             accessibility_ready();
-            if !ax_ready() {
+            if !settled() {
                 return Err("请在系统设置 → 隐私与安全性 → 辅助功能中启用 WaLi-Skydive；若已开启仍未生效，请点电脑权限里的「重启应用」".into());
             }
         }
@@ -784,5 +805,25 @@ impl Desktop for Ax {
                 std::thread::sleep(Duration::from_millis(40));
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::probe_grants;
+
+    // Only kAXErrorAPIDisabled means Accessibility is off; every other reply
+    // proves the AX server accepted the request from this process.
+    #[test]
+    fn only_api_disabled_denies_permission() {
+        assert!(!probe_grants(-25211));
+        assert!(probe_grants(0));
+        // cannotComplete: no focused application can be resolved (focus
+        // switching, freshly launched app building its window tree).
+        assert!(probe_grants(-25204));
+        // timeout, attribute unsupported, no window, invalid UI element.
+        for err in [-25201, -25202, -25203, -25205, -25208, -25210] {
+            assert!(probe_grants(err), "err {err} must not deny permission");
+        }
     }
 }

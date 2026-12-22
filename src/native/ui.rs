@@ -87,9 +87,13 @@ pub unsafe fn build() -> App {
     let w = window();
     let shell = card(w, rect(0., 0., WIDTH, CHAT), paper(), 25., true);
     hide(shell, true);
-    let chat = base(w, Surface::Chat);
-    let mini = base(w, Surface::Mini);
+    let (chat, _) = base(w, Surface::Chat);
+    let (mini, plate) = base(w, Surface::Mini);
     hide(mini, true);
+    // The blade: an accent-lit extension behind the sheath capsule, revealed
+    // by growing the window frame when the sword icon is toggled.
+    let blade_plate = blade_plate(mini, rect(280., 0., 360., 40.));
+    hide(blade_plate, true);
     let profile = settings::load();
     let settings = settings::Settings::build(w, d, &profile);
     hide(settings.view, true);
@@ -206,7 +210,7 @@ pub unsafe fn build() -> App {
     let send = flat(chat, d, "发送", 1, rect(469., 24., 34., 34.));
     glyph(send, "arrow.up", "发送", 17., paper());
     let bars = wave_mini(mini, BAR_X, MINI / 2.);
-    let mini_status = label(mini, "", rect(48., 4., 152., 12.), 9.5, false);
+    let mini_status = label(mini, "", rect(66., 4., 134., 12.), 9.5, false);
     typeface(mini_status, 9.5, 0.23);
     tint(mini_status, rgb(143, 157, 194));
     let _: () = msg_send![mini_status,setLineBreakMode:4usize];
@@ -245,6 +249,9 @@ pub unsafe fn build() -> App {
         "chevron.up",
     );
     glyph(expand, "chevron.up", "展开对话", 11., rgb(205, 216, 240));
+    // The hilt: click to draw the sword out of the sheath capsule.
+    let sword = icon(mini, d, "出剑", 46, rect(38., 7., 26., 26.), "");
+    sword_glyph(sword, false);
     let island = Island {
         shell,
         transition: None,
@@ -262,6 +269,11 @@ pub unsafe fn build() -> App {
         mini_status,
         mini_stop,
         mini_hint,
+        plate,
+        blade_plate,
+        sword,
+        expand,
+        blade_out: false,
         send,
         bars,
         meter: 0.,
