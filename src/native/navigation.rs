@@ -450,9 +450,25 @@ impl App {
         if active() != pid {
             let own: Obj = msg_send![class!(NSApplication), sharedApplication];
             let _: () = msg_send![own,yieldActivationToApplication:app];
-            let ok: Bool = msg_send![app,activateWithOptions:0usize];
-            if !ok.as_bool() {
-                return Err("系统未接受切换请求");
+            // activateIgnoringOtherApps: the request often comes from a
+            // background process, and without the flag macOS refuses to
+            // steal focus from the active app. A false return is not
+            // conclusive — activation may still complete asynchronously, so
+            // the 2s verification below decides success, not this call.
+            let _: Bool = msg_send![app,activateWithOptions:2usize];
+            // Reinforce with LaunchServices (the `open -a` path): plain
+            // activate() is refused for some apps (observed with Chrome)
+            // even with the ignoring-other-apps flag, while LaunchServices
+            // fronts them reliably.
+            let bundle: Obj = msg_send![app, bundleURL];
+            if !bundle.is_null() {
+                let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
+                let config: Obj =
+                    msg_send![class!(NSWorkspaceOpenConfiguration), configuration];
+                let _: () = msg_send![
+                    ws,
+                    openApplicationAtURL:bundle configuration:config completionHandler:NIL
+                ];
             }
         }
         self.last_label = None;
@@ -503,7 +519,7 @@ impl App {
                 job.pid = pid;
                 let _ = target.reply.send(Ok(pid));
             }
-        } else if target.start.elapsed().as_secs() >= if target.launch { 10 } else { 2 }
+        } else if target.start.elapsed().as_secs() >= if target.launch { 10 } else { 4 }
             || (!target.launch && pid > 0 && pid != self.pid && pid != std::process::id() as i32)
         {
             let target = self.switching.take().unwrap();

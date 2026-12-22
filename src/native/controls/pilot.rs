@@ -23,6 +23,9 @@ unsafe extern "C" {
     fn CGEventSetLocation(event: Obj, point: NSPoint);
     fn CGEventSetIntegerValueField(event: Obj, field: u32, value: i64);
     fn CGEventPostToPid(pid: i32, event: Obj);
+    // Session-level post: reaches apps running a menu-tracking loop, which
+    // CGEventPostToPid does not (menu events bypass the per-process queue).
+    fn CGEventPost(tap: u32, event: Obj);
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq)]
@@ -494,6 +497,26 @@ unsafe fn post(pid: i32, ev: Obj, flags: u64) -> Result<(), String> {
     Ok(())
 }
 pub(super) const EVENT_TAG: i64 = 0x57414c49;
+// Catalyst menu items ignore AXPress (silent no-op), and a per-process post
+// never reaches the menu-tracking loop. Move + click at the session tap is
+// the reliable activation path; coordinates come from AX, already accurate.
+pub(in crate::native) unsafe fn cg_click(pid: i32, at: NSPoint) -> Result<(), String> {
+    let _ = pid;
+    let move_ev = CGEventCreateMouseEvent(NIL, 5, at, 0);
+    CGEventPost(1, move_ev);
+    mouse_session(1, at)?;
+    mouse_session(2, at)
+}
+unsafe fn mouse_session(kind: u32, at: NSPoint) -> Result<(), String> {
+    let ev = CGEventCreateMouseEvent(NIL, kind, at, 0);
+    if ev.is_null() {
+        return Err("无法生成输入事件".into());
+    }
+    let ev = Owned(ev);
+    CGEventSetIntegerValueField(ev.0, 1, 1);
+    CGEventPost(1, ev.0);
+    Ok(())
+}
 unsafe fn mouse(pid: i32, kind: u32, at: NSPoint, button: u32, count: i64) -> Result<(), String> {
     let ev = CGEventCreateMouseEvent(NIL, kind, at, button);
     if !ev.is_null() {

@@ -354,6 +354,32 @@ unsafe fn has_action(o: Obj, wanted: &str) -> bool {
 fn text_role(role: &str) -> bool {
     matches!(role, "AXTextField" | "AXSearchField" | "AXTextArea")
 }
+// Catalyst toolbar buttons wrap the real pop-up opener in an inner
+// AXMenuButton. Search a few levels deep so pressing the labeled outer
+// button reaches the element that actually opens the menu.
+unsafe fn menu_button_descendant(root: Obj) -> Option<Owned> {
+    let mut frontier = vec![unsafe { Owned(CFRetain(root)) }];
+    let mut visited = 0;
+    while let Some(node) = frontier.pop() {
+        visited += 1;
+        if visited > 60 {
+            return None;
+        }
+        if node.0 != root && unsafe { string(node.0, "AXRole") } == "AXMenuButton" {
+            return Some(node);
+        }
+        if let Some(children) = unsafe { attr(node.0, "AXChildren") } {
+            let count: usize = unsafe { msg_send![children.0, count] };
+            for i in 0..count {
+                let child: Obj = unsafe { msg_send![children.0, objectAtIndex:i] };
+                // Keep every child alive: the AX array can drop them once we
+                // move on, and a stale reference traps inside HIServices.
+                frontier.push(unsafe { Owned(CFRetain(child)) });
+            }
+        }
+    }
+    None
+}
 pub struct Ax {
     pid: i32,
     tx: UiSender,
@@ -586,12 +612,20 @@ impl Ax {
         shown: &mut Vec<Owned>,
     ) -> Result<Scan, String> {
         let mut nodes = vec![Owned(CFRetain(root.0))];
+        // The same popup is often exposed on two paths (under its opener
+        // button AND as a window-level AXMenu). Visit each element once so
+        // one menu never counts as duplicated targets — and cycles stay safe.
+        let mut seen = std::collections::HashSet::new();
         let mut candidates = Vec::new();
         let mut zones = Vec::new();
         let start = Instant::now();
         let mut n = 0;
         while let Some(node) = nodes.pop() {
             cancel.check()?;
+            let key: usize = unsafe { msg_send![node.0, hash] };
+            if !seen.insert(key) {
+                continue;
+            }
             n += 1;
             if n > 4000 || start.elapsed().as_millis() > 3500 {
                 return Err("窗口过于复杂，无法确认唯一控件".into());
@@ -625,9 +659,11 @@ impl Ax {
                                 | "AXLink"
                                 | "AXRadioButton"
                                 | "AXPopUpButton"
+                                | "AXMenuButton"
                                 | "AXStaticText"
                                 | "AXImage"
                         )
+                        || (role == "AXMenuItem" && has_action(node.0, "AXPress"))
                 }
             };
             let is_text = role == "AXStaticText";
@@ -865,7 +901,41 @@ impl Desktop for Ax {
             }
             cancel.check()?;
             self.after = video::FRAMES.load(Ordering::Relaxed);
-            if AXUIElementPerformAction(now.node.0, Retained::as_ptr(&ns("AXPress")) as Obj) == 0 {
+            // Catalyst toolbar pop-ups (计算器的「模式」): AXPress on the
+            // wrapping AXButton reports success but never opens the menu.
+            // The real opener is an inner AXMenuButton — press that instead.
+            let mut node = now.node.0;
+            // Catalyst menu items (弹出菜单里的「科学」等) return success from
+            // AXPress but never activate. Post a real CG click at the item
+            // center instead — AX frames are bottom-left, CG events top-left.
+            if string(now.node.0, "AXRole") == "AXMenuItem" {
+                let f = now.frame;
+                // AX frames are already top-left origin (same space as CG
+                // events — the dump places menu items below the toolbar), so
+                // the item center posts as-is.
+                let at = NSPoint::new(
+                    f.origin.x + f.size.width / 2.,
+                    f.origin.y + f.size.height / 2.,
+                );
+                return pilot::cg_click(self.pid, at);
+            }
+            // Keep the replacement element alive for the whole press below.
+            let inner = if string(node, "AXRole") != "AXMenuButton" {
+                unsafe { menu_button_descendant(node) }
+            } else {
+                None
+            };
+            if let Some(i) = &inner {
+                node = i.0;
+            }
+            let press_ok =
+                AXUIElementPerformAction(node, Retained::as_ptr(&ns("AXPress")) as Obj) == 0;
+            if !press_ok
+                && AXUIElementPerformAction(node, Retained::as_ptr(&ns("AXShowMenu")) as Obj) == 0
+            {
+                return Ok(());
+            }
+            if press_ok {
                 Ok(())
             } else {
                 Err("未收到执行成功回执，不会自动重试".into())
