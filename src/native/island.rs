@@ -323,7 +323,7 @@ unsafe fn add_gradient(layer: Obj, f: NSRect, stops: &[(Obj, f64)], start: NSPoi
 }
 // The compact bar: one capsule that is also the drag handle. Deep navy glass
 // with a cyan rim light, a hairline border and a soft drop shadow.
-unsafe fn mini_plate(parent: Obj, f: NSRect) -> Obj {
+unsafe fn mini_plate(parent: Obj, f: NSRect) {
     let g: Retained<AnyObject> = msg_send![grip_class(), new];
     let g = add(parent, Retained::as_ptr(&g) as Obj, f);
     let _: () = msg_send![g, setWantsLayer: Bool::YES];
@@ -357,79 +357,16 @@ unsafe fn mini_plate(parent: Obj, f: NSRect) -> Obj {
         NSPoint::new(0., 0.55),
         NSPoint::new(0.52, 0.45),
     );
-    g
 }
-// The drawn blade: an accent-lit extension capsule sitting behind the content
-// controls, revealed to the right of the sheath when the sword icon is
-// toggled. Also a drag handle so the extended bar stays movable.
-pub unsafe fn blade_plate(parent: Obj, f: NSRect) -> Obj {
-    let g: Retained<AnyObject> = msg_send![grip_class(), new];
-    let g = add(parent, Retained::as_ptr(&g) as Obj, f);
-    let _: () = msg_send![g, setWantsLayer: Bool::YES];
-    let layer: Obj = msg_send![g, layer];
-    let _: () = msg_send![layer, setCornerRadius: f.size.height / 2.];
-    let _: () = msg_send![layer, setMasksToBounds: Bool::YES];
-    let _: () = msg_send![layer, setBorderWidth: 0.6f64];
-    let border: *mut CGColor = msg_send![alpha(150, 190, 255, 0.22), CGColor];
-    let _: () = msg_send![layer, setBorderColor: border];
-    let fill: *mut CGColor = msg_send![mini_fill(), CGColor];
-    let _: () = msg_send![layer, setBackgroundColor: fill];
-    add_gradient(
-        layer,
-        f,
-        &[
-            (alpha(64, 214, 246, 0.55), 0.),
-            (alpha(58, 132, 255, 0.45), 0.55),
-            (alpha(139, 99, 255, 0.42), 1.),
-        ],
-        NSPoint::new(0., 0.5),
-        NSPoint::new(1., 0.5),
-    );
-    g
-}
-// SF Symbols ships no sword, so the hilt icon is drawn once as a template
-// image (black strokes) and tinted like any system symbol.
-pub unsafe fn sword_glyph(v: Obj, out: bool) {
-    let img: Allocated<AnyObject> = msg_send![class!(NSImage), alloc];
-    let img: Retained<AnyObject> = msg_send![img, initWithSize: NSSize::new(17., 16.)];
-    let _: () = msg_send![&*img, setTemplate: Bool::YES];
-    let _: () = msg_send![&*img, lockFocus];
-    let p: Retained<AnyObject> = msg_send![class!(NSBezierPath), bezierPath];
-    // Blade: a tapered quad pointing right, the direction the sword extends.
-    let _: () = msg_send![&*p, moveToPoint: NSPoint::new(3., 9.)];
-    let _: () = msg_send![&*p, lineToPoint: NSPoint::new(12., 9.)];
-    let _: () = msg_send![&*p, lineToPoint: NSPoint::new(16.5, 8.)];
-    let _: () = msg_send![&*p, lineToPoint: NSPoint::new(12., 7.)];
-    let _: () = msg_send![&*p, lineToPoint: NSPoint::new(3., 7.)];
-    let _: () = msg_send![&*p, closePath];
-    // Crossguard and grip on the left, where the sheath keeps holding it.
-    let _: () = msg_send![&*p,
-        appendBezierPathWithRect: NSRect::new(NSPoint::new(3.4, 5.4), NSSize::new(1.5, 5.2))];
-    let _: () = msg_send![&*p,
-        appendBezierPathWithRect: NSRect::new(NSPoint::new(0.8, 7.15), NSSize::new(2.6, 1.7))];
-    let _: () = msg_send![&*p, fill];
-    let _: () = msg_send![&*img, unlockFocus];
-    let _: () = msg_send![v, setImage: Retained::as_ptr(&img)];
-    let _: () = msg_send![v, setImagePosition: 1usize];
-    let _: () = msg_send![v, setContentTintColor: if out {
-        rgb(96, 200, 255)
-    } else {
-        rgb(198, 210, 236)
-    }];
-    let tip = if out { "收剑 · 收回剑鞘" } else { "出剑 · 展开剑身" };
-    let _: () = msg_send![v, setToolTip: &*ns(tip)];
-    let _: () = msg_send![v, setAccessibilityLabel: &*ns(tip)];
-}
-pub unsafe fn base(w: Obj, state: Surface) -> (Obj, Obj) {
+pub unsafe fn base(w: Obj, state: Surface) -> Obj {
     let (wid, h) = state.size();
     let v = group(w, rect(0., 0., wid, h));
-    let plate = if state == Surface::Mini {
-        mini_plate(v, rect(0., 0., wid, h))
+    if state == Surface::Mini {
+        mini_plate(v, rect(0., 0., wid, h));
     } else {
         card(v, rect(0., 0., wid, h), paper(), 25., true);
-        NIL
-    };
-    (v, plate)
+    }
+    v
 }
 pub unsafe fn typeface(v: Obj, pt: f64, weight: f64) {
     let font: Obj = msg_send![class!(NSFont),systemFontOfSize:pt,weight:weight];
@@ -619,11 +556,6 @@ pub struct Island {
     pub bars: Vec<Obj>,
     pub send: Obj,
     pub mini_hint: Obj,
-    pub plate: Obj,
-    pub blade_plate: Obj,
-    pub sword: Obj,
-    pub expand: Obj,
-    pub blade_out: bool,
     pub meter: f64,
     pub activity: Instant,
     pub rest: (f64, f64),
@@ -696,9 +628,6 @@ impl App {
         if from == to {
             return;
         }
-        // Drawing the sword only makes sense on the compact bar; retract it
-        // before any surface change so the sheath geometry is restored.
-        self.set_blade(false, false);
         let _: Bool = msg_send![self.w,makeFirstResponder:NIL];
         self.island.state = to;
         self.compact = to == Surface::Mini;
@@ -721,12 +650,7 @@ impl App {
             };
             let _: () = msg_send![root,addSubview:self.entry];
             let f = if self.compact {
-                rect(
-                    66.,
-                    17.,
-                    if self.island.blade_out { 474. } else { 134. },
-                    16.,
-                )
+                rect(48., 17., 152., 16.)
             } else {
                 rect(36., 74., 462., 25.)
             };
@@ -797,57 +721,6 @@ impl App {
         } else {
             Surface::Mini
         });
-    }
-    // Sheath ↔ blade. The compact capsule stays put as the sheath; the window
-    // grows to the right, progressively revealing the accent-lit blade plate —
-    // the drawn-sword moment. The sheath rim lights up while the sword is out.
-    pub(super) unsafe fn set_blade(&mut self, out: bool, animate: bool) {
-        if self.island.blade_out == out {
-            return;
-        }
-        self.island.blade_out = out;
-        let ui = &mut self.island;
-        hide(ui.blade_plate, !out);
-        sword_glyph(ui.sword, out);
-        let layer: Obj = msg_send![ui.plate, layer];
-        let border: *mut CGColor = msg_send![if out {
-            alpha(96, 200, 255, 0.5)
-        } else {
-            alpha(150, 190, 255, 0.15)
-        }, CGColor];
-        let _: () = msg_send![layer, setBorderColor: border];
-        let dx = if out { 340. } else { 0. };
-        let wide = if out { 474. } else { 134. };
-        let _: () = msg_send![self.entry, setFrame: rect(66., 17., wide, 16.)];
-        let _: () = msg_send![ui.mini_status, setFrame: rect(66., 4., wide, 12.)];
-        for v in [ui.mini_hint, ui.mini_stop] {
-            let _: () = msg_send![v, setFrame: rect(206. + dx, 7., 24., 26.)];
-        }
-        let _: () = msg_send![ui.expand, setFrame: rect(232. + dx, 7., 24., 26.)];
-        let _: () = msg_send![ui.mini, setFrame: rect(0., 0., MW + dx, MINI)];
-        for v in [ui.mini_mic_bg, ui.mini_mic] {
-            let _: () = msg_send![v, setFrame: rect(260. + dx, 5., 30., 30.)];
-        }
-        let screen = screen_rect(self.w);
-        let mut f: NSRect = msg_send![self.w, frame];
-        f.size.width = MW + dx;
-        let right = screen.origin.x + screen.size.width;
-        if f.origin.x + f.size.width > right {
-            f.origin.x = (right - f.size.width).max(screen.origin.x);
-        }
-        if animate && !self.headless {
-            let a: Obj = msg_send![self.w, animator];
-            let _: () = msg_send![a, setFrame: f, display: Bool::YES];
-        } else {
-            let _: () = msg_send![self.w, setFrame: f];
-        }
-        let _: () = msg_send![self.w, invalidateShadow];
-    }
-    pub(super) unsafe fn toggle_blade(&mut self) {
-        if self.island.state != Surface::Mini || self.island.transition.is_some() {
-            return;
-        }
-        self.set_blade(!self.island.blade_out, true);
     }
     pub(super) unsafe fn refresh_surface(&mut self) {
         if self.island.state == Surface::Config {

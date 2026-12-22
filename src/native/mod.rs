@@ -720,7 +720,6 @@ impl App {
                 }
             }
             16 => self.toggle_compact(),
-            46 => self.toggle_blade(),
             14 => self.toggle_demo(!self.demo.active),
             15 => set(self.demo.result, "预览完成"),
             2 => self.stop(),

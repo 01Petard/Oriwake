@@ -99,7 +99,7 @@ pub(super) unsafe fn register(b: &mut ClassBuilder) {
 }
 impl Settings {
     pub unsafe fn build(parent: Obj, d: Obj, p: &Profile) -> Self {
-        let (root, _) = base(parent, Surface::Config);
+        let root = base(parent, Surface::Config);
         let side = SIDEBAR;
         card(root, rect(0., 0., side, CONFIG), wash(), 25., false);
         card(root, rect(side - 20., 0., 20., CONFIG), wash(), 0., false);
