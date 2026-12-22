@@ -138,10 +138,23 @@ pub(super) unsafe fn accessibility_ready() -> bool {
     }
     false
 }
+// Chromium/Electron apps build their AX tree lazily and only once they see an
+// assistive technology in the process list. Flipping the public
+// AXManualAccessibility attribute forces the build (Skydive does the same; no
+// private symbols). The tree then grows asynchronously, so callers must poll
+// until the element count settles before scanning.
+pub(super) unsafe fn awaken_accessibility(pid: i32) {
+    let app = AXUIElementCreateApplication(pid);
+    if app.is_null() {
+        return;
+    }
+    let key = ns("AXManualAccessibility");
+    AXUIElementSetAttributeValue(app, Retained::as_ptr(&key) as Obj, kCFBooleanTrue);
+}
+
 // Diagnostics: print the AX tree of another process. Used during development
 // to see how a third-party app exposes its controls.
-pub(super) unsafe fn dump_tree(pid: i32, limit: usize, needle: &str, out: Option<&str>) {
-    unsafe extern "C" {
+pub(super) unsafe fn dump_tree(pid: i32, limit: usize, needle: &str, out: Option<&str>) {    unsafe extern "C" {
         fn AXUIElementCreateSystemWide() -> Obj;
         fn CFArrayGetCount(a: Obj) -> isize;
         fn CFArrayGetValueAtIndex(a: Obj, i: isize) -> Obj;

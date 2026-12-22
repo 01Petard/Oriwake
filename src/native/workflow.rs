@@ -451,6 +451,8 @@ impl App {
                 pid: startup_pid,
                 screen,
                 profile: bridge_profile,
+                failures: std::collections::HashMap::new(),
+                screen_tasks: 0,
             };
             let mut log = |kind: &str, detail: &str| {
                 let _ = tx.send(Event::AgentLog(id, kind.to_owned(), detail.to_owned()));
@@ -1026,6 +1028,10 @@ struct AgentBridge {
     pid: i32,
     screen: NSSize,
     profile: Profile,
+    // Circuit breaker (Skydive-style): the same failed action must never
+    // loop. Keyed by tool + argument digest, cleared on success.
+    failures: std::collections::HashMap<String, u32>,
+    screen_tasks: u32,
 }
 
 impl AgentBridge {
@@ -1118,6 +1124,29 @@ impl crate::harness::Tools for AgentBridge {
         self.desktop_active
             .store(controls_desktop(name), Ordering::Release);
         cancel.check()?;
+        // Circuit breaker: the same failing action must never loop. Two
+        // consecutive identical failures end the attempt — the model has to
+        // change strategy or report to the user, exactly like a human would
+        // stop after clicking the same dead button twice.
+        let raw = &args.to_string();
+        let breaker_key = match name {
+            "screen_task" => format!("screen_task·{}", arg(raw, "goal")),
+            _ => format!("{name}·{}", arg(raw, "label")),
+        };
+        if let Some(n) = self.failures.get(&breaker_key)
+            && *n >= 2
+        {
+            self.failures.remove(&breaker_key);
+            return Err(format!(
+                "同一动作已连续失败 2 次，熔断：{breaker_key}。停止重试，换一种方式或如实向用户汇报当前状态。"
+            ));
+        }
+        if name == "screen_task" {
+            self.screen_tasks += 1;
+            if self.screen_tasks > 4 {
+                return Err("看屏操作已达本轮上限（4 次），熔断。请基于已有观察给出结论或向用户汇报。".into());
+            }
+        }
         let launch = matches!(
             name,
             "open_app" | "open_url" | "browser_search" | "open_file" | "open_folder"
@@ -1151,6 +1180,19 @@ impl crate::harness::Tools for AgentBridge {
             self.execute(name, args, cancel)
         };
         cancel.check()?;
+        match &result {
+            Ok(_) => {
+                self.failures.remove(&breaker_key);
+                if name == "screen_task" {
+                    // A read that produced something resets the budget so
+                    // multi-step goals can still re-observe legitimately.
+                    self.screen_tasks = self.screen_tasks.saturating_sub(1);
+                }
+            }
+            Err(_) => {
+                *self.failures.entry(breaker_key).or_insert(0) += 1;
+            }
+        }
         if launch && result.is_err() {
             self.view = None;
             return result;
@@ -1703,6 +1745,8 @@ pub(super) unsafe fn check_ui_loop(a: &mut App) {
             desktop_active,
             tx,
             id,
+            failures: std::collections::HashMap::new(),
+            screen_tasks: 0,
             cancel: cancel.clone(),
             pid: 0,
             screen,

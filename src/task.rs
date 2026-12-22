@@ -715,10 +715,11 @@ pub fn run<D: Desktop>(
         if let Some(text) = &step.text {
             let approved = Instant::now();
             desktop.fill(step, text, target, cancel)?;
+            let filled_ms = approved.elapsed().as_millis();
             cancel.change(i | IN_FLIGHT, i + 1)?;
             tell(Notice::Verified(format!(
-                "{caption} · 已读回字段 · 定位 {observed_ms} ms · 确认后核验 {} ms",
-                approved.elapsed().as_millis()
+                "{caption} · 已读回字段 · 定位 {observed_ms} ms · 执行 {filled_ms} ms · 确认后核验 {} ms",
+                approved.elapsed().as_millis() - filled_ms
             )));
         } else if step.wanted().is_some() {
             let was_known = desktop.checked(&target).is_some();
@@ -742,10 +743,14 @@ pub fn run<D: Desktop>(
                 }
             }
         } else {
+            let pressed = Instant::now();
             desktop.press(step, target, cancel)?;
+            let press_ms = pressed.elapsed().as_millis();
             cancel.change(i | IN_FLIGHT, i + 1)?;
             presses += 1;
-            tell(Notice::Verified(format!("{caption} · 已提交按键")));
+            tell(Notice::Verified(format!(
+                "{caption} · 已提交按键 · 定位 {observed_ms} ms · 执行 {press_ms} ms"
+            )));
         }
     }
     cancel.check()?;

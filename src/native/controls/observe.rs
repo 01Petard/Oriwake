@@ -10,6 +10,9 @@ pub(in crate::native) struct View {
     focus: Option<Owned>,
     selection: Option<[isize; 2]>,
     pub(in crate::native) summary: String,
+    // True when the scan barely visited anything — the lazy-AX signature of
+    // a Chromium/Electron app that has not built its accessibility tree yet.
+    pub(in crate::native) sparse: bool,
 }
 
 impl View {
@@ -148,6 +151,7 @@ unsafe fn scan(pid: i32, cancel: &Cancel) -> Result<View, String> {
         window,
         focus,
         summary,
+        sparse: controls.is_empty() && visited <= 6,
     };
     if !view.still_current(pid, true)? {
         return Err("观察期间窗口或焦点改变，请重新观察".into());
@@ -163,10 +167,11 @@ pub(in crate::native) fn read(pid: i32, cancel: &Cancel, wait: bool) -> Result<V
         return Err("需要辅助功能权限才能观察窗口".into());
     }
     let start = Instant::now();
+    let mut awakened = false;
     loop {
         cancel.check()?;
         let view = objc2::rc::autoreleasepool(|_| unsafe { scan(pid, cancel) });
-        match &view {
+        let mut view = match &view {
             Err(e)
                 if wait
                     && start.elapsed() < Duration::from_millis(950)
@@ -176,10 +181,49 @@ pub(in crate::native) fn read(pid: i32, cancel: &Cancel, wait: bool) -> Result<V
                     ) =>
             {
                 std::thread::sleep(Duration::from_millis(70));
+                continue;
             }
-            _ => return view,
+            _ => view?,
+        };
+        // Chromium/Electron trees are built asynchronously once an assistive
+        // client appears. Force the build, then poll until the element count
+        // settles — a fixed wait reads a half-built tree.
+        if view.sparse && !awakened {
+            awakened = true;
+            unsafe { controls::awaken_accessibility(pid) };
+            let start = Instant::now();
+            let mut last: Option<usize> = None;
+            while start.elapsed() < Duration::from_millis(1400) {
+                cancel.check()?;
+                std::thread::sleep(Duration::from_millis(160));
+                let retry = objc2::rc::autoreleasepool(|_| unsafe { scan(pid, cancel) });
+                if let Ok(v) = retry {
+                    let grew = controls_count(&v);
+                    if grew > 0 && last == Some(grew) {
+                        view = v;
+                        break;
+                    }
+                    last = Some(grew);
+                    if controls_count(&v) > 0 && controls_count(&v) >= controls_count(&view) {
+                        view = v;
+                    }
+                }
+            }
         }
+        if !view.still_current(pid, true)? {
+            if wait && start.elapsed() < Duration::from_millis(950) {
+                std::thread::sleep(Duration::from_millis(70));
+                continue;
+            }
+            return Err("观察期间窗口或焦点改变，请重新观察".into());
+        }
+        return Ok(view);
     }
+}
+
+fn controls_count(view: &View) -> usize {
+    // The summary JSON embeds the control list; count its entries cheaply.
+    view.summary.matches("\"类型\"").count()
 }
 
 // Wait for an asynchronous UI update. Poll the result, never the action.

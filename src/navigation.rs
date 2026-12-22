@@ -49,6 +49,12 @@ pub(crate) fn named_input(s: &str) -> Option<(&str, &str)> {
     }
     let label = label.trim();
     let label = label.strip_suffix(['中', '里']).unwrap_or(label).trim_end();
+    // A long label is a description, not a control name ("备忘录当前这条
+    // 笔记的正文") — local exact matching cannot resolve it; hand the whole
+    // sentence to the agent planner instead of failing fast with no context.
+    if label.chars().count() > 8 {
+        return None;
+    }
     // The verb is the LAST 输入 that is not part of a compound word:
     // 「在备注输入框中输入 X」 must fill X, not the leftover「框中输入 X」.
     let mut text: Option<&str> = None;
