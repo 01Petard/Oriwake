@@ -30,6 +30,7 @@ mod video;
 mod vision_bench;
 mod voice;
 mod workflow;
+pub(crate) use workflow::BROWSER_SEARCH_READ_MARKER;
 type Obj = *mut AnyObject;
 const NIL: Obj = std::ptr::null_mut();
 fn ns(s: &str) -> Retained<NSString> {
@@ -60,8 +61,20 @@ unsafe extern "C" {}
 unsafe extern "C" {}
 use objc2::rc::Allocated;
 enum Event {
-    Resource(u64, navigation::Resource, navigation::Reply),
-    Switch(u64, String, bool, Option<String>, navigation::Reply),
+    Resource(
+        u64,
+        crate::task::Cancel,
+        navigation::Resource,
+        navigation::Reply,
+    ),
+    Switch(
+        u64,
+        crate::task::Cancel,
+        String,
+        bool,
+        Option<String>,
+        navigation::Reply,
+    ),
     Practice(practice::Request),
     Test(u64, Result<String, String>),
     Models(u64, Result<Vec<String>, String>),
@@ -74,10 +87,12 @@ enum Event {
     Reply(u64, Result<String, String>),
     Plan(u64, Result<crate::task::Plan, String>),
     Notice(u64, crate::task::Notice),
+    ScopedNotice(u64, crate::task::Cancel, crate::task::Notice),
+    VerifiedCalculation(u64, crate::task::Cancel, String),
     Completed(u64, Result<String, String>),
     Delta(u64, String),
     AgentLog(u64, String, String),
-    AgentCapture(u64, navigation::Reply),
+    AgentCapture(u64, crate::task::Cancel, navigation::Reply),
     Usage(u64, u64, u64),
     ConversationDelta(u64, String),
     ConversationReply(u64, Result<(String, crate::model::Usage), String>),
@@ -107,7 +122,11 @@ struct RunChannel {
 const RUN_TRIGGER: &str = "/tmp/wali-run.txt";
 fn append_report(path: &std::path::Path, line: &str) {
     use std::io::Write as _;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         let _ = f.write_all(line.as_bytes());
     }
 }
@@ -154,7 +173,9 @@ struct App {
     listen_button: Obj,
     last_label: Option<(i32, String)>,
     last_reply: Option<String>,
+    last_turn_was_conversation: bool,
     last_action: Option<String>,
+    last_calculation: Option<String>,
     last_search: Option<String>,
     last_utterance: Option<(String, Instant)>,
     unmatched_app: Option<String>,
@@ -162,7 +183,7 @@ struct App {
     last_input: Instant,
     video_pending: bool,
     task_video: bool,
-    agent_capture: Option<navigation::Reply>,
+    agent_capture: Option<(crate::task::Cancel, navigation::Reply)>,
     marker: Option<Instant>,
     esc: Option<Instant>,
     speaker: Obj,
@@ -188,10 +209,93 @@ fn dispatch(f: impl FnOnce(&mut App)) {
         }
     })
 }
-unsafe fn active() -> i32 {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FrontOwner {
+    pub pid: i32,
+    pub policy: isize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FrontOwners {
+    pub frontmost: Option<FrontOwner>,
+    pub menu_bar: Option<FrontOwner>,
+}
+
+impl FrontOwners {
+    pub(super) fn resolved(&self) -> Option<FrontOwner> {
+        // `frontmostApplication` can be an accessory/agent process (for
+        // example Universal Control) while a regular app still owns the menu
+        // bar and receives user input. Prefer only a regular menu-bar owner
+        // when that shadowing process is not a normal app. If both are regular
+        // apps, the reported frontmost app remains authoritative.
+        let Some(front) = self.frontmost else {
+            return self.menu_bar.filter(|owner| owner.policy == 0);
+        };
+        if front.policy == 0 {
+            return Some(front);
+        }
+        match self.menu_bar {
+            Some(menu) if menu.policy == 0 => Some(menu),
+            _ => Some(front),
+        }
+    }
+
+    pub(super) fn resolved_pid(&self) -> i32 {
+        self.resolved().map_or(0, |owner| owner.pid)
+    }
+}
+
+unsafe fn front_owner(app: Obj) -> Option<FrontOwner> {
+    if app.is_null() {
+        return None;
+    }
+    let pid: i32 = msg_send![app, processIdentifier];
+    if pid <= 0 {
+        return None;
+    }
+    let policy: isize = msg_send![app, activationPolicy];
+    Some(FrontOwner { pid, policy })
+}
+
+pub(super) unsafe fn front_owners() -> FrontOwners {
     let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
-    let app: Obj = msg_send![ws, frontmostApplication];
-    msg_send![app, processIdentifier]
+    if ws.is_null() {
+        return FrontOwners {
+            frontmost: None,
+            menu_bar: None,
+        };
+    }
+    let frontmost: Obj = msg_send![ws, frontmostApplication];
+    let menu: Obj = msg_send![ws, menuBarOwningApplication];
+    FrontOwners {
+        frontmost: front_owner(frontmost),
+        menu_bar: front_owner(menu),
+    }
+}
+
+pub(super) unsafe fn active() -> i32 {
+    front_owners().resolved_pid()
+}
+
+// Minimal diagnostics for foreground failures. Never include titles, text,
+// bundle ids, URLs, or other user content.
+pub(super) unsafe fn foreground_diagnostics(target: i32) -> serde_json::Value {
+    let owners = front_owners();
+    let owner = |value: Option<FrontOwner>| {
+        value.map_or((serde_json::Value::Null, serde_json::Value::Null), |o| {
+            (serde_json::json!(o.pid), serde_json::json!(o.policy))
+        })
+    };
+    let (front_pid, front_policy) = owner(owners.frontmost);
+    let (menu_pid, menu_policy) = owner(owners.menu_bar);
+    serde_json::json!({
+        "target_pid": target,
+        "frontmost_pid": front_pid,
+        "frontmost_policy": front_policy,
+        "menu_bar_pid": menu_pid,
+        "menu_bar_policy": menu_policy,
+        "resolved_pid": owners.resolved_pid()
+    })
 }
 unsafe fn defaults() -> Obj {
     msg_send![class!(NSUserDefaults), standardUserDefaults]
@@ -288,6 +392,23 @@ impl App {
         self.video = None;
         set(self.status, "已停止 · 保留本次对话");
     }
+    unsafe fn stop_task(&mut self) {
+        // The stop square and spoken stop control the current task. Mic-off
+        // remains a separate control so a follow-up can arrive immediately.
+        if !self.mic_on {
+            return self.stop();
+        }
+        self.cancel_request();
+        self.session.clear_queue();
+        self.last_label = None;
+        self.save_unfinished();
+        if self.voice.is_none() {
+            self.resume_mic();
+        }
+        self.attention.open(self.attention_clock.elapsed());
+        self.last_input = Instant::now();
+        set(self.status, "已停止任务 · 可以继续说");
+    }
     // Classify an utterance against what is running and route it: noise is
     // dropped, follow-ups queue behind the active task, corrections replace it.
     unsafe fn route_input(&mut self, shown: String, from_queue: bool) {
@@ -311,6 +432,23 @@ impl App {
         let replying = (self.session.busy || self.conversation.session.busy) && !busy;
         if !busy && !replying {
             self.start = Instant::now();
+        }
+        // Historical questions about a completed task are answered from the
+        // recorded result. Route before the normal task branch so mentioning
+        // "网页" or "浏览器" does not open a new full desktop-agent session.
+        if !busy
+            && !replying
+            && !self.demo.active
+            && self.last_action.is_some()
+            && intent::retrospective_question(&trimmed)
+            && !crate::research::needs_planning(&trimmed)
+            && !crate::agent::asks_result(&trimmed)
+        {
+            if !from_queue {
+                self.add("你", &trimmed);
+            }
+            self.start_conversation(&trimmed);
+            return;
         }
         match act {
             Act::Filler => {
@@ -337,7 +475,7 @@ impl App {
                     "好的。"
                 });
             }
-            Act::Stop => self.stop(),
+            Act::Stop => self.stop_task(),
             Act::Pause => {
                 if busy {
                     if !from_queue {
@@ -372,6 +510,11 @@ impl App {
                 if !from_queue {
                     self.add("你", &trimmed);
                 }
+                if self.last_turn_was_conversation {
+                    return self.start_conversation(
+                        "用户说“继续”。沿用上文接着回答尚未讲完的内容；若上一条回答已完整，简短询问想继续哪方面。不要重复或编造之前的对话。",
+                    );
+                }
                 self.local_answer("当前没有需要继续的任务。");
             }
             Act::Correction(rest) => {
@@ -384,7 +527,7 @@ impl App {
                     if !from_queue {
                         self.add("你", &trimmed);
                     }
-                    set(self.status, "已收到更正 · 当前智能体将在下一步调整");
+                    set(self.status, "已收到更正 · 正在取消旧计划并重新规划");
                     return;
                 }
                 if busy || replying {
@@ -456,8 +599,27 @@ impl App {
                 self.conversation_answer(&progress, crate::model::Usage::default(), 0.);
             }
             Act::Chat(_)
-                if (busy || self.conversation.session.busy)
-                    && crate::intent::concurrent_question(&trimmed) =>
+                if crate::intent::concurrent_question(&trimmed)
+                    && (busy
+                        || self.conversation.session.busy
+                        || (!self.demo.active
+                            && !crate::research::needs_planning(&trimmed)
+                            && !crate::agent::asks_result(&trimmed)
+                            && ![
+                                "屏幕",
+                                "窗口",
+                                "浏览器",
+                                "网页",
+                                "当前应用",
+                                "桌面",
+                                "计算器",
+                                "文件",
+                                "查一下",
+                                "搜索",
+                                "查询",
+                            ]
+                            .iter()
+                            .any(|w| trimmed.contains(w)))) =>
             {
                 if !from_queue {
                     self.add("你", &trimmed);
@@ -473,7 +635,7 @@ impl App {
                 if !from_queue {
                     self.add("你", &trimmed);
                 }
-                set(self.status, "已收到补充 · 当前任务继续");
+                set(self.status, "已收到补充 · 按更新后的目标继续");
             }
             Act::Task(_) | Act::Chat(_) => {
                 if task_active {
@@ -520,7 +682,12 @@ impl App {
                     let pid: i32 = t.first().and_then(|s| s.parse().ok()).unwrap_or(0);
                     let limit: usize = t.get(1).and_then(|s| s.parse().ok()).unwrap_or(4000);
                     if pid > 0 {
-                        controls::dump_tree(pid, limit, t.get(2).copied().unwrap_or(""), t.get(3).copied());
+                        controls::dump_tree(
+                            pid,
+                            limit,
+                            t.get(2).copied().unwrap_or(""),
+                            t.get(3).copied(),
+                        );
                     }
                 } else if let Some(p) = line.strip_prefix("PID ") {
                     // Seed the addressed app directly: AX operations do not
@@ -540,10 +707,21 @@ impl App {
                 return;
             }
             let _ = std::fs::remove_file(RUN_TRIGGER);
-            let _ = std::fs::write(
-                &report,
-                format!("== 开始 {} 项任务\n", tasks.len()),
-            );
+            // A run-channel batch is a fresh end-to-end verification. Reset
+            // all in-memory dialogue and reply state so a report cannot inherit
+            // an old calculator answer, search result, transcript or queued
+            // session from the GUI history. Do not touch the user's archive.
+            self.session.reset();
+            self.conversation.session.reset();
+            self.last_reply = None;
+            self.last_action = None;
+            self.last_calculation = None;
+            self.last_turn_was_conversation = false;
+            self.last_search = None;
+            self.last_utterance = None;
+            self.last_label = None;
+            self.clear_log();
+            let _ = std::fs::write(&report, format!("== 开始 {} 项任务\n", tasks.len()));
             self.run_channel = Some(RunChannel {
                 tasks,
                 report,
@@ -552,7 +730,11 @@ impl App {
             });
             return;
         }
-        if self.job.is_some() || self.switching.is_some() {
+        if self.job.is_some()
+            || self.switching.is_some()
+            || self.conversation.session.busy
+            || self.session.busy
+        {
             return;
         }
         let Some(mut ch) = self.run_channel.take() else {
@@ -595,7 +777,8 @@ impl App {
             );
         }
     }
-    unsafe fn submit(&mut self, s: String) {        self.route_input(s, false);
+    unsafe fn submit(&mut self, s: String) {
+        self.route_input(s, false);
     }
     // Run the next queued follow-up once nothing is running, replying or paused.
     unsafe fn advance_queue(&mut self) {
@@ -712,6 +895,15 @@ impl App {
             }
         }
         if !self.demo.active
+            && (crate::calculator::requested(goal).is_some()
+                || self
+                    .last_calculation
+                    .as_ref()
+                    .is_some_and(|value| crate::calculator::continuation(goal, value).is_some()))
+        {
+            return self.start_agent(goal);
+        }
+        if !self.demo.active
             && let Some(key) = controls::pilot::shortcut(goal)
         {
             return self.literal(crate::task::Op::Shortcut, key);
@@ -778,8 +970,9 @@ impl App {
         // same dialogue and is addressed to WaLi. A 30s task otherwise leaves
         // the 20s addressing window expired, and every follow-up is then
         // silently swallowed and reported as "未听清 · 请再说一次".
-        if self.mic_on && self.voice.is_some() {
+        if self.mic_on {
             self.attention.open(self.attention_clock.elapsed());
+            self.last_input = Instant::now();
         }
     }
     // Text-driven end-to-end verification: submit real desktop commands one
@@ -790,13 +983,25 @@ impl App {
         use std::fmt::Write;
         self.headless = true;
         self.settings.speak_enabled = false;
+        self.session.reset();
+        self.conversation.session.reset();
+        self.last_reply = None;
+        self.last_action = None;
+        self.last_calculation = None;
+        self.last_turn_was_conversation = false;
+        self.last_search = None;
+        self.last_utterance = None;
+        self.clear_log();
         let mut report = String::new();
         for task in tasks {
             let _ = writeln!(report, "== 任务 {task}");
             let begin = Instant::now();
             self.submit(task.clone());
             let start = Instant::now();
-            while (self.job.is_some() || self.switching.is_some())
+            while (self.job.is_some()
+                || self.switching.is_some()
+                || self.conversation.session.busy
+                || self.session.busy)
                 && start.elapsed().as_secs() < 60
             {
                 let run: Obj = msg_send![class!(NSRunLoop), currentRunLoop];
@@ -805,16 +1010,28 @@ impl App {
                 self.tick();
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            if self.job.is_some() || self.switching.is_some() {
+            if self.job.is_some()
+                || self.switching.is_some()
+                || self.conversation.session.busy
+                || self.session.busy
+            {
                 self.stop();
                 let _ = writeln!(report, "   超时60s · 状态「{}」", text(self.status));
             } else {
-                let _ = writeln!(report, "   用时{}ms 「{}」", begin.elapsed().as_millis(), text(self.status));
+                let _ = writeln!(
+                    report,
+                    "   用时{}ms 「{}」",
+                    begin.elapsed().as_millis(),
+                    text(self.status)
+                );
             }
             if let Some((_, label)) = &self.last_label {
                 let _ = writeln!(report, "   定位: {label}");
             }
             self.last_label = None;
+            if let Some(reply) = self.last_reply.take() {
+                let _ = writeln!(report, "   回复: {}", reply.trim());
+            }
         }
         let log: *const NSString = msg_send![self.log, string];
         let _ = writeln!(report, "== 应用日志\n{}", (*log).to_string());
@@ -823,6 +1040,8 @@ impl App {
         std::process::exit(0);
     }
     unsafe fn local_answer(&mut self, answer: &str) {
+        self.last_utterance = None;
+        self.last_turn_was_conversation = false;
         self.show_answer(answer);
         let secs = self.start.elapsed().as_secs_f64();
         let model = self.profile.model.clone();
@@ -877,7 +1096,7 @@ impl App {
             16 => self.toggle_compact(),
             14 => self.toggle_demo(!self.demo.active),
             15 => set(self.demo.result, "预览完成"),
-            2 => self.stop(),
+            2 => self.stop_task(),
             3 => {
                 if self.island.state == Surface::Config {
                     return;
@@ -1005,8 +1224,10 @@ impl App {
         }
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                Event::Resource(id, resource, reply)
-                    if id == self.session.revision && self.job.is_some() =>
+                Event::Resource(id, token, resource, reply)
+                    if id == self.session.revision
+                        && self.job.is_some()
+                        && token.check().is_ok() =>
                 {
                     if let navigation::Resource::Document(path)
                     | navigation::Resource::Workbook(path) = &resource
@@ -1016,15 +1237,21 @@ impl App {
                     }
                     if let Err(e) = self.open_resource(resource, reply.clone()) {
                         let _ = reply.send(Err(e.into()));
+                    } else if let Some(switch) = self.switching.as_mut() {
+                        switch.scope = Some(token);
                     }
                 }
-                Event::Switch(id, name, launch, baidu_query, reply)
-                    if id == self.session.revision && self.job.is_some() =>
+                Event::Switch(id, token, name, launch, baidu_query, reply)
+                    if id == self.session.revision
+                        && self.job.is_some()
+                        && token.check().is_ok() =>
                 {
                     if let Err(e) =
                         self.switch(&name, launch, baidu_query.as_deref(), reply.clone())
                     {
                         let _ = reply.send(Err(e.into()));
+                    } else if let Some(switch) = self.switching.as_mut() {
+                        switch.scope = Some(token);
                     }
                 }
                 Event::Practice(r) => self.demo.respond(r),
@@ -1048,8 +1275,27 @@ impl App {
                 Event::ConversationDelta(id, delta) => self.conversation_delta(id, &delta),
                 Event::ConversationReply(id, result) => self.finish_conversation(id, result),
                 Event::Notice(id, n) if id == self.session.revision => self.notice(n),
-                Event::AgentCapture(id, reply) if id == self.session.revision => {
-                    self.agent_capture(reply)
+                Event::ScopedNotice(id, token, n)
+                    if id == self.session.revision && token.check().is_ok() =>
+                {
+                    self.notice(n)
+                }
+                Event::VerifiedCalculation(id, token, value)
+                    if id == self.session.revision && token.check().is_ok() =>
+                {
+                    if let Some(job) = self.job.as_mut() {
+                        job.verified_calculation = Some(value);
+                    }
+                }
+                Event::AgentCapture(id, token, reply)
+                    if id == self.session.revision && token.check().is_ok() =>
+                {
+                    self.agent_capture(token, reply)
+                }
+                Event::Resource(_, _, _, reply)
+                | Event::Switch(_, _, _, _, _, reply)
+                | Event::AgentCapture(_, _, reply) => {
+                    let _ = reply.send(Err("已取消或意图已更新".into()));
                 }
                 Event::Usage(id, prompt, completion) if id == self.session.revision => {
                     self.run_prompt = prompt;
@@ -1093,8 +1339,8 @@ impl App {
                         self.video_pending = false;
                         self.video = Some(video::accept(handle));
                         set(self.status, "感知已开启 · 看屏任务会发送至所选模型");
-                        if let Some(reply) = self.agent_capture.take() {
-                            let _ = reply.send(Ok(std::process::id() as i32));
+                        if let Some((token, reply)) = self.agent_capture.take() {
+                            let _ = reply.send(token.check().map(|_| std::process::id() as i32));
                         }
                         if self.access.waiting_video {
                             self.access.waiting_video = false;
@@ -1105,7 +1351,7 @@ impl App {
                     Err(e) if id == self.vid => {
                         self.video_pending = false;
                         video::stop();
-                        if let Some(reply) = self.agent_capture.take() {
+                        if let Some((_, reply)) = self.agent_capture.take() {
                             let _ = reply.send(Err(e.into()));
                         }
                         set(self.status, e)
@@ -1147,7 +1393,7 @@ impl App {
                         }
                         continue;
                     }
-                    if voice::speech_fragment(&s) {
+                    if voice::speech_fragment(&s) && !self.accept_short_reply(&s) {
                         if done {
                             self.discard_fragment();
                         }
@@ -1163,7 +1409,7 @@ impl App {
                             {
                                 "已忽略 · 杂音，任务继续"
                             } else {
-                                "已忽略 · 杂音"
+                                "正在听 · 可以继续说"
                             };
                             self.discard_noise(status);
                         }
@@ -1177,15 +1423,31 @@ impl App {
                         && self.playback.echo(&s)
                     {
                         if done {
-                            self.resume_mic();
+                            self.discard_noise("正在听 · 可以继续说");
                         }
                         continue;
                     }
                     let s = if self.mic_on {
+                        // While the speaker is active, wait for an actual complete
+                        // non-echo utterance before interrupting playback.
+                        if !done
+                            && (self.resume_voice.is_some() || self.playback.has_pending())
+                            && crate::attention::invocation(&s).is_none()
+                        {
+                            continue;
+                        }
+                        if self.job.is_some() || self.session.busy || self.conversation.session.busy
+                        {
+                            self.attention.open(self.attention_clock.elapsed());
+                        }
+                        if done && self.voice.as_ref().is_some_and(|v| v.processed) {
+                            self.attention.end_utterance();
+                        }
                         match self.attention.hear(
                             &s,
                             self.attention_clock.elapsed(),
-                            self.resume_voice.is_some() || self.playback.has_pending(),
+                            (self.resume_voice.is_some() || self.playback.has_pending())
+                                && !(done && self.voice.as_ref().is_some_and(|v| v.processed)),
                             done,
                         ) {
                             crate::attention::Speech::Ignore => {
@@ -1225,7 +1487,7 @@ impl App {
                     if self.conversation.session.busy {
                         self.cancel_conversation();
                     }
-                    if self.resume_voice.is_some() {
+                    if self.resume_voice.is_some() || self.playback.has_pending() {
                         self.interrupt_playback();
                     }
                     self.last_input = Instant::now();
@@ -1276,7 +1538,14 @@ impl App {
         }
         self.input_tick();
         self.playback_tick();
-        if self.mic_on && self.last_input.elapsed().as_secs() >= 180 {
+        if self.mic_on
+            && self.last_input.elapsed().as_secs() >= 180
+            && self.job.is_none()
+            && !self.session.busy
+            && !self.conversation.session.busy
+            && self.resume_voice.is_none()
+            && !self.playback.has_pending()
+        {
             self.pause();
             set(self.status, "已闲置 3 分钟，关闭麦克风")
         }
@@ -1377,8 +1646,11 @@ pub fn run() {
             if arg(1) == Some("--check-task-presentation") {
                 return a.check_task_presentation();
             }
+            if arg(1) == Some("--check-screen-read") {
+                return workflow::check_ui_loop(&mut a, cli.get(2).cloned());
+            }
             if arg(1) == Some("--check-ui-loop") {
-                return workflow::check_ui_loop(&mut a);
+                return workflow::check_ui_loop(&mut a, None);
             }
             if arg(1) == Some("--run") {
                 let out = std::path::PathBuf::from(cli.get(2).expect("输出文件路径"));
@@ -1393,6 +1665,7 @@ pub fn run() {
                 kind @ ("--check-open-excel"
                 | "--check-open-waliapi"
                 | "--check-open-chrome"
+                | "--check-open-codex"
                 | "--check-open-browser"),
             ) = arg(1)
             {
@@ -1664,5 +1937,90 @@ pub fn run() {
             let _: () = msg_send![app,activateIgnoringOtherApps:Bool::YES];
             let _: () = msg_send![app, run];
         })
+    }
+}
+
+#[cfg(test)]
+mod front_owner_tests {
+    use super::*;
+
+    const REGULAR_A: FrontOwner = FrontOwner {
+        pid: 101,
+        policy: 0,
+    };
+    const REGULAR_B: FrontOwner = FrontOwner {
+        pid: 202,
+        policy: 0,
+    };
+    const ACCESSORY: FrontOwner = FrontOwner {
+        pid: 303,
+        policy: 1,
+    };
+
+    #[test]
+    fn regular_frontmost_app_wins() {
+        let owners = FrontOwners {
+            frontmost: Some(REGULAR_A),
+            menu_bar: Some(REGULAR_B),
+        };
+        assert_eq!(owners.resolved(), Some(REGULAR_A));
+    }
+
+    #[test]
+    fn accessory_frontmost_does_not_shadow_regular_menu_bar_owner() {
+        let owners = FrontOwners {
+            frontmost: Some(ACCESSORY),
+            menu_bar: Some(REGULAR_B),
+        };
+        assert_eq!(owners.resolved(), Some(REGULAR_B));
+        assert_eq!(owners.resolved_pid(), REGULAR_B.pid);
+    }
+
+    #[test]
+    fn accessory_frontmost_falls_back_when_menu_bar_owner_is_not_regular() {
+        let owners = FrontOwners {
+            frontmost: Some(ACCESSORY),
+            menu_bar: None,
+        };
+        assert_eq!(owners.resolved(), Some(ACCESSORY));
+        let owners = FrontOwners {
+            frontmost: Some(ACCESSORY),
+            menu_bar: Some(FrontOwner {
+                pid: 404,
+                policy: 2,
+            }),
+        };
+        assert_eq!(owners.resolved(), Some(ACCESSORY));
+    }
+
+    #[test]
+    fn accessory_frontmost_with_another_regular_owner_does_not_claim_target() {
+        let owners = FrontOwners {
+            frontmost: Some(ACCESSORY),
+            menu_bar: Some(REGULAR_B),
+        };
+        assert_ne!(owners.resolved_pid(), REGULAR_A.pid);
+    }
+
+    #[test]
+    fn wali_self_on_front_keeps_regular_frontmost_semantics() {
+        let wali = FrontOwner {
+            pid: std::process::id() as i32,
+            policy: 0,
+        };
+        let owners = FrontOwners {
+            frontmost: Some(wali),
+            menu_bar: Some(REGULAR_A),
+        };
+        assert_eq!(owners.resolved(), Some(wali));
+    }
+
+    #[test]
+    fn no_frontmost_app_uses_regular_menu_bar_owner() {
+        let owners = FrontOwners {
+            frontmost: None,
+            menu_bar: Some(REGULAR_A),
+        };
+        assert_eq!(owners.resolved(), Some(REGULAR_A));
     }
 }

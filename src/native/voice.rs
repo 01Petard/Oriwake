@@ -412,11 +412,21 @@ impl App {
             set(self.status, "已保留听写 · 回车发送");
         }
     }
+    pub(super) fn accept_short_reply(&self, spoken: &str) -> bool {
+        // Short numbers can answer a follow-up or supply a task parameter.
+        let s = spoken.trim_matches(|c: char| c.is_whitespace() || "，。！？、,.!?".contains(c));
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_digit() || "零〇一二两三四五六七八九十".contains(c))
+            && self.mic_on
+            && (self.job.as_ref().is_some_and(|job| job.agent)
+                || (self.last_reply.is_some() && self.last_input.elapsed().as_secs() < 180))
+    }
     pub(super) unsafe fn commit_transcript(&mut self) {
         if self
             .utterance
             .as_ref()
-            .is_some_and(|d| speech_fragment(&d.text))
+            .is_some_and(|d| speech_fragment(&d.text) && !self.accept_short_reply(&d.text))
         {
             self.discard_fragment();
             return;
@@ -472,7 +482,13 @@ impl App {
             v.hint = "";
         }
         self.final_utterance = false;
-        set(self.status, status);
+        if self.job.is_none()
+            && !self.session.busy
+            && !self.conversation.session.busy
+            && self.resume_voice.is_none()
+        {
+            set(self.status, status);
+        }
         if self.mic_on {
             self.resume_mic();
         }
@@ -576,6 +592,10 @@ impl App {
                 return;
             }
             self.resume_voice = None;
+            if self.mic_on {
+                self.attention.open(self.attention_clock.elapsed());
+                self.last_input = Instant::now();
+            }
             self.echo_tail = Some(Instant::now());
             if self.voice.is_some()
                 && !self.session.busy
@@ -608,7 +628,7 @@ impl App {
                 set(
                     self.status,
                     if live {
-                        "边听边读 · 说“瓦力”或按 Cmd+D 打断"
+                        "边听边读 · 可直接插话或按 Cmd+D 打断"
                     } else {
                         "朗读中 · 语音打断受限，按 Cmd+D"
                     },

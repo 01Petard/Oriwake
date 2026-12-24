@@ -743,7 +743,13 @@ fn tool_view(name: &str, args: &str) -> ToolView {
             "生成 Excel 图表".into(),
             clip(&arg(args, "title"), 20),
         ),
+        "screen_read" => ("eye", "读取当前画面".into(), "直接识别文字".into()),
         "screen_task" => ("display", "看屏操作".into(), clip(&arg(args, "goal"), 24)),
+        "ui_sequence" => (
+            "list.bullet",
+            "执行短流程".into(),
+            "逐步核验，条件不符即停止".into(),
+        ),
         "write_desktop_file" => {
             let ext = if arg(args, "ext") == "md" { ".md" } else { "" };
             (
@@ -948,7 +954,7 @@ impl Transcript {
         };
         let total = self.session_prompt + self.session_completion;
         if total > 0 {
-            value.push_str(&format!("  ·  累计 {} tokens", format_tokens(total)));
+            value.push_str(&format!("  ·  会话累计 {} tokens", format_tokens(total)));
         }
         for block in self.blocks.iter_mut().rev() {
             match block {
@@ -1294,7 +1300,11 @@ impl Transcript {
             return;
         };
         if let Some(Block::Activity(act)) = self.blocks.get_mut(idx)
-            && let Some(step) = act.steps.iter_mut().rev().find(|s| s.state == State::Running)
+            && let Some(step) = act
+                .steps
+                .iter_mut()
+                .rev()
+                .find(|s| s.state == State::Running)
         {
             let text = clip(caption, 30);
             let _: () = msg_send![step.detail, setStringValue: &*ns(&text)];

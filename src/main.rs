@@ -1,5 +1,6 @@
 mod agent;
 mod attention;
+mod calculator;
 mod connection;
 mod dialogue;
 mod document;
@@ -10,6 +11,7 @@ mod model;
 mod native;
 mod navigation;
 mod onset;
+mod performance;
 mod research;
 mod scene;
 mod session;

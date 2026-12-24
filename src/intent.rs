@@ -795,7 +795,7 @@ pub fn classify(raw: &str) -> Act {
     if let Some(act) = correction(core) {
         return act;
     }
-    let question = is_question(core);
+    let question = is_question(core) || dialogue_follow_up(core);
     if !question && let Some(next) = additive(core) {
         return Act::Next(next);
     }
@@ -822,12 +822,65 @@ pub fn is_ignorable(raw: &str) -> bool {
 // Questions use a read-only conversation lane while a task is running.
 // Short parameters (cities, dates, names) still belong to the active goal.
 pub fn concurrent_question(raw: &str) -> bool {
-    matches!(classify(raw), Act::Chat(_))
-        && (is_question(raw)
-            || raw.trim_end().ends_with(['?', '？'])
-            || ["解释一下", "讲讲", "聊聊", "你觉得"]
-                .iter()
-                .any(|p| raw.starts_with(p)))
+    matches!(classify(raw), Act::Chat(_)) && (is_question(raw) || dialogue_follow_up(raw))
+}
+
+// Questions about a completed, already recorded task can be answered from
+// conversation history without opening another desktop tool session.
+pub fn retrospective_question(raw: &str) -> bool {
+    let spoken = spoken_text(raw);
+    let question = is_question(&spoken) || dialogue_follow_up(&spoken);
+    question
+        && ["刚才", "刚刚", "上次", "之前", "前面", "上一轮"]
+            .iter()
+            .any(|word| spoken.contains(word))
+        && ![
+            "现在",
+            "当前",
+            "重新",
+            "再看",
+            "再读",
+            "再查",
+            "再打开",
+            "刷新",
+            "更新",
+            "变化",
+            "点击",
+            "输入",
+            "填写",
+            "发送",
+            "下载",
+            "保存",
+            "写入",
+            "继续操作",
+        ]
+        .iter()
+        .any(|word| spoken.contains(word))
+}
+fn dialogue_follow_up(raw: &str) -> bool {
+    [
+        "解释一下",
+        "讲讲",
+        "聊聊",
+        "你觉得",
+        "说详细",
+        "再详细",
+        "详细说",
+        "具体说",
+        "展开说",
+        "再说说",
+        "还有哪些",
+        "还有什么",
+        "有什么区别",
+        "举个例子",
+        "举例",
+        "接下来呢",
+        "继续讲",
+        "继续说",
+        "再讲讲",
+    ]
+    .iter()
+    .any(|p| raw.trim_start().starts_with(p))
 }
 
 pub fn progress_question(raw: &str) -> bool {
@@ -849,12 +902,25 @@ pub fn progress_question(raw: &str) -> bool {
 
 #[test]
 fn questions_and_task_parameters_use_different_lanes() {
+    for goal in [
+        "打开浏览器，搜索小傅哥，编程资料，之后放到 codex 输入框里。",
+        "帮我把刚才搜到的资料放到 Codex 输入框。",
+    ] {
+        assert!(
+            matches!(classify(goal), Act::Task(_)),
+            "desktop request was misrouted: {goal}"
+        );
+    }
     for question in [
         "为什么用柱状图？",
         "这是什么意思",
         "聊聊 Rust",
         "你觉得怎么样",
         "进度怎么样？",
+        "再详细一点",
+        "举个例子",
+        "再讲讲这个结果",
+        "继续说",
     ] {
         assert!(concurrent_question(question), "{question}");
     }
@@ -872,6 +938,24 @@ fn questions_and_task_parameters_use_different_lanes() {
     assert!(progress_question("做到哪一步了？"));
     assert!(progress_question("你在做什么"));
     assert!(!progress_question("完成了吗？然后打开浏览器"));
+}
+
+#[test]
+fn completed_task_questions_do_not_trigger_new_desktop_observations() {
+    assert!(retrospective_question(
+        "刚才打开的网页识别码是什么？只回复识别码。"
+    ));
+    assert!(retrospective_question("上次搜索得到的结论是什么？"));
+    assert!(retrospective_question("刚才在浏览器里看到的识别码是什么？"));
+    assert!(retrospective_question("上次网页读取到的编号是多少？"));
+    for live in [
+        "刚才的网页现在更新了吗？",
+        "刚才的网页能再读一下吗？",
+        "请点击刚才网页里的链接",
+        "当前网页识别码是什么？",
+    ] {
+        assert!(!retrospective_question(live), "{live}");
+    }
 }
 
 fn strip_connector_once(s: &str) -> Option<&str> {

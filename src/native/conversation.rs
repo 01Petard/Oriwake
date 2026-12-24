@@ -10,6 +10,7 @@ pub(super) struct Channel {
     model: String,
     text: String,
     question: String,
+    timing: Option<crate::performance::Span>,
 }
 impl Default for Channel {
     fn default() -> Self {
@@ -21,6 +22,7 @@ impl Default for Channel {
             model: String::new(),
             text: String::new(),
             question: String::new(),
+            timing: None,
         }
     }
 }
@@ -47,6 +49,9 @@ impl App {
     }
 
     pub(super) unsafe fn cancel_conversation(&mut self) {
+        if let Some(timing) = self.conversation.timing.take() {
+            timing.record("cancelled", serde_json::json!({}));
+        }
         if let Some(request) = self.conversation.request.take() {
             request.abort();
         }
@@ -64,8 +69,30 @@ impl App {
     }
 
     pub(super) unsafe fn start_conversation(&mut self, question: &str) {
-        let context = format!("{}\n{}", self.session.recent(6), self.task_progress());
+        // History is sent as real user/assistant messages below. The system
+        // context only carries execution state and durable corrections, so the
+        // same six turns are not paid for twice.
+        let mut context = self.task_progress();
+        let notes = self.session.recent_notes();
+        if !notes.is_empty() {
+            context.push('\n');
+            context.push_str(&notes);
+        }
         let (id, history) = self.begin_conversation(question);
+        let timing = crate::performance::Span::new("conversation_task");
+        timing.record(
+            "begin",
+            serde_json::json!({
+                "task_id":id,
+                "question_bytes":question.len(),
+                "context_bytes":context.len(),
+                "history_messages":history.len() * 2,
+                "history_bytes":history.iter()
+                    .map(|(user, assistant)| user.len() + assistant.len())
+                    .sum::<usize>(),
+            }),
+        );
+        self.conversation.timing = Some(timing);
         let profile = self.profile.clone();
         let question = question.to_owned();
         let tx = self.tx.clone();
@@ -83,7 +110,11 @@ impl App {
     unsafe fn begin_conversation(&mut self, question: &str) -> (u64, Vec<(String, String)>) {
         self.cancel_conversation();
         self.interrupt_playback();
-        let (id, history) = self.conversation.session.begin(question.into());
+        let (id, _) = self.conversation.session.begin(question.into());
+        // Both desktop tasks and dialogue answers are recorded in the main
+        // session. Use that single source so a historical question can refer
+        // to a completed webpage task even though it used another channel.
+        let history = self.session.recent_turns(6);
         self.conversation.question = question.to_owned();
         self.conversation.block = Some(self.transcript.borrow_mut().begin_parallel());
         self.conversation.started = Instant::now();
@@ -94,6 +125,11 @@ impl App {
     pub(super) unsafe fn conversation_delta(&mut self, id: u64, delta: &str) {
         if !self.conversation.session.busy || self.conversation.session.revision != id {
             return;
+        }
+        if self.conversation.text.is_empty()
+            && let Some(timing) = &self.conversation.timing
+        {
+            timing.record("first_delta", serde_json::json!({"task_id":id}));
         }
         self.conversation.text.push_str(delta);
         if let Some(index) = self.conversation.block {
@@ -112,7 +148,18 @@ impl App {
         if !self.conversation.session.busy || self.conversation.session.revision != id {
             return;
         }
+        self.last_utterance = None;
+        self.last_turn_was_conversation = result.is_ok();
         self.conversation.request = None;
+        if let Some(timing) = self.conversation.timing.take() {
+            let usage = result.as_ref().ok().map(|(_, usage)| usage);
+            timing.record(
+                "complete",
+                serde_json::json!({"task_id":id,"ok":result.is_ok(),
+                    "prompt_tokens":usage.map(|u| u.prompt),
+                    "completion_tokens":usage.map(|u| u.completion)}),
+            );
+        }
         let elapsed = self.conversation.started.elapsed().as_secs_f64();
         match result {
             Ok((answer, usage)) => {
@@ -132,6 +179,7 @@ impl App {
                 }
                 self.fragment("WaLi · 对话\n", true);
                 self.append(&format!("{answer}\n\n"));
+                self.last_reply = Some(answer.clone());
                 self.remember_item(Item::Line("WaLi · 对话".into(), answer));
                 if self.settings.speak_enabled {
                     self.playback.feed("", true);
@@ -147,7 +195,15 @@ impl App {
             }
         }
         self.conversation.text.clear();
-        set(self.status, &self.task_progress());
+        if self.mic_on {
+            self.attention.open(self.attention_clock.elapsed());
+            self.last_input = Instant::now();
+        }
+        if self.job.is_some() || self.suspended.is_some() {
+            set(self.status, &self.task_progress());
+        } else {
+            set(self.status, "已回答 · 可以继续追问");
+        }
     }
 
     pub(super) unsafe fn conversation_answer(
@@ -165,6 +221,7 @@ impl App {
     // Synthetic main-thread integration check: no model, microphone, capture,
     // external app, or formal conversation history is used.
     pub(super) unsafe fn check_duplex(&mut self) {
+        super::controls::clipboard::check();
         self.headless = true;
         self.demo.active = true;
         self.settings.speak_enabled = false;
@@ -175,6 +232,7 @@ impl App {
         self.add("智能体 · 调用", r#"web_search {"query":"Rust"}"#);
         self.add("你", "为什么用 Rust？");
         let (first, _) = self.begin_conversation("为什么用 Rust？");
+        self.last_utterance = Some(("先回答刚才的问题".into(), Instant::now()));
         self.conversation_delta(first, "因为");
         self.add("智能体 · 结果", "已获得搜索结果");
         self.transcript.borrow().check_running_steps(1);
@@ -193,6 +251,7 @@ impl App {
                 },
             )),
         );
+        assert!(self.last_utterance.is_none());
         self.transcript.borrow().check_running_steps(2);
         assert!(self.job.is_some() && token.check().is_ok());
         assert_eq!(self.session.revision, revision);

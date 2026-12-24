@@ -233,7 +233,7 @@ impl App {
         Ok(())
     }
     pub(super) unsafe fn remember_item(&self, item: Item) {
-        if self.demo.active {
+        if self.demo.active || self.headless {
             return;
         }
         let context = self.session.checkpoint();

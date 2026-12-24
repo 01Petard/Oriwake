@@ -14,12 +14,76 @@ pub(super) enum Resource {
 }
 pub(super) struct Switch {
     pub pid: i32,
+    pub(super) scope: Option<crate::task::Cancel>,
     pending: Option<Receiver<i32>>,
     launch: bool,
     name: String,
     reply: Reply,
     start: Instant,
+    last_activation: Option<Instant>,
+    verify_window: bool,
 }
+
+unsafe fn activate(app: Obj) {
+    let own: Obj = msg_send![class!(NSApplication), sharedApplication];
+    let _: () = msg_send![own,yieldActivationToApplication:app];
+    // activateIgnoringOtherApps: the request often comes from a background
+    // process, and without the flag macOS refuses to steal focus from the
+    // active app. A false return is not conclusive; the caller verifies the
+    // frontmost PID and retries at a bounded rate.
+    let _: Bool = msg_send![app,activateWithOptions:2usize];
+    // Reinforce with LaunchServices (the `open -a` path): plain activate()
+    // is refused for some apps even with the ignoring-other-apps flag.
+    let bundle: Obj = msg_send![app, bundleURL];
+    if !bundle.is_null() {
+        let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let config: Obj = msg_send![class!(NSWorkspaceOpenConfiguration), configuration];
+        let _: () = msg_send![
+            ws,
+            openApplicationAtURL: bundle,
+            configuration: config,
+            completionHandler: NIL
+        ];
+    }
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGSessionCopyCurrentDictionary() -> Obj;
+}
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(value: Obj);
+}
+
+fn screen_lock_state(value: Option<bool>) -> bool {
+    value == Some(true)
+}
+
+// A locked console cannot activate an application or expose a usable front
+// window. Detect it directly instead of spending the normal launch deadline
+// retrying an activation that macOS will refuse.
+pub(super) unsafe fn screen_locked() -> bool {
+    let session = CGSessionCopyCurrentDictionary();
+    if session.is_null() {
+        return false;
+    }
+    let key = ns("CGSSessionScreenIsLocked");
+    let value: Obj = msg_send![session, objectForKey:Retained::as_ptr(&key)];
+    let locked = if value.is_null() {
+        None
+    } else {
+        let flag: Bool = msg_send![value, boolValue];
+        Some(flag.as_bool())
+    };
+    CFRelease(session);
+    screen_lock_state(locked)
+}
+
+fn locked_error() -> &'static str {
+    "[BLOCKED_SCREEN_LOCKED] 屏幕已锁定，解锁后重试"
+}
+
 pub(super) unsafe fn running_name(pid: i32) -> Option<String> {
     let process: Obj =
         msg_send![class!(NSRunningApplication),runningApplicationWithProcessIdentifier:pid];
@@ -56,6 +120,39 @@ unsafe fn bundle_rank(
         let value: Obj = msg_send![bundle,objectForInfoDictionaryKey:&*ns(key)];
         string(value)
     };
+    let values = |key: &str| -> Vec<String> {
+        let raw: Obj = msg_send![bundle,objectForInfoDictionaryKey:&*ns(key)];
+        if raw.is_null() {
+            return Vec::new();
+        }
+        let as_string = |value: Obj| {
+            if value.is_null() {
+                return String::new();
+            }
+            let valid: Bool = msg_send![value,isKindOfClass:class!(NSString)];
+            if valid.as_bool() {
+                (*(value as *const NSString)).to_string()
+            } else {
+                String::new()
+            }
+        };
+        let one = as_string(raw);
+        if !one.is_empty() {
+            return vec![one];
+        }
+        let is_array: Bool = msg_send![raw,isKindOfClass:class!(NSArray)];
+        if !is_array.as_bool() {
+            return Vec::new();
+        }
+        let count: usize = msg_send![raw, count];
+        (0..count.min(32))
+            .map(|i| {
+                let item: Obj = msg_send![raw,objectAtIndex:i];
+                as_string(item)
+            })
+            .filter(|item| !item.is_empty())
+            .collect()
+    };
     let id = value("CFBundleIdentifier");
     if known_bundle(key) || key == "com.apple.textedit" {
         return rank_app(key, &id, &[]);
@@ -66,7 +163,7 @@ unsafe fn bundle_rank(
     let local_name = value("CFBundleDisplayName");
     let bundle_name = value("CFBundleName");
     let executable = value("CFBundleExecutable");
-    let names = [
+    let mut names = [
         path.file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or(""),
@@ -75,21 +172,38 @@ unsafe fn bundle_rank(
         bundle_name.as_str(),
         executable.as_str(),
         running_name,
-    ];
+    ]
+    .into_iter()
+    .filter(|name| !name.is_empty())
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    // The official Codex app is named ChatGPT.app on disk but declares its
+    // real identity through these standard Info.plist fields. Consult them
+    // for every bundle, without treating an unrelated similar display name
+    // as an alias.
+    names.extend(values("CFBundleAlternateNames"));
+    let signing = value("BundleSigningBaseName");
+    if !signing.is_empty() {
+        names.push(signing);
+    }
+    names.extend(values("MDItemKeywords"));
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
     rank_app(key, &id, &names).max(rank_app(literal, &id, &names))
 }
 
 unsafe fn browser_path(browser: Obj) -> Result<PathBuf, &'static str> {
     if browser.is_null() {
-        return Err("未找到浏览器，请在系统设置中选择默认网页浏览器或指定应用名称");
+        return Err(
+            "[BLOCKED_APP_NOT_FOUND] 未找到浏览器，请在系统设置中选择默认网页浏览器或指定应用名称",
+        );
     }
     let file: *const NSString = msg_send![browser, path];
     if file.is_null() {
-        return Err("无法读取浏览器路径");
+        return Err("[BLOCKED_APP_NOT_FOUND] 无法读取浏览器路径");
     }
     PathBuf::from((*file).to_string())
         .canonicalize()
-        .map_err(|_| "无法找到浏览器")
+        .map_err(|_| "[BLOCKED_APP_NOT_FOUND] 无法找到浏览器")
 }
 
 // Only ask Launch Services for the HTTPS handler. Never open the probe URL.
@@ -99,7 +213,8 @@ unsafe fn default_browser() -> Result<PathBuf, &'static str> {
     browser_path(msg_send![ws,URLForApplicationToOpenURL:probe])
 }
 
-pub(super) const MISSING: &str = "找不到匹配的已安装应用，请核对名称或安装位置";
+pub(super) const MISSING: &str =
+    "[BLOCKED_APP_NOT_FOUND] 找不到匹配的已安装应用，请核对名称或安装位置";
 pub(super) unsafe fn installed(name: &str) -> Result<PathBuf, &'static str> {
     if name == DEFAULT_BROWSER {
         return default_browser();
@@ -112,7 +227,16 @@ pub(super) fn installed_names(keyword: &str) -> Vec<String> {
         matches.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         matches
             .into_iter()
-            .filter_map(|(_, p)| p.file_stem()?.to_str().map(str::to_owned))
+            .filter_map(|(_, p)| {
+                let stem = p.file_stem()?.to_str()?;
+                let is_codex =
+                    bundle_rank(&p, "com.openai.codex", "com.openai.codex", "").is_some();
+                Some(if is_codex {
+                    format!("{stem}（Codex，com.openai.codex）")
+                } else {
+                    stem.to_owned()
+                })
+            })
             .collect()
     })
 }
@@ -153,6 +277,7 @@ unsafe fn candidates(name: &str) -> Result<Vec<(AppRank, PathBuf)>, &'static str
         let id = match key.as_str() {
             "com.google.chrome" => "com.google.Chrome",
             "com.apple.safari" => "com.apple.Safari",
+            "com.apple.calculator" => "com.apple.calculator",
             "com.apple.finder" => "com.apple.finder",
             "com.apple.textedit" => "com.apple.TextEdit",
             "com.tencent.xinwechat" => "com.tencent.xinWeChat",
@@ -163,6 +288,7 @@ unsafe fn candidates(name: &str) -> Result<Vec<(AppRank, PathBuf)>, &'static str
             "com.apple.terminal" => "com.apple.Terminal",
             "com.microsoft.vscode" => "com.microsoft.VSCode",
             "com.jetbrains.webstorm" => "com.jetbrains.WebStorm",
+            "com.openai.codex" => "com.openai.codex",
             _ => name.trim(),
         };
         let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
@@ -239,6 +365,9 @@ impl App {
         baidu_query: Option<&str>,
         reply: Reply,
     ) -> Result<(), &'static str> {
+        if screen_locked() {
+            return Err(locked_error());
+        }
         let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
         let page: Obj = match baidu_query {
             Some(query) => {
@@ -326,6 +455,9 @@ impl App {
         page: Obj,
         reply: Reply,
     ) -> Result<(), &'static str> {
+        if screen_locked() {
+            return Err(locked_error());
+        }
         let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
         let label = path
             .file_stem()
@@ -358,11 +490,14 @@ impl App {
         set(self.status, &format!("正在打开 {label}…"));
         self.switching = Some(Switch {
             pid: 0,
+            scope: None,
             launch: true,
             pending: Some(rx),
             name: label,
             reply,
             start: Instant::now(),
+            last_activation: None,
+            verify_window: true,
         });
         if page.is_null() {
             let _: () = msg_send![ws,openApplicationAtURL:url,configuration:config,completionHandler:&*completion];
@@ -379,6 +514,9 @@ impl App {
         baidu_query: Option<&str>,
         reply: Reply,
     ) -> Result<(), &'static str> {
+        if screen_locked() {
+            return Err(locked_error());
+        }
         if name.is_empty() || name.len() > 192 {
             return Err("请输入正在运行的应用全名");
         }
@@ -413,6 +551,15 @@ impl App {
             } else {
                 (*id).to_string()
             };
+            // For a known bundle, the running application's identifier is
+            // sufficient. Avoid opening every app's Info.plist on the UI
+            // thread before switching to an exact target.
+            if known_bundle(&key) && !id.is_empty() {
+                if let Some(rank) = rank_app(&key, &id, &[]) {
+                    matches.push((rank, (pid, app)));
+                }
+                continue;
+            }
             let url: Obj = msg_send![app, bundleURL];
             let file: *const NSString = if url.is_null() {
                 std::ptr::null()
@@ -455,37 +602,19 @@ impl App {
             }
         };
         if active() != pid {
-            let own: Obj = msg_send![class!(NSApplication), sharedApplication];
-            let _: () = msg_send![own,yieldActivationToApplication:app];
-            // activateIgnoringOtherApps: the request often comes from a
-            // background process, and without the flag macOS refuses to
-            // steal focus from the active app. A false return is not
-            // conclusive — activation may still complete asynchronously, so
-            // the 2s verification below decides success, not this call.
-            let _: Bool = msg_send![app,activateWithOptions:2usize];
-            // Reinforce with LaunchServices (the `open -a` path): plain
-            // activate() is refused for some apps (observed with Chrome)
-            // even with the ignoring-other-apps flag, while LaunchServices
-            // fronts them reliably.
-            let bundle: Obj = msg_send![app, bundleURL];
-            if !bundle.is_null() {
-                let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
-                let config: Obj =
-                    msg_send![class!(NSWorkspaceOpenConfiguration), configuration];
-                let _: () = msg_send![
-                    ws,
-                    openApplicationAtURL:bundle configuration:config completionHandler:NIL
-                ];
-            }
+            activate(app);
         }
         self.last_label = None;
         self.switching = Some(Switch {
             launch: false,
+            scope: None,
             pending: None,
             pid,
             name: name.into(),
             reply,
             start: Instant::now(),
+            last_activation: Some(Instant::now()),
+            verify_window: true,
         });
         set(self.status, "正在确认前台应用…");
         Ok(())
@@ -494,6 +623,22 @@ impl App {
         let Some(target) = self.switching.as_mut() else {
             return;
         };
+        if screen_locked() {
+            let target = self.switching.take().unwrap();
+            let _ = target.reply.send(Err(locked_error().into()));
+            return;
+        }
+        if target
+            .scope
+            .as_ref()
+            .is_some_and(|scope| scope.check().is_err())
+        {
+            let target = self.switching.take().unwrap();
+            let _ = target.reply.send(Err(
+                "应用启动请求可能已提交，旧意图已取消，后续操作未执行".into()
+            ));
+            return;
+        }
         if let Some(rx) = &target.pending {
             match rx.try_recv() {
                 Ok(id) if id > 0 => {
@@ -503,14 +648,44 @@ impl App {
                 Err(mpsc::TryRecvError::Empty) if target.start.elapsed().as_secs() < 10 => return,
                 _ => {
                     let target = self.switching.take().unwrap();
-                    let _ = target
-                        .reply
-                        .send(Err(format!("系统未能打开或核实「{}」", target.name)));
+                    let _ = target.reply.send(Err(format!(
+                        "[BLOCKED_WINDOW_NOT_READY] 系统未能打开或核实「{}」的窗口",
+                        target.name
+                    )));
                     return;
                 }
             }
         }
-        if target.pid == pid {
+        // openURLs with activates=YES can still leave the resolved app behind
+        // another application (observed with Chrome). Once its exact PID is
+        // known, request activation again and retry at a bounded rate until
+        // the frontmost identity matches or the existing deadline expires.
+        if target.pid > 0
+            && pid != target.pid
+            && target
+                .last_activation
+                .is_none_or(|at| at.elapsed().as_millis() >= 250)
+        {
+            let app: Obj = msg_send![
+                class!(NSRunningApplication),
+                runningApplicationWithProcessIdentifier:target.pid
+            ];
+            if !app.is_null() {
+                activate(app);
+                target.last_activation = Some(Instant::now());
+            }
+        }
+        let front = target.pid == pid;
+        let mut window_ready = false;
+        let mut window_problem = None;
+        if front && target.verify_window {
+            match controls::observe::window_available(target.pid) {
+                Ok(true) => window_ready = true,
+                Ok(false) => {}
+                Err(e) => window_problem = Some(e),
+            }
+        }
+        if front && (!target.verify_window || window_ready) {
             let target = self.switching.take().unwrap();
             self.pid = pid;
             self.add(
@@ -521,19 +696,44 @@ impl App {
                 },
                 &target.name,
             );
-            set(self.status, "前台应用已核实");
+            set(self.status, "前台应用和窗口已核实");
             if let Some(job) = self.job.as_mut() {
                 job.pid = pid;
                 let _ = target.reply.send(Ok(pid));
             }
-        } else if target.start.elapsed().as_secs() >= if target.launch { 10 } else { 4 }
-            || (!target.launch && pid > 0 && pid != self.pid && pid != std::process::id() as i32)
+        } else if let Some(error) = window_problem
+            && matches!(window_problem_action(&error), WindowProblem::Terminal)
         {
             let target = self.switching.take().unwrap();
-            let _ = target
-                .reply
-                .send(Err("未核实目标应用，后续步骤未执行".into()));
+            let _ = target.reply.send(Err(error));
+        } else if target.start.elapsed().as_secs() >= if target.launch { 10 } else { 4 } {
+            let target = self.switching.take().unwrap();
+            let timing = crate::performance::Span::new("foreground_switch");
+            timing.record("blocked", foreground_diagnostics(target.pid));
+            let _ = target.reply.send(Err(if front {
+                "[BLOCKED_WINDOW_NOT_READY] 前台应用已切换，但目标窗口尚未就绪".into()
+            } else {
+                "[BLOCKED_WINDOW_NOT_READY] 未核实目标应用窗口，后续步骤未执行".into()
+            }));
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowProblem {
+    Terminal,
+    Wait,
+}
+
+fn window_problem_action(error: &str) -> WindowProblem {
+    if error.starts_with("[BLOCKED_APP_NOT_FOUND]")
+        || error.starts_with("[BLOCKED_SCREEN_LOCKED]")
+        || error.starts_with("[BLOCKED_PERMISSION_AX]")
+        || error.starts_with("[BLOCKED_PERMISSION_SCREEN]")
+    {
+        WindowProblem::Terminal
+    } else {
+        WindowProblem::Wait
     }
 }
 
@@ -545,6 +745,38 @@ pub(super) fn test_dir() -> PathBuf {
 }
 pub(super) fn test_chart_title() -> String {
     format!("上半年各渠道销量-{}", std::process::id())
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_window_problems_stop_immediately_and_readiness_polls() {
+        assert_eq!(
+            window_problem_action("[BLOCKED_APP_NOT_FOUND] 目标应用已退出"),
+            WindowProblem::Terminal
+        );
+        assert_eq!(
+            window_problem_action("[BLOCKED_PERMISSION_AX] 需要辅助功能权限"),
+            WindowProblem::Terminal
+        );
+        assert_eq!(
+            window_problem_action("[BLOCKED_SCREEN_LOCKED] 屏幕已锁定"),
+            WindowProblem::Terminal
+        );
+        assert_eq!(
+            window_problem_action("[BLOCKED_WINDOW_NOT_READY] 暂无窗口"),
+            WindowProblem::Wait
+        );
+    }
+
+    #[test]
+    fn only_an_explicit_locked_flag_is_locked() {
+        assert!(screen_lock_state(Some(true)));
+        assert!(!screen_lock_state(Some(false)));
+        assert!(!screen_lock_state(None));
+    }
 }
 // Use an isolated temporary Desktop so tests never alter the user's files.
 pub(super) unsafe fn check_document(a: &mut App) {
@@ -633,6 +865,7 @@ pub(super) unsafe fn check_open(a: &mut App, kind: &str) {
             "Google 浏览器",
             Some("com.google.chrome"),
         ),
+        "--check-open-codex" => ("打开 Codex", "Codex", Some("com.openai.codex")),
         "--check-open-browser" => ("打开我的浏览器", DEFAULT_BROWSER, None),
         "--check-open-waliapi" => ("你好打开瓦砾一片", "瓦砾一片", Some("waliapi")),
         _ => unreachable!(),
@@ -644,6 +877,14 @@ pub(super) unsafe fn check_open(a: &mut App, kind: &str) {
     }
     if kind == "--check-open-waliapi" {
         assert_eq!(path, PathBuf::from("/Applications/WaLiAPI.app"));
+    }
+    if kind == "--check-open-codex" {
+        assert_eq!(installed("ChatGPT").unwrap(), path);
+        assert_eq!(installed("com.openai.codex").unwrap(), path);
+        println!(
+            "codex aliases verified: Codex = ChatGPT = com.openai.codex -> {}",
+            path.display()
+        );
     }
     a.headless = true;
     a.demo.active = false;
@@ -673,7 +914,11 @@ pub(super) unsafe fn check_open(a: &mut App, kind: &str) {
         text(a.status),
         start.elapsed().as_millis()
     );
-    assert!(a.job.is_none() && text(a.status).contains("已核实 1 步") && a.pid == active());
+    assert!(
+        a.job.is_none()
+            && text(a.status).contains("已处理 1 步 · 0 步已核实 · 1 步仅确认提交")
+            && a.pid == active()
+    );
     let app: Obj =
         msg_send![class!(NSRunningApplication),runningApplicationWithProcessIdentifier:a.pid];
     let url: Obj = msg_send![app, bundleURL];

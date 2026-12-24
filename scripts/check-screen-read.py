@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Run the packaged, native Chrome reading/scrolling regression on local data."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+
+def main():
+    app = Path(__file__).resolve().parent.parent / "dist/WaLi-Skydive.app/Contents/MacOS/wali-skydive"
+    positions = []
+    phase = threading.Event()
+    rows = "".join(
+        f'<p style="height:96px">WALI FIXTURE ALPHA ROW {index:03}</p>'
+        for index in range(1, 100)
+    )
+    fixture = (
+        '<html><head><meta charset="utf-8"><title>WALI FIXTURE ALPHA</title></head>'
+        '<body style="font:bold 34px Arial;margin:40px;color:black;background:white">'
+        '<h1>WALI FIXTURE ALPHA</h1><p id="live">WALI LIVE ALPHA</p>' + rows
+        + '<script>let timer;addEventListener("scroll",()=>{clearTimeout(timer);'
+        'timer=setTimeout(()=>fetch("/telemetry?y="+scrollY),60)});'
+        'let poll=setInterval(async()=>{const response=await fetch("/phase");'
+        'if(await response.text()==="beta"){document.getElementById("live").textContent="WALI LIVE BETA";clearInterval(poll)}},120);'
+        '</script></body></html>'
+    ).encode("utf-8")
+
+    class Fixture(BaseHTTPRequestHandler):
+        def do_GET(self):
+            url = urlparse(self.path)
+            if url.path == "/advance":
+                phase.set()
+                self.send_response(204)
+                self.end_headers()
+                return
+            if url.path == "/phase":
+                value = b"beta" if phase.is_set() else b"alpha"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(value)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(value)
+                return
+            if url.path == "/telemetry":
+                positions.append(float(parse_qs(url.query)["y"][0]))
+                self.send_response(204)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(fixture)))
+            self.end_headers()
+            self.wfile.write(fixture)
+
+        def log_message(self, *_args):
+            pass
+
+    with tempfile.TemporaryDirectory(prefix="wali-screen-check-") as directory:
+        performance = Path(directory) / "performance.jsonl"
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            result = subprocess.run(
+                [str(app), "--check-screen-read", f"http://127.0.0.1:{server.server_port}/"],
+                timeout=75,
+                env=dict(os.environ, WALI_PERF_LOG=str(performance)),
+                check=False,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        print("Fixture scroll positions:", positions)
+        if performance.exists():
+            for line in performance.read_text().splitlines():
+                record = json.loads(line)
+                if record["kind"] in {"screen_read", "window_ocr", "screen_snapshot", "ocr_warmup", "ocr_prefetch"} and record["phase"] != "end":
+                    print(record["kind"], record["phase"], record["elapsed_ms"], "ms", record["metrics"])
+        if result.returncode:
+            return result.returncode
+        if not phase.is_set():
+            raise AssertionError("The controlled webpage update was not exercised.")
+        if len(positions) < 3 or positions[-1] <= positions[0] or positions[0] <= 0:
+            raise AssertionError("The local page did not observe three meaningful scrolls.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

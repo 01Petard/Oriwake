@@ -1,7 +1,9 @@
 // SCStream owns its output callback. Local OCR never shares frames. Only an approved look-at-screen task can export a frame.
 use super::*;
 mod feedback;
-pub(super) use feedback::{Reference, tooltip};
+pub(in crate::native) use feedback::{
+    ActionReceipt, ActionVerification, Reference, WindowPixels, tooltip,
+};
 use std::sync::{
     Mutex,
     atomic::{AtomicU64, Ordering},
@@ -17,6 +19,9 @@ unsafe extern "C" {
 }
 pub static FRAMES: AtomicU64 = AtomicU64::new(0);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+pub(super) fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 // One retained CVPixelBuffer shared read-only with Vision. Never queue a backlog.
 unsafe extern "C" {
@@ -31,10 +36,21 @@ impl Drop for Pixel {
         unsafe { CFRelease(self.0) }
     }
 }
+// Immutable filter/configuration retained for an occasional one-shot capture
+// if the continuous stream stops delivering after a verified action.
+#[derive(Clone)]
+struct SnapshotSource {
+    filter: Retained<AnyObject>,
+    config: Retained<AnyObject>,
+}
+// Both ScreenCaptureKit objects are configured once, then used read-only by
+// async capture calls for the same generation.
+unsafe impl Send for SnapshotSource {}
 struct Latest {
     received: Option<Instant>,
     meter: Option<feedback::Meter>,
     pixel: Option<Pixel>,
+    snapshot: Option<SnapshotSource>,
     revision: u64,
     query: Option<String>,
     hit: Option<Option<NSRect>>,
@@ -44,6 +60,7 @@ static STATE: Mutex<Latest> = Mutex::new(Latest {
     received: None,
     meter: None,
     pixel: None,
+    snapshot: None,
     revision: 0,
     query: None,
     hit: None,
@@ -55,6 +72,7 @@ pub fn stop() {
     let mut state = STATE.lock().unwrap();
     ACTIVE.store(0, Ordering::Release);
     state.pixel = None;
+    state.snapshot = None;
     state.received = None;
     state.meter = None;
     NEW.notify_all();
@@ -227,6 +245,23 @@ pub unsafe fn register() {
     );
     b.register();
     std::thread::spawn(recognize);
+    // Initialize the system OCR pipeline during startup on generated pixels.
+    // No capture permission or real image is needed, and UI startup can continue.
+    std::thread::spawn(|| {
+        let timing = crate::performance::Span::new("ocr_warmup");
+        let result = objc2::rc::autoreleasepool(|_| unsafe {
+            let color: Obj =
+                msg_send![class!(CIColor), colorWithRed:1.0f64, green:1.0f64, blue:1.0f64];
+            let image: Obj = msg_send![class!(CIImage), imageWithColor:color];
+            if image.is_null() {
+                return Err("无法生成预热图像");
+            }
+            let rect = NSRect::new(NSPoint::new(0., 0.), NSSize::new(320., 120.));
+            let image: Obj = msg_send![image, imageByCroppingToRect:rect];
+            encode_observation(image, false)
+        });
+        timing.record("ready", serde_json::json!({"ok":result.is_ok()}));
+    });
 }
 // Window titles can be readable even when TCC rejects the current signature.
 pub(super) unsafe fn allowed() -> bool {
@@ -238,15 +273,25 @@ pub(super) unsafe fn request() {
 unsafe fn capture_error(error: Obj, fallback: &'static str) -> &'static str {
     if !error.is_null() {
         let code: isize = msg_send![error, code];
-        if code == -3801 {
-            return "系统拒绝录屏，若已开启请移除旧授权并重新添加当前应用后重启";
-        }
+        return capture_error_reason(Some(code), fallback);
     }
     fallback
 }
+
+pub(super) const fn screen_permission_error() -> &'static str {
+    "[BLOCKED_PERMISSION_SCREEN] 当前应用未获录屏权限。若设置中已开启，请移除旧条目，重新添加当前 WaLi-Skydive.app 并重启"
+}
+
+fn capture_error_reason(code: Option<isize>, fallback: &'static str) -> &'static str {
+    if code == Some(-3801) {
+        screen_permission_error()
+    } else {
+        fallback
+    }
+}
 pub unsafe fn start(tx: UiSender, id: u64) {
     if !allowed() {
-        let _ = tx.send(Event::Video(id, Err("请在系统设置授权屏幕录制后重启")));
+        let _ = tx.send(Event::Video(id, Err(screen_permission_error())));
         return;
     }
     GENERATION.store(id, Ordering::Release);
@@ -279,7 +324,10 @@ pub unsafe fn start(tx: UiSender, id: u64) {
         for i in 0..count {
             let app: Obj = msg_send![apps,objectAtIndex:i];
             let pid: i32 = msg_send![app, processID];
-            if pid == std::process::id() as i32 {
+            let identifier: *const NSString = msg_send![app, bundleIdentifier];
+            if pid == std::process::id() as i32
+                || (!identifier.is_null() && (*identifier).to_string() == crate::model::ID)
+            {
                 let _: () = msg_send![excluded,addObject:app];
             }
         }
@@ -329,6 +377,10 @@ pub unsafe fn start(tx: UiSender, id: u64) {
             state.meter = Some(feedback::Meter::new());
             state.received = None;
             state.pixel = None;
+            state.snapshot = Some(SnapshotSource {
+                filter: filter.clone(),
+                config: config.clone(),
+            });
             FRAMES.store(0, Ordering::Relaxed);
             ACTIVE.store(handle as u64, Ordering::Release);
         }
@@ -435,4 +487,23 @@ pub(super) unsafe fn check_encoding(file: &str) {
         "OCR fixture not recognized"
     );
     println!("Synthetic permission panel: JPEG and OCR validated locally");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_permission_failures_keep_the_hard_block_code() {
+        let permission = capture_error_reason(Some(-3801), "屏幕采集启动失败，请重试");
+        assert_eq!(permission, screen_permission_error());
+        assert!(permission.starts_with("[BLOCKED_PERMISSION_SCREEN]"));
+
+        let missing = screen_permission_error();
+        assert!(missing.starts_with("[BLOCKED_PERMISSION_SCREEN]"));
+
+        let transient = capture_error_reason(Some(-3802), "屏幕采集启动失败，请重试");
+        assert_eq!(transient, "屏幕采集启动失败，请重试");
+        assert!(!transient.starts_with("[BLOCKED_"));
+    }
 }

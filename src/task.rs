@@ -8,6 +8,17 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+/// Maximum literal text accepted by the agent's edit-area and focused-text
+/// writers. Named strict plans and guarded `ui_sequence` keep their smaller
+/// single-line bound.
+pub const AGENT_EDIT_TEXT_MAX: usize = 4000;
+/// Maximum literal static text accepted in a read-only verification request.
+/// The harness prompt/schema, workflow validation and AX content reader share
+/// this bound so a valid display value can never be accepted by one layer and
+/// truncated or rejected by another.
+pub const READ_TEXT_MAX: usize = 3000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Op {
@@ -34,8 +45,9 @@ pub enum Op {
 pub struct Step {
     pub op: Op,
     pub label: String,
-    // Present on model steps that carry literal text (type, baidu). Validation
-    // bounds it: 160 chars, single line, no control or bidi characters.
+    // Present on steps that carry literal text. Named single-line fields keep
+    // the strict 160-character bound; the agent's dedicated edit-area writer
+    // uses a separate validation policy for multiline AXTextArea controls.
     #[serde(default)]
     pub text: Option<String>,
 }
@@ -99,11 +111,46 @@ impl Step {
 }
 #[derive(Debug, Clone)]
 pub struct Plan(Vec<Step>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextRule {
+    SingleLine,
+    EditArea,
+}
 impl Plan {
+    pub(crate) fn guarded_steps(value: serde_json::Value) -> Result<Vec<Step>, String> {
+        let steps: Vec<Step> = serde_json::from_value(value).map_err(|_| "短流程步骤格式无效")?;
+        if !(2..=6).contains(&steps.len()) {
+            return Err("短流程须为 2 至 6 步".into());
+        }
+        let read = |op| matches!(op, Op::Find | Op::Wait);
+        for (i, step) in steps.iter().enumerate() {
+            if !matches!(
+                step.op,
+                Op::Find | Op::Wait | Op::Press | Op::Type | Op::Enable | Op::Disable
+            ) {
+                return Err("短流程只允许命名控件的定位、等待、点击、填写与勾选".into());
+            }
+            if step.modifies() && steps.get(i + 1).is_none_or(|s| !read(s.op)) {
+                return Err("每个变更后必须紧跟定位或等待的明确后置条件".into());
+            }
+        }
+        if !read(steps.last().unwrap().op) {
+            return Err("短流程必须以核验结束".into());
+        }
+        Ok(Self::validate(steps)?.0)
+    }
     pub(crate) fn from_steps(steps: Vec<Step>) -> Result<Self, String> {
         Self::validate(steps)
     }
-    fn validate(mut steps: Vec<Step>) -> Result<Self, String> {
+    // Only ui_type opts in to edit-area text. Local plans, generated plans and
+    // guarded ui_sequence keep the strict single-line contract.
+    pub(crate) fn from_agent_steps(steps: Vec<Step>) -> Result<Self, String> {
+        Self::validate_with(steps, TextRule::EditArea)
+    }
+    fn validate(steps: Vec<Step>) -> Result<Self, String> {
+        Self::validate_with(steps, TextRule::SingleLine)
+    }
+    fn validate_with(mut steps: Vec<Step>, text_rule: TextRule) -> Result<Self, String> {
         if !(1..=12).contains(&steps.len()) {
             return Err("请指定 1 至 12 步，包含明确的目标名称".into());
         }
@@ -120,10 +167,7 @@ impl Plan {
             }
             step.label = s.into();
             if step.op == Op::Scroll {
-                let n: i32 = step
-                    .label
-                    .parse()
-                    .map_err(|_| "滚动行数无效".to_string())?;
+                let n: i32 = step.label.parse().map_err(|_| "滚动行数无效".to_string())?;
                 if !(1..=12).contains(&n.unsigned_abs()) {
                     return Err("滚动行数必须在 1 到 12 行".into());
                 }
@@ -136,16 +180,43 @@ impl Plan {
             {
                 return Err("整理请求文本无效".into());
             }
-            if matches!(step.op, Op::Type | Op::Baidu)
-                && !step.text.as_deref().is_some_and(|text| {
-                    (step.op == Op::Baidu || !text.is_empty())
-                        && text.chars().count() <= 160
-                        && !text.chars().any(|c| {
-                            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}')
-                        })
-                })
-            {
-                return Err("请输入 1 至 160 个字符的单行文本".into());
+            if matches!(step.op, Op::Type | Op::Baidu) {
+                let edit_area = step.op == Op::Type && text_rule == TextRule::EditArea;
+                let valid = step.text.as_deref().is_some_and(|text| {
+                    let nonempty = step.op == Op::Baidu || !text.is_empty();
+                    let forbidden = text.chars().any(|c| {
+                        let control = if edit_area {
+                            c.is_control() && !matches!(c, '\n' | '\t')
+                        } else {
+                            c.is_control()
+                        };
+                        control
+                            || matches!(
+                                c,
+                                '\u{202a}'..='\u{202e}'
+                                    | '\u{2066}'..='\u{2069}'
+                                    | '\u{2028}'
+                                    | '\u{2029}'
+                            )
+                    });
+                    nonempty
+                        && text.chars().count()
+                            <= if edit_area {
+                                AGENT_EDIT_TEXT_MAX
+                            } else {
+                                160
+                            }
+                        && !forbidden
+                });
+                if !valid {
+                    return Err(if edit_area {
+                        format!(
+                            "请输入 1 至 {AGENT_EDIT_TEXT_MAX} 个字符的编辑区文本（允许换行和制表符）"
+                        )
+                    } else {
+                        "请输入 1 至 160 个字符的单行文本".into()
+                    });
+                }
             }
         }
         Ok(Self(steps))
@@ -257,7 +328,12 @@ impl Plan {
                 Op::Assist => {
                     return Err("协作必须是计划的最后一步，其后步骤不会执行".into());
                 }
-                Op::Find | Op::Wait | Op::Press | Op::Enable | Op::Disable | Op::Type
+                Op::Find
+                | Op::Wait
+                | Op::Press
+                | Op::Enable
+                | Op::Disable
+                | Op::Type
                 | Op::Scroll => {}
                 _ => return Err("仅允许首步切换应用，随后操作窗口控件或搜索".into()),
             }
@@ -401,7 +477,12 @@ impl Plan {
             || self.0.iter().any(|s| {
                 matches!(
                     s.op,
-                    Op::Press | Op::Find | Op::Type | Op::Wait | Op::Enable | Op::Disable
+                    Op::Press
+                        | Op::Find
+                        | Op::Type
+                        | Op::Wait
+                        | Op::Enable
+                        | Op::Disable
                         | Op::Scroll
                 )
             })
@@ -467,30 +548,31 @@ impl Plan {
             if piece.is_empty() {
                 continue;
             }
-            let (verb, label, mut op) = if let Some(name) = crate::navigation::object_first_open(piece) {
-                ("打开", name, Op::Open)
-            } else {
-                [
-                    ("打开", Op::Open),
-                    ("启动", Op::Open),
-                    ("切换到", Op::Switch),
-                    ("标注", Op::Mark),
-                    ("圈出", Op::Mark),
-                    ("指给我看", Op::Mark),
-                    ("定位", Op::Find),
-                    ("找到", Op::Find),
-                    ("点击", Op::Press),
-                    ("等待", Op::Wait),
-                    ("勾选", Op::Enable),
-                    ("取消勾选", Op::Disable),
-                    ("向下滚动", Op::Scroll),
-                    ("向上滚动", Op::Scroll),
-                    ("滚动", Op::Scroll),
-                ]
-                .into_iter()
-                .find_map(|(k, op)| piece.strip_prefix(k).map(|v| (k, v, op)))
-                .ok_or("请指定打开、切换到、定位、圈出、滚动、等待、点击、勾选或取消勾选")?
-            };
+            let (verb, label, mut op) =
+                if let Some(name) = crate::navigation::object_first_open(piece) {
+                    ("打开", name, Op::Open)
+                } else {
+                    [
+                        ("打开", Op::Open),
+                        ("启动", Op::Open),
+                        ("切换到", Op::Switch),
+                        ("标注", Op::Mark),
+                        ("圈出", Op::Mark),
+                        ("指给我看", Op::Mark),
+                        ("定位", Op::Find),
+                        ("找到", Op::Find),
+                        ("点击", Op::Press),
+                        ("等待", Op::Wait),
+                        ("勾选", Op::Enable),
+                        ("取消勾选", Op::Disable),
+                        ("向下滚动", Op::Scroll),
+                        ("向上滚动", Op::Scroll),
+                        ("滚动", Op::Scroll),
+                    ]
+                    .into_iter()
+                    .find_map(|(k, op)| piece.strip_prefix(k).map(|v| (k, v, op)))
+                    .ok_or("请指定打开、切换到、定位、圈出、滚动、等待、点击、勾选或取消勾选")?
+                };
             let name = label.trim().trim_end_matches(['。', '！', '!']).trim_end();
             let label = if matches!(op, Op::Open | Op::Switch) {
                 let app = crate::navigation::app_label(name);
@@ -543,15 +625,103 @@ impl Plan {
 // Only a fully settled prefix may be omitted from a resumed plan.
 const CLOSED: usize = 1 << 9;
 const IN_FLIGHT: usize = 1 << 8;
+const FINISHED_INTENT: usize = 1 << (usize::BITS - 1);
+#[derive(Default)]
+struct CancelState {
+    state: AtomicUsize,
+    revision: Arc<AtomicUsize>,
+    scope: Option<(Arc<CancelState>, usize)>,
+    // Set only at the native boundary that actually writes an AX attribute or
+    // posts an input event. This is intentionally separate from IN_FLIGHT:
+    // reserving a plan happens before target/permission checks and must not be
+    // reported as a committed desktop mutation.
+    dispatched: std::sync::atomic::AtomicBool,
+}
 #[derive(Default, Clone)]
-pub struct Cancel(Arc<AtomicUsize>);
+pub struct Cancel(Arc<CancelState>);
 impl Cancel {
     pub fn stop(&self) {
-        self.0.fetch_or(CLOSED, Ordering::AcqRel);
+        self.0.state.fetch_or(CLOSED, Ordering::AcqRel);
+    }
+    // A task stays alive across corrections. Each planning round and its
+    // tools share one snapshot; an older snapshot can never become current.
+    pub fn revise(&self) -> bool {
+        self.0
+            .revision
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                (value & FINISHED_INTENT == 0).then(|| value + 1)
+            })
+            .is_ok()
+    }
+    pub fn scoped(&self) -> Self {
+        let (root, expected) = self.0.scope.as_ref().map_or_else(
+            || (self.0.clone(), self.0.revision.load(Ordering::Acquire)),
+            |(root, expected)| (root.clone(), *expected),
+        );
+        Self(Arc::new(CancelState {
+            state: AtomicUsize::default(),
+            revision: self.0.revision.clone(),
+            scope: Some((root, expected)),
+            dispatched: std::sync::atomic::AtomicBool::default(),
+        }))
+    }
+    // A tool may use a different Cancel handle (for example a scope created
+    // before dispatch) than the caller that inspects the result. Keep the
+    // report at the root so both observe the same sticky mutation fact.
+    fn dispatch_state(&self) -> &CancelState {
+        self.0
+            .scope
+            .as_ref()
+            .map_or(&self.0, |(root, _)| root.as_ref())
+    }
+    pub fn reset_dispatch_report(&self) {
+        let root = self.dispatch_state();
+        root.dispatched.store(false, Ordering::Release);
+        self.0.dispatched.store(false, Ordering::Release);
+    }
+    pub fn mark_dispatched(&self) {
+        let root = self.dispatch_state();
+        root.dispatched.store(true, Ordering::Release);
+        self.0.dispatched.store(true, Ordering::Release);
+    }
+    pub fn was_dispatched(&self) -> bool {
+        self.dispatch_state().dispatched.load(Ordering::Acquire)
+            || self.0.dispatched.load(Ordering::Acquire)
+    }
+    pub fn superseded(&self) -> bool {
+        self.0.scope.as_ref().is_some_and(|(_, epoch)| {
+            self.0.revision.load(Ordering::Acquire) & !FINISHED_INTENT != *epoch
+        })
+    }
+    // Linearize completing an agent request with publishing a correction.
+    // A correction arriving after this claim is routed as a new turn by UI.
+    pub fn try_finish(&self) -> bool {
+        let Some((_, epoch)) = self.0.scope.as_ref() else {
+            return false;
+        };
+        self.check().is_ok()
+            && self
+                .0
+                .revision
+                .compare_exchange(
+                    *epoch,
+                    *epoch | FINISHED_INTENT,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
     }
     pub fn check(&self) -> Result<(), String> {
-        if self.0.load(Ordering::Acquire) & CLOSED != 0 {
+        if self.0.state.load(Ordering::Acquire) & CLOSED != 0
+            || self
+                .0
+                .scope
+                .as_ref()
+                .is_some_and(|(root, _)| root.state.load(Ordering::Acquire) & CLOSED != 0)
+        {
             Err("已取消".into())
+        } else if self.superseded() {
+            Err("意图已更新".into())
         } else {
             Ok(())
         }
@@ -559,27 +729,33 @@ impl Cancel {
     // Sequential agent tools each run a new zero-based plan. Never clear a
     // concurrent stop or reuse a reservation with an uncertain outcome.
     pub fn begin_tool_plan(&self) -> Result<(), String> {
+        self.check()?;
         self.0
+            .state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
                 (v & (CLOSED | IN_FLIGHT) == 0).then_some(0)
             })
             .map(|_| ())
             .map_err(|v| {
                 if v & CLOSED != 0 {
-                    "已取消".into()
+                    "已取消".to_owned()
                 } else {
-                    "上次操作结果待核对，已停止".into()
+                    "上次操作结果待核对，已停止".to_owned()
                 }
-            })
+            })?;
+        self.reset_dispatch_report();
+        Ok(())
     }
     fn change(&self, from: usize, to: usize) -> Result<(), String> {
+        self.check()?;
         self.0
+            .state
             .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
             .map(|_| ())
             .map_err(|_| "动作已失效".into())
     }
     pub fn interrupt(&self, plan: &Plan) -> Result<Option<Plan>, String> {
-        let prior = self.0.fetch_or(CLOSED, Ordering::AcqRel);
+        let prior = self.0.state.fetch_or(CLOSED, Ordering::AcqRel);
         if plan.pilot() || plan.last().op == Op::Shortcut {
             return Err("已让出控制，已提交的操作不会重放。请说明下一步".into());
         }
@@ -595,11 +771,22 @@ impl Cancel {
 #[derive(Clone, Copy, Debug)]
 pub struct Bounds(pub f64, pub f64, pub f64, pub f64);
 pub enum Notice {
+    Usage(crate::model::Usage),
     Progress(String),
     Located(Bounds, String),
     Confirm(Bounds, String, Sender<()>, Instant),
     Verified(String),
 }
+
+// Waiting must distinguish a proven absence from an incomplete observation.
+// A sparse AX response, a focused-app mismatch, or an observation that has
+// not settled cannot prove that a control does not exist.
+pub enum WaitProbe<T> {
+    Found(T, Bounds),
+    AbsentSettled,
+    AbsentProvisional,
+}
+
 pub trait Desktop {
     type Target;
     fn switch(&mut self, _name: &str, _launch: bool, _cancel: &Cancel) -> Result<(), String> {
@@ -622,6 +809,23 @@ pub trait Desktop {
         step: &Step,
         cancel: &Cancel,
     ) -> Result<Option<(Self::Target, Bounds)>, String>;
+    fn wait_probe(
+        &mut self,
+        step: &Step,
+        cancel: &Cancel,
+    ) -> Result<WaitProbe<Self::Target>, String> {
+        match self.find(step, cancel)? {
+            Some((target, bounds)) => Ok(WaitProbe::Found(target, bounds)),
+            None if self.absence_settled(step, cancel)? => Ok(WaitProbe::AbsentSettled),
+            None => Ok(WaitProbe::AbsentProvisional),
+        }
+    }
+    // Some target types can prove that a complete, settled observation no
+    // longer contains the requested control. The default stays conservative
+    // so mocks and lifecycle-only targets keep the ordinary wait behavior.
+    fn absence_settled(&mut self, _step: &Step, _cancel: &Cancel) -> Result<bool, String> {
+        Ok(false)
+    }
     fn checked(&self, target: &Self::Target) -> Option<bool>;
     fn press(&mut self, step: &Step, target: Self::Target, cancel: &Cancel) -> Result<(), String>;
     fn fill(
@@ -660,23 +864,41 @@ fn observe<D: Desktop>(
     verify: bool,
 ) -> Result<(D::Target, Bounds), String> {
     let start = Instant::now();
+    let mut unconfirmed_absence = false;
     loop {
         cancel.check()?;
-        let observation = desktop.find(step, cancel)?;
+        let observation = desktop.wait_probe(step, cancel)?;
         cancel.check()?;
-        if let Some((target, frame)) = observation
-            && (!verify || desktop.checked(&target) == step.wanted())
-        {
-            return Ok((target, frame));
+        match observation {
+            WaitProbe::Found(target, frame) if !verify || desktop.checked(&target) == step.wanted() => {
+                return Ok((target, frame));
+            }
+            WaitProbe::AbsentSettled => {
+                return Err(format!(
+                    "找不到「{}」，已确认当前窗口稳定且没有该目标",
+                    step.label
+                ));
+            }
+            WaitProbe::AbsentProvisional => {
+                unconfirmed_absence = true;
+            }
+            WaitProbe::Found(..) => {}
         }
         if start.elapsed() >= timeout {
             return Err(if verify {
                 "未能核实变更，已停止，不会重复点击".into()
+            } else if unconfirmed_absence {
+                format!(
+                    "[BLOCKED_OBSERVATION_INCOMPLETE] 观察不完整，暂时无法确认「{}」是否存在；未把稀疏或未稳定观察当作目标不存在",
+                    step.label
+                )
             } else {
                 format!("找不到「{}」，已停止", step.label)
             });
         }
+        cancel.check()?;
         std::thread::sleep(Duration::from_millis(65));
+        cancel.check()?;
     }
 }
 pub fn run<D: Desktop>(
@@ -687,6 +909,9 @@ pub fn run<D: Desktop>(
 ) -> Result<String, String> {
     let total = plan.0.len();
     let mut presses = 0;
+    let mut submitted = 0usize;
+    let mut verified_steps = 0usize;
+    let mut filled = None;
     for (i, step) in plan.0.iter().enumerate() {
         cancel.check()?;
         let started = Instant::now();
@@ -699,7 +924,13 @@ pub fn run<D: Desktop>(
                 cancel.change(i, i | IN_FLIGHT)?;
                 let result = desktop.resource(step, cancel)?;
                 cancel.change(i | IN_FLIGHT, i + 1)?;
-                tell(Notice::Verified(result.clone()));
+                if step.op == Op::Document {
+                    verified_steps += 1;
+                    tell(Notice::Verified(result.clone()));
+                } else {
+                    submitted += 1;
+                    tell(Notice::Progress(result.clone()));
+                }
                 if total == 1 {
                     return Ok(result);
                 }
@@ -710,7 +941,7 @@ pub fn run<D: Desktop>(
                 let query = step.text.as_deref().expect("validated Baidu request");
                 desktop.baidu(&step.label, query, cancel)?;
                 cancel.change(i | IN_FLIGHT, i + 1)?;
-                tell(Notice::Verified("浏览器已接收百度页面请求".into()));
+                tell(Notice::Progress("浏览器已接收百度页面请求".into()));
                 return Ok(if query.is_empty() {
                     "已向浏览器发送百度首页请求 · 可以继续说「百度搜索」和关键词".into()
                 } else {
@@ -725,14 +956,16 @@ pub fn run<D: Desktop>(
                     .map_err(|_| "滚动行数无效".to_string())?;
                 desktop.scroll(lines, cancel)?;
                 cancel.change(i | IN_FLIGHT, i + 1)?;
-                tell(Notice::Verified(format!("{caption} · 已完成")));
+                submitted += 1;
+                tell(Notice::Progress(format!("{caption} · 已提交滚动")));
                 continue;
             }
             Op::Switch | Op::Open => {
                 cancel.change(i, i | IN_FLIGHT)?;
                 desktop.switch(&step.label, step.op == Op::Open, cancel)?;
                 cancel.change(i | IN_FLIGHT, i + 1)?;
-                tell(Notice::Verified(format!("{caption} · 已核实前台应用")));
+                submitted += 1;
+                tell(Notice::Progress(format!("{caption} · 已切换前台应用")));
                 continue;
             }
             Op::Mark => {
@@ -753,12 +986,14 @@ pub fn run<D: Desktop>(
         let (target, frame) = observe(desktop, step, cancel, timeout, false)?;
         if !step.modifies() {
             cancel.change(i, i + 1)?;
+            verified_steps += 1;
             tell(Notice::Located(frame, caption));
             continue;
         }
         if let Some(wanted) = step.wanted() {
             if desktop.checked(&target) == Some(wanted) {
                 cancel.change(i, i + 1)?;
+                verified_steps += 1;
                 tell(Notice::Verified(format!("{caption} · 已是目标状态")));
                 continue;
             }
@@ -782,6 +1017,8 @@ pub fn run<D: Desktop>(
             desktop.fill(step, text, target, cancel)?;
             let filled_ms = approved.elapsed().as_millis();
             cancel.change(i | IN_FLIGHT, i + 1)?;
+            verified_steps += 1;
+            filled = Some((step.label.clone(), text.chars().count()));
             tell(Notice::Verified(format!(
                 "{caption} · 已读回字段 · 定位 {observed_ms} ms · 执行 {filled_ms} ms · 确认后核验 {} ms",
                 approved.elapsed().as_millis() - filled_ms
@@ -792,6 +1029,7 @@ pub fn run<D: Desktop>(
             match observe(desktop, step, cancel, Duration::from_secs(2), true) {
                 Ok(_) => {
                     cancel.change(i | IN_FLIGHT, i + 1)?;
+                    verified_steps += 1;
                     tell(Notice::Verified(format!("{caption} · 状态已核实")));
                 }
                 Err(e) => {
@@ -802,7 +1040,8 @@ pub fn run<D: Desktop>(
                     // post-write lookup can never confirm it. The action was
                     // committed once — report honestly instead of looping.
                     cancel.change(i | IN_FLIGHT, i + 1)?;
-                    tell(Notice::Verified(format!(
+                    submitted += 1;
+                    tell(Notice::Progress(format!(
                         "{caption} · 已提交（应用未暴露复选框状态，无法核实）"
                     )));
                 }
@@ -813,14 +1052,36 @@ pub fn run<D: Desktop>(
             let press_ms = pressed.elapsed().as_millis();
             cancel.change(i | IN_FLIGHT, i + 1)?;
             presses += 1;
-            tell(Notice::Verified(format!(
+            submitted += 1;
+            tell(Notice::Progress(format!(
                 "{caption} · 已提交按键 · 定位 {observed_ms} ms · 执行 {press_ms} ms"
             )));
         }
     }
     cancel.check()?;
-    Ok(if presses > 0 {
-        format!("已处理 {total} 步 · {presses} 次按钮操作仅确认提交")
+    Ok(if let Some((label, chars)) = filled {
+        if total == 1 {
+            format!(
+                "已向「{label}」写入并精确读回 {chars} 字，AXValue 与预期完整一致；无需再次 ui_inspect 或 screen_read。"
+            )
+        } else if submitted > 0 {
+            format!(
+                "已处理 {total} 步 · {verified_steps} 步已核实 · {submitted} 步仅确认提交，结果尚未独立核验；已向「{label}」写入并精确读回 {chars} 字，AXValue 与预期完整一致"
+            )
+        } else {
+            format!(
+                "已核实 {total} 步；已向「{label}」写入并精确读回 {chars} 字，AXValue 与预期完整一致；无需再次 ui_inspect 或 screen_read。"
+            )
+        }
+    } else if submitted > 0 {
+        format!(
+            "已处理 {total} 步 · {verified_steps} 步已核实 · {submitted} 步仅确认提交，结果尚未独立核验{}",
+            if presses > 0 {
+                format!(" · {presses} 次按钮操作仅确认提交")
+            } else {
+                String::new()
+            }
+        )
     } else {
         format!("已核实 {total} 步")
     })
@@ -829,6 +1090,94 @@ pub fn run<D: Desktop>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn correction_retires_old_scopes_without_cancelling_task() {
+        let task = Cancel::default();
+        let old = task.scoped();
+        let nested = old.scoped();
+        old.begin_tool_plan().unwrap();
+        old.change(0, IN_FLIGHT).unwrap();
+        task.revise();
+        assert!(old.superseded() && nested.superseded());
+        assert_eq!(old.check().unwrap_err(), "意图已更新");
+        assert!(old.change(IN_FLIGHT, 1).is_err());
+        task.check().unwrap();
+        let next = task.scoped();
+        next.begin_tool_plan().unwrap();
+        next.change(0, IN_FLIGHT).unwrap();
+        task.stop();
+        assert_eq!(next.check().unwrap_err(), "已取消");
+        assert!(task.scoped().check().is_err());
+    }
+    #[test]
+    fn completion_and_correction_have_one_winner() {
+        let cancelled = Cancel::default();
+        let old = cancelled.scoped();
+        assert!(cancelled.revise());
+        assert!(!old.try_finish());
+        assert!(cancelled.scoped().try_finish());
+        assert!(!cancelled.revise());
+        let completed = Cancel::default();
+        assert!(completed.scoped().try_finish());
+        assert!(!completed.revise());
+    }
+    #[test]
+    fn guarded_sequences_reject_unguarded_or_out_of_scope_actions() {
+        use serde_json::json;
+        for value in [
+            json!([{"op":"press","label":"A"},{"op":"press","label":"B"},{"op":"wait","label":"done"}]),
+            json!([{"op":"open","label":"Safari"},{"op":"wait","label":"done"}]),
+            json!([{"op":"wait","label":"done"},{"op":"press","label":"A"}]),
+            json!([{"op":"press","label":"A","script":"bad"},{"op":"wait","label":"done"}]),
+        ] {
+            assert!(Plan::guarded_steps(value).is_err());
+        }
+        let steps =
+            Plan::guarded_steps(json!([{"op":"press","label":"A"},{"op":"wait","label":"done"}]))
+                .unwrap();
+        assert_eq!(steps.len(), 2);
+    }
+    #[test]
+    fn guarded_sequence_stops_at_failed_postcondition_without_replaying() {
+        use serde_json::json;
+        struct Window {
+            clicks: Vec<String>,
+        }
+        impl Desktop for Window {
+            type Target = ();
+            fn find(&mut self, step: &Step, _: &Cancel) -> Result<Option<((), Bounds)>, String> {
+                if step.label == "required" {
+                    return Err("postcondition absent".into());
+                }
+                Ok(Some(((), Bounds(0., 0., 10., 10.))))
+            }
+            fn checked(&self, _: &()) -> Option<bool> {
+                None
+            }
+            fn press(&mut self, step: &Step, _: (), cancel: &Cancel) -> Result<(), String> {
+                cancel.check()?;
+                self.clicks.push(step.label.clone());
+                Ok(())
+            }
+        }
+        let steps = Plan::guarded_steps(json!([
+            {"op":"press","label":"first"},{"op":"wait","label":"required"},
+            {"op":"press","label":"second"},{"op":"wait","label":"done"}]))
+        .unwrap();
+        let mut window = Window { clicks: Vec::new() };
+        let outcome = run(
+            &mut window,
+            Plan::from_steps(steps).unwrap(),
+            &Cancel::default(),
+            |notice| {
+                if let Notice::Confirm(_, _, tx, _) = notice {
+                    tx.send(()).unwrap();
+                }
+            },
+        );
+        assert!(outcome.is_err());
+        assert_eq!(window.clicks, ["first"]);
+    }
     #[derive(Default)]
     struct Fake {
         checked: Option<bool>,
@@ -1304,6 +1653,127 @@ mod tests {
         assert_eq!((d.calls, d.presses), (2, 0))
     }
 
+    struct WaitFake {
+        probes: Vec<WaitProbe<Option<bool>>>,
+        calls: usize,
+        presses: usize,
+    }
+
+    impl Desktop for WaitFake {
+        type Target = Option<bool>;
+        fn find(&mut self, _: &Step, _: &Cancel) -> Result<Option<(Self::Target, Bounds)>, String> {
+            panic!("wait_probe must be used directly instead of find plus a second check");
+        }
+        fn wait_probe(
+            &mut self,
+            _: &Step,
+            _: &Cancel,
+        ) -> Result<WaitProbe<Self::Target>, String> {
+            self.calls += 1;
+            if self.probes.is_empty() {
+                Ok(WaitProbe::AbsentProvisional)
+            } else {
+                Ok(self.probes.remove(0))
+            }
+        }
+        fn checked(&self, target: &Self::Target) -> Option<bool> {
+            *target
+        }
+        fn press(&mut self, _: &Step, _: Self::Target, _: &Cancel) -> Result<(), String> {
+            self.presses += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn wait_probe_accepts_provisional_then_found_in_two_probes() {
+        let mut desktop = WaitFake {
+            probes: vec![
+                WaitProbe::AbsentProvisional,
+                WaitProbe::Found(None, Bounds(0., 0., 30., 20.)),
+            ],
+            calls: 0,
+            presses: 0,
+        };
+        let step = Plan::local("等待 完成").unwrap().0.remove(0);
+        let (_, frame) = observe(
+            &mut desktop,
+            &step,
+            &Cancel::default(),
+            Duration::from_millis(200),
+            false,
+        )
+        .unwrap();
+        assert_eq!(frame.0, 0.);
+        assert_eq!((desktop.calls, desktop.presses), (2, 0));
+    }
+
+    #[test]
+    fn persistent_provisional_wait_is_not_reported_as_proven_absence() {
+        let mut desktop = WaitFake {
+            probes: vec![],
+            calls: 0,
+            presses: 0,
+        };
+        let step = Plan::local("等待 完成").unwrap().0.remove(0);
+        let error = observe(
+            &mut desktop,
+            &step,
+            &Cancel::default(),
+            Duration::from_millis(20),
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(error.starts_with("[BLOCKED_OBSERVATION_INCOMPLETE]"), "{error}");
+        assert!(error.contains("观察不完整"), "{error}");
+        assert!(error.contains("未把稀疏或未稳定观察当作目标不存在"), "{error}");
+        assert!(!error.contains("已确认当前窗口稳定且没有该目标"), "{error}");
+        assert!(desktop.calls >= 1);
+    }
+
+    #[test]
+    fn settled_absence_stops_immediately_without_another_probe() {
+        let mut desktop = WaitFake {
+            probes: vec![WaitProbe::AbsentSettled],
+            calls: 0,
+            presses: 0,
+        };
+        let step = Plan::local("等待 完成").unwrap().0.remove(0);
+        let error = observe(
+            &mut desktop,
+            &step,
+            &Cancel::default(),
+            Duration::from_secs(2),
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("已确认当前窗口稳定且没有该目标"), "{error}");
+        assert_eq!((desktop.calls, desktop.presses), (1, 0));
+    }
+
+    #[test]
+    fn verify_failure_keeps_its_non_retrying_semantics() {
+        let mut desktop = WaitFake {
+            probes: vec![WaitProbe::Found(None, Bounds(0., 0., 30., 20.))],
+            calls: 0,
+            presses: 0,
+        };
+        let step = Plan::local("勾选 A").unwrap().0.remove(0);
+        let error = observe(
+            &mut desktop,
+            &step,
+            &Cancel::default(),
+            Duration::ZERO,
+            true,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error, "未能核实变更，已停止，不会重复点击");
+        assert_eq!((desktop.calls, desktop.presses), (1, 0));
+    }
+
     #[test]
     fn resume_skips_committed() {
         let c = Cancel::default();
@@ -1312,7 +1782,9 @@ mod tests {
         let mut rest = None;
         let result = run(&mut d, original.clone(), &c, |n| match n {
             Notice::Confirm(_, _, tx, _) => tx.send(()).unwrap(),
-            Notice::Verified(_) => rest = c.interrupt(&original).unwrap(),
+            Notice::Progress(text) if text.contains("已提交按键") => {
+                rest = c.interrupt(&original).unwrap()
+            }
             _ => {}
         });
         assert!(result.is_err());
@@ -1346,6 +1818,42 @@ mod tests {
         assert!(c.interrupt(&p).unwrap().is_some());
         assert!(c.change(0, IN_FLIGHT).is_err());
         assert!(c.interrupt(&p).is_err());
+    }
+
+    #[test]
+    fn dispatch_report_is_sticky_and_scoped_to_the_same_operation() {
+        let root = Cancel::default();
+        let scope = root.scoped();
+        assert!(!root.was_dispatched());
+        assert!(!scope.was_dispatched());
+
+        scope.mark_dispatched();
+        assert!(scope.was_dispatched());
+        assert!(root.was_dispatched());
+
+        // State transitions do not erase the fact that native dispatch crossed
+        // its mutation boundary.
+        scope.change(0, IN_FLIGHT).unwrap();
+        scope.change(IN_FLIGHT, 1).unwrap();
+        assert!(scope.was_dispatched());
+        assert!(root.was_dispatched());
+
+        scope.begin_tool_plan().unwrap();
+        assert!(!scope.was_dispatched());
+        assert!(!root.was_dispatched());
+
+        root.mark_dispatched();
+        assert!(scope.was_dispatched());
+        scope.begin_tool_plan().unwrap();
+        assert!(!root.was_dispatched());
+
+        // A failed new-plan reservation preserves the prior uncertain action
+        // and does not clear the dispatch report.
+        scope.mark_dispatched();
+        scope.change(0, IN_FLIGHT).unwrap();
+        assert!(scope.begin_tool_plan().is_err());
+        assert!(scope.was_dispatched());
+        assert!(root.was_dispatched());
     }
 
     #[test]
@@ -1383,7 +1891,7 @@ mod tests {
         let mut rest = None;
         assert!(
             run(&mut d, p.clone(), &c, |n| {
-                if matches!(n, Notice::Verified(_)) {
+                if matches!(n, Notice::Progress(text) if text.contains("已切换前台应用")) {
                     rest = c.interrupt(&p).unwrap()
                 }
             })
@@ -1464,13 +1972,41 @@ mod tests {
     }
 
     #[test]
+    fn agent_edit_area_allows_multiline_while_strict_plans_remain_single_line() {
+        let multiline = "第一行\n第二行\t列";
+        let step = |text: String| {
+            vec![Step {
+                op: Op::Type,
+                label: "和 Codex 一起工作".into(),
+                text: Some(text),
+            }]
+        };
+        let plan = Plan::from_agent_steps(step(multiline.into())).unwrap();
+        assert_eq!(plan.last().text.as_deref(), Some(multiline));
+        Plan::from_agent_steps(step("字".repeat(AGENT_EDIT_TEXT_MAX))).unwrap();
+        assert!(Plan::from_agent_steps(step(String::new())).is_err());
+        assert!(Plan::from_agent_steps(step("字".repeat(AGENT_EDIT_TEXT_MAX + 1))).is_err());
+        for bad in ["bad\u{0007}text", "a\u{202e}b", "a\u{2028}b", "a\u{2029}b"] {
+            assert!(Plan::from_agent_steps(step(bad.into())).is_err());
+        }
+        assert!(Plan::from_steps(step(multiline.into())).is_err());
+        assert!(Plan::from_steps(step("字".repeat(161))).is_err());
+        let guarded = Plan::guarded_steps(serde_json::json!([
+            {"op":"type","label":"搜索框","text":"第一行\n第二行"},
+            {"op":"wait","label":"结果"}
+        ]));
+        assert!(guarded.is_err());
+        assert!(Plan::local("在 搜索框 输入 第一行\n第二行").is_err());
+    }
+
+    #[test]
     fn fill_requires_confirmation_and_a_verified_result() {
         let fill = plan("定位 搜索框，然后输入 中文，测试");
         let mut desktop = Fake::default();
         assert!(run(&mut desktop, fill.clone(), &Cancel::default(), |_| {}).is_err());
         assert!(desktop.fills.is_empty());
         let mut verified = false;
-        run(
+        let receipt = run(
             &mut desktop,
             fill.clone(),
             &Cancel::default(),
@@ -1485,6 +2021,9 @@ mod tests {
         )
         .unwrap();
         assert!(verified);
+        assert!(
+            receipt.contains("精确读回") && receipt.contains("无需再次 ui_inspect 或 screen_read")
+        );
         let cancel = Cancel::default();
         desktop.fill_unverified = true;
         assert_eq!(

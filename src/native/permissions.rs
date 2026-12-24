@@ -8,8 +8,88 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 pub(super) enum Pending {
     Plan(Plan, i32),
+    Agent {
+        goal: String,
+        need_ax: bool,
+        need_video: bool,
+    },
     Video,
     Mic,
+}
+
+// Decide the minimum desktop capability needed before an agent request is
+// allowed to create a job or spend a model turn. Pure reasoning and background
+// research need no local permission.
+pub(super) fn agent_permissions(goal: &str) -> (bool, bool) {
+    let lower = goal.to_ascii_lowercase();
+    if crate::calculator::requested(goal).is_some()
+        || lower.contains("继续算")
+        || lower.contains("刚才的结果")
+        || lower.contains("上一轮的结果")
+    {
+        return (true, false);
+    }
+    let output = [
+        "桌面", "保存", "写入", "写到", "存到", "文档", "文件", "markdown", ".md",
+    ]
+    .iter()
+    .any(|word| lower.contains(word));
+    let explicit_browser = lower.contains("http://")
+        || lower.contains("https://")
+        || ["浏览器", "网页", "百度", "打开链接", "site:"]
+            .iter()
+            .any(|word| lower.contains(word));
+    if output
+        && !explicit_browser
+        && !["点击", "输入", "填写", "窗口", "输入框", "切换到"]
+            .iter()
+            .any(|word| lower.contains(word))
+    {
+        return (false, false);
+    }
+    let refusal = [
+        "不要打开浏览器",
+        "不要操作电脑",
+        "只回答",
+        "直接回答",
+        "后台查",
+        "后台搜索",
+    ]
+    .iter()
+    .any(|word| lower.contains(word));
+    if refusal {
+        return (false, false);
+    }
+    let interaction = explicit_browser
+        || [
+            "打开",
+            "搜索",
+            "查一下",
+            "点击",
+            "输入",
+            "填写",
+            "勾选",
+            "滚动",
+            "窗口",
+            "输入框",
+            "放到",
+            "放在",
+            "切换",
+            "应用",
+            "微信",
+            "消息",
+            "表格",
+            "算一下",
+        ]
+        .iter()
+        .any(|word| lower.contains(word));
+    if interaction {
+        // AX is needed to verify the target window and controls; screen frames
+        // are needed for visual observation and the screen_task fallback.
+        (true, true)
+    } else {
+        (false, false)
+    }
 }
 pub(super) struct Access {
     panel: Obj,
@@ -164,6 +244,12 @@ impl Access {
             Some(Pending::Plan(p, _)) if p.needs_video() && !flags[1] => {
                 Some("请开启录屏权限，任务已保留")
             }
+            Some(Pending::Agent { need_ax: true, .. }) if !flags[0] => {
+                Some("请开启辅助功能权限，任务已保留")
+            }
+            Some(Pending::Agent {
+                need_video: true, ..
+            }) if !flags[1] => Some("请开启录屏权限，任务已保留"),
             Some(Pending::Video) if !flags[1] => Some("请允许录屏，再开启屏幕感知"),
             Some(Pending::Mic) if !flags[2] => Some("请允许麦克风访问，再开始听写"),
             _ => None,
@@ -174,6 +260,12 @@ impl Access {
             (Some(Pending::Video), _) => "开启感知",
             (Some(Pending::Mic), _) => "开始听写",
             (Some(Pending::Plan(plan, _)), _) if plan.needs_video() => "感知并继续",
+            (
+                Some(Pending::Agent {
+                    need_video: true, ..
+                }),
+                _,
+            ) => "授权并继续",
             _ => "继续任务",
         };
         let mut hint: String = needed
@@ -408,6 +500,11 @@ impl App {
             }
             Pending::Mic => mic_status() == 3,
             Pending::Video => video::allowed(),
+            Pending::Agent {
+                need_ax,
+                need_video,
+                ..
+            } => (!need_ax || controls::ax_ready()) && (!need_video || video::allowed()),
         };
         if !ready {
             self.access.pending = Some(action);
@@ -446,6 +543,38 @@ impl App {
                 self.close_access();
                 self.handle(4)
             }
+            Pending::Agent {
+                goal,
+                need_ax: _,
+                need_video: _,
+            } => {
+                self.close_access();
+                self.start_agent_authorized(&goal);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::agent_permissions;
+
+    #[test]
+    fn agent_preflight_uses_the_minimum_capability_set() {
+        assert_eq!(agent_permissions("计算 888*199+4"), (true, false));
+        assert_eq!(agent_permissions("把刚才的结果再加 1"), (true, false));
+        assert_eq!(
+            agent_permissions("打开浏览器，搜索小傅哥编程资料，放到 Codex 输入框"),
+            (true, true)
+        );
+        assert_eq!(agent_permissions("点击搜索框并输入 小白"), (true, true));
+        assert_eq!(
+            agent_permissions("后台搜索小傅哥编程资料并整理保存到桌面 md"),
+            (false, false)
+        );
+        assert_eq!(
+            agent_permissions("只回答 1+1 等于几，不要操作电脑"),
+            (false, false)
+        );
     }
 }

@@ -114,6 +114,22 @@ impl Session {
         }
         lines.join("\n")
     }
+    // Ordinary completed user/assistant turns are sent as real chat messages.
+    // Durable corrections and open items stay in recent_notes() instead.
+    pub fn recent_turns(&self, count: usize) -> Vec<(String, String)> {
+        let skip = self.history.len().saturating_sub(count);
+        self.history.iter().skip(skip).cloned().collect()
+    }
+    pub fn recent_notes(&self) -> String {
+        if self.notes.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "重要记录（近期改口与未决事项，优先遵守）：{}",
+                self.notes.iter().cloned().collect::<Vec<_>>().join("；")
+            )
+        }
+    }
     pub fn reset(&mut self) {
         self.interrupt();
         self.history.clear();
@@ -169,6 +185,28 @@ mod tests {
         s.remember("打开浏览器搜索今天的天气", "[桌面任务] 已搜索");
         assert_eq!(s.begin("继续".into()).1.len(), 2);
         assert!(s.recent(1).contains("今天的天气"));
+    }
+    #[test]
+    fn real_history_and_durable_notes_stay_separate() {
+        let mut s = Session::default();
+        s.remember("请打开网页并读取识别码", "[桌面任务] 结果：BLUE 42");
+        let (id, _) = s.begin("刚才的识别码是什么？".into());
+        assert!(s.finish(id, "BLUE 42"));
+        s.note_correction("打开浏览器", "等等，改成打开计算器");
+
+        assert_eq!(
+            s.recent_turns(6),
+            vec![
+                (
+                    "请打开网页并读取识别码".into(),
+                    "[桌面任务] 结果：BLUE 42".into()
+                ),
+                ("刚才的识别码是什么？".into(), "BLUE 42".into()),
+            ]
+        );
+        let notes = s.recent_notes();
+        assert!(notes.contains("改成打开计算器"));
+        assert!(!notes.contains("BLUE 42"));
     }
     #[test]
     fn queue_runs_in_order_and_clears() {

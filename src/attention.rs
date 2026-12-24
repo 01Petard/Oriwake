@@ -56,7 +56,7 @@ pub struct Attention {
 }
 impl Attention {
     pub fn open(&mut self, now: Duration) {
-        self.until = Some(now + Duration::from_secs(20));
+        self.until = Some(now + Duration::from_secs(180));
         self.admitted = false;
         self.rejected = false;
     }
@@ -158,7 +158,7 @@ mod tests {
             Speech::Text("北京".into())
         );
         assert_eq!(
-            gate.hear("打开电视", Duration::from_secs(23), false, true),
+            gate.hear("打开电视", Duration::from_secs(183), false, true),
             Speech::Ignore
         );
         gate.reset();
@@ -183,20 +183,33 @@ mod tests {
         assert!(invocation("Waline 网站").is_none());
     }
     #[test]
+    fn follow_up_after_long_answer_does_not_require_wake_word() {
+        let mut gate = Attention::default();
+        gate.open(Duration::ZERO);
+        assert_eq!(
+            gate.hear("再详细一点", Duration::from_secs(90), false, true),
+            Speech::Text("再详细一点".into())
+        );
+        assert_eq!(
+            gate.hear("有哪些例子", Duration::from_secs(140), false, true),
+            Speech::Text("有哪些例子".into())
+        );
+    }
+    #[test]
     fn expired_or_noise_input_does_not_extend_the_window() {
         let mut gate = Attention::default();
         gate.open(Duration::ZERO);
         assert_eq!(
-            gate.hear("嗯", Duration::from_secs(19), false, true),
+            gate.hear("嗯", Duration::from_secs(179), false, true),
             Speech::Ignore
         );
         assert_eq!(
-            gate.hear("为什么这样", Duration::from_secs(21), false, true),
+            gate.hear("为什么这样", Duration::from_secs(181), false, true),
             Speech::Ignore
         );
-        gate.open(Duration::from_secs(22));
+        gate.open(Duration::from_secs(182));
         assert_eq!(
-            gate.hear("为什么这样", Duration::from_secs(23), false, true),
+            gate.hear("为什么这样", Duration::from_secs(183), false, true),
             Speech::Text("为什么这样".into())
         );
     }

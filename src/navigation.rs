@@ -511,7 +511,12 @@ pub fn app_query(name: &str) -> Option<String> {
         "微软excel" | "微软表格" => Some("excel".into()),
         "微软word" => Some("word".into()),
         "微软powerpoint" | "ppt" => Some("powerpoint".into()),
-        "计算器" => Some("calculator".into()),
+        "计算器" | "calculator" => Some("com.apple.calculator".into()),
+        // On macOS the official Codex desktop app is shipped inside
+        // ChatGPT.app. Its bundle identifier is the stable identity; the
+        // visible display name is only an implementation detail.
+        "codex" | "codexapp" | "codex桌面版" | "codex应用" | "chatgpt" | "chatgptapp"
+        | "com.openai.codex" => Some("com.openai.codex".into()),
         "备忘录" => Some("notes".into()),
         "日历" => Some("calendar".into()),
         "系统设置" => Some("systemsettings".into()),
@@ -537,6 +542,7 @@ pub(crate) fn known_bundle(query: &str) -> bool {
         query,
         "com.google.chrome"
             | "com.apple.safari"
+            | "com.apple.calculator"
             | "com.apple.finder"
             | "com.apple.textedit"
             | "com.apple.preview"
@@ -545,6 +551,7 @@ pub(crate) fn known_bundle(query: &str) -> bool {
             | "com.apple.terminal"
             | "com.microsoft.vscode"
             | "com.jetbrains.webstorm"
+            | "com.openai.codex"
     )
 }
 
@@ -614,7 +621,7 @@ pub(crate) fn select_app<T>(mut matches: Vec<(AppRank, T)>) -> Result<Option<T>,
         return Ok(None);
     };
     if matches.last().is_some_and(|(other, _)| *other == rank) {
-        return Err("多个应用符合这个名称，请补充应用名以区分");
+        return Err("[BLOCKED_APP_AMBIGUOUS] 多个应用符合这个名称，请补充应用名以区分");
     }
     Ok(Some(target))
 }
@@ -629,18 +636,12 @@ mod tests {
             named_input("在备注输入框中输入 WALI-FOCUS-2026"),
             Some(("备注", " WALI-FOCUS-2026"))
         );
-        assert_eq!(
-            named_input("在备注输入框输入WALI"),
-            Some(("备注", "WALI"))
-        );
+        assert_eq!(named_input("在备注输入框输入WALI"), Some(("备注", "WALI")));
         assert_eq!(
             named_input("在 搜索框 输入 你好"),
             Some(("搜索框", " 你好"))
         );
-        assert_eq!(
-            named_input("在搜索框中输入你好"),
-            Some(("搜索框", "你好"))
-        );
+        assert_eq!(named_input("在搜索框中输入你好"), Some(("搜索框", "你好")));
         // 输入法 inside the text stays data.
         assert_eq!(
             named_input("在搜索框输入苹果输入法很好用"),
@@ -674,6 +675,9 @@ mod tests {
             Some("com.microsoft.vscode")
         );
         assert_eq!(app_query("终端").as_deref(), Some("com.apple.terminal"));
+        assert_eq!(app_query("Codex").as_deref(), Some("com.openai.codex"));
+        assert_eq!(app_query("ChatGPT").as_deref(), Some("com.openai.codex"));
+        assert!(rank_app("com.openai.codex", "com.openai.codex", &[]).is_some());
     }
 
     #[test]

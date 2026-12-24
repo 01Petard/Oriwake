@@ -112,8 +112,7 @@ fn clean(s: &str) -> &str {
 
 /// 允许显式指定扩展名的纯文本家族（代码/文档），白名单外一律落成 txt。
 pub(crate) const TEXT_EXTS: &[&str] = &[
-    "txt", "md", "markdown", "py", "js", "ts", "html", "css", "json", "sh", "sql", "yml",
-    "yaml",
+    "txt", "md", "markdown", "py", "js", "ts", "html", "css", "json", "sh", "sql", "yml", "yaml",
 ];
 fn normalize_ext(ext: &str) -> Option<&'static str> {
     let low = ext.trim_start_matches('.').to_ascii_lowercase();
@@ -183,22 +182,21 @@ impl Draft {
                     && !t.contains('/')
             })
             .map(|t| clean(t).to_string());
-        let title = explicit
-            .unwrap_or_else(|| {
-                ["命名为", "名字叫", "名为", "叫做", "叫"]
-                    .iter()
-                    .find_map(|k| head.split_once(k))
-                    .map(|(_, s)| {
-                        let s = s.split(['：', ':']).next().unwrap_or(s);
-                        let s = s
-                            .strip_suffix("的文本文件")
-                            .or_else(|| s.strip_suffix("的文件"))
-                            .or_else(|| s.strip_suffix("的文档"))
-                            .unwrap_or(s);
-                        clean(s).to_string()
-                    })
-                    .unwrap_or_else(|| "WaLi 随笔".to_string())
-            });
+        let title = explicit.unwrap_or_else(|| {
+            ["命名为", "名字叫", "名为", "叫做", "叫"]
+                .iter()
+                .find_map(|k| head.split_once(k))
+                .map(|(_, s)| {
+                    let s = s.split(['：', ':']).next().unwrap_or(s);
+                    let s = s
+                        .strip_suffix("的文本文件")
+                        .or_else(|| s.strip_suffix("的文件"))
+                        .or_else(|| s.strip_suffix("的文档"))
+                        .unwrap_or(s);
+                    clean(s).to_string()
+                })
+                .unwrap_or_else(|| "WaLi 随笔".to_string())
+        });
         let body = [
             "内容为",
             "内容是",
@@ -377,17 +375,24 @@ mod tests {
     }
     #[test]
     fn explicit_md_filename_is_honoured() {
-        let draft = Draft::literal("在桌面新建一个 Markdown 文件 wali-测试笔记.md，内容：第一行今天测试了计算器").unwrap();
+        let draft = Draft::literal(
+            "在桌面新建一个 Markdown 文件 wali-测试笔记.md，内容：第一行今天测试了计算器",
+        )
+        .unwrap();
         assert_eq!(draft.title, "wali-测试笔记.md");
         let draft = draft.validate().unwrap();
         assert_eq!(draft.title, "wali-测试笔记");
         assert_eq!(draft.ext, "md");
         let plan = crate::task::Plan::document(draft).unwrap();
-        assert_eq!(plan.summary(), "在桌面新建「wali-测试笔记.md」并用文本编辑打开");
+        assert_eq!(
+            plan.summary(),
+            "在桌面新建「wali-测试笔记.md」并用文本编辑打开"
+        );
     }
     #[test]
     fn code_file_extension_and_payload() {
-        let draft = Draft::literal("在桌面创建 hello.py 文件，写入代码：print(\"hello wali\")").unwrap();
+        let draft =
+            Draft::literal("在桌面创建 hello.py 文件，写入代码：print(\"hello wali\")").unwrap();
         assert_eq!(draft.title, "hello.py");
         let draft = draft.validate().unwrap();
         assert_eq!(draft.ext, "py");

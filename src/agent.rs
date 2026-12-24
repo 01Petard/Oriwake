@@ -33,8 +33,6 @@ pub fn wants_action(goal: &str) -> bool {
             "翻译",
             "代码",
             "举例",
-            "输入",
-            "填写",
             "不能",
             "不需要",
         ]
@@ -72,7 +70,11 @@ pub fn wants_action(goal: &str) -> bool {
     if messaging {
         return true;
     }
+    let action_lead = ["打开", "启动", "搜索", "搜一下", "搜下", "查询", "查一下"]
+        .iter()
+        .any(|p| s.starts_with(p));
     let request = search_clause
+        || action_lead
         || [
             "请",
             "麻烦",
@@ -109,6 +111,12 @@ pub fn wants_action(goal: &str) -> bool {
             "勾选",
             "上网",
             "浏览器",
+            "放到",
+            "放在",
+            "输入框",
+            "写入",
+            "填写",
+            "输入",
         ]
         .iter()
         .any(|word| s.contains(word))
@@ -185,6 +193,8 @@ mod tests {
             "回复小白：好的",
             "搜索 smart 车系，打开 excel 汇总成图表数据。",
             "搜一下新能源销量，然后打开 Excel 整理成图表",
+            "打开浏览器，搜索小傅哥，编程资料，之后放到 codex 输入框里。",
+            "帮我把刚才搜到的资料放到 Codex 输入框。",
         ] {
             assert!(wants_action(s), "{s}");
         }
@@ -200,6 +210,7 @@ mod tests {
             "这个消息是什么意思",
             "搜索 smart 车系销量",
             "搜索一下今天的天气",
+            "请解释如何输入到输入框",
         ] {
             assert!(!wants_action(s), "{s}");
         }
