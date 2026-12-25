@@ -344,12 +344,7 @@ fn frame_scroll_step(
         lines.unsigned_abs()
     );
     notify(Notice::Confirm(
-        Bounds(
-            at.x - 12.,
-            size.height - at.y - 12.,
-            24.,
-            24.,
-        ),
+        Bounds(at.x - 12., size.height - at.y - 12., 24., 24.),
         caption,
         tx,
         deadline,
@@ -368,10 +363,7 @@ fn frame_scroll_step(
         mouse_session(5, at, cancel, pid, false)?;
     }
     let (_, at_after) = verify(expected)?;
-    if at_after != at
-        || !unsafe { frontmost(pid) }
-        || unsafe { visible_owner(at) } != Some(pid)
-    {
+    if at_after != at || !unsafe { frontmost(pid) } || unsafe { visible_owner(at) } != Some(pid) {
         return Err("滚动目标在提交前变化，未提交滚轮事件".into());
     }
     let now = unsafe { resolved_target(pid)? };
@@ -631,7 +623,8 @@ pub(in crate::native) fn calculate(
 
 pub(super) unsafe fn target(pid: i32) -> Result<(Owned, Owned), String> {
     let app = validated_app(pid)?;
-    let win = current_window(app.0)?.ok_or("[BLOCKED_WINDOW_NOT_READY] 目标应用没有可操作的窗口")?;
+    let win =
+        current_window(app.0)?.ok_or("[BLOCKED_WINDOW_NOT_READY] 目标应用没有可操作的窗口")?;
     if let Some(field) = attr(app.0, "AXFocusedUIElement")
         && (string(field.0, "AXSubrole") == "AXSecureTextField"
             || boolean(field.0, "AXProtectedContent") == Some(true))
@@ -718,7 +711,13 @@ pub(in crate::native) struct CgWindow {
     frame: NSRect,
 }
 
-fn strict_cg_window(pid_i32: i32, layer: isize, alpha: f64, id: i64, frame: NSRect) -> Option<CgWindow> {
+fn strict_cg_window(
+    pid_i32: i32,
+    layer: isize,
+    alpha: f64,
+    id: i64,
+    frame: NSRect,
+) -> Option<CgWindow> {
     let valid_frame = frame.origin.x.is_finite()
         && frame.origin.y.is_finite()
         && frame.size.width.is_finite()
@@ -836,8 +835,14 @@ pub(in crate::native) struct TargetIdentity {
 
 impl TargetIdentity {
     fn matches(&self, pid: i32, current: &ResolvedWindow) -> bool {
-        target_identity_parts_match(self.pid, self.cg, self.frame, pid, current.cg, current.frame)
-            && unsafe { same_element(self.ax_window.as_ref(), current.ax_window.as_ref()) }
+        target_identity_parts_match(
+            self.pid,
+            self.cg,
+            self.frame,
+            pid,
+            current.cg,
+            current.frame,
+        ) && unsafe { same_element(self.ax_window.as_ref(), current.ax_window.as_ref()) }
     }
 }
 
@@ -872,8 +877,7 @@ impl ResolvedWindow {
 unsafe fn resolved_target(pid: i32) -> Result<ResolvedWindow, String> {
     let app = validated_app(pid)?;
     let ax_window = current_window(app.0)?;
-    let cg = cg_window(pid)
-        .ok_or("[BLOCKED_WINDOW_NOT_READY] 目标应用没有已核实的可见普通窗口")?;
+    let cg = cg_window(pid).ok_or("[BLOCKED_WINDOW_NOT_READY] 目标应用没有已核实的可见普通窗口")?;
     let frame = ax_window
         .as_ref()
         .and_then(|window| frame_of(window.0))
@@ -946,11 +950,23 @@ unsafe fn visible_owner(at: NSPoint) -> Option<i32> {
         }
         let owner: isize = msg_send![owner, integerValue];
         let layer: Obj = msg_send![item, objectForKey:kCGWindowLayer];
-        let layer: isize = if layer.is_null() { 0 } else { msg_send![layer, integerValue] };
+        let layer: isize = if layer.is_null() {
+            0
+        } else {
+            msg_send![layer, integerValue]
+        };
         let alpha: Obj = msg_send![item, objectForKey:kCGWindowAlpha];
-        let alpha: f64 = if alpha.is_null() { 0. } else { msg_send![alpha, doubleValue] };
+        let alpha: f64 = if alpha.is_null() {
+            0.
+        } else {
+            msg_send![alpha, doubleValue]
+        };
         let id: Obj = msg_send![item, objectForKey:kCGWindowNumber];
-        let id: i64 = if id.is_null() { 0 } else { msg_send![id, longLongValue] };
+        let id: i64 = if id.is_null() {
+            0
+        } else {
+            msg_send![id, longLongValue]
+        };
         let bounds: Obj = msg_send![item, objectForKey:kCGWindowBounds];
         if bounds.is_null() {
             continue;
@@ -958,7 +974,11 @@ unsafe fn visible_owner(at: NSPoint) -> Option<i32> {
         let edge = |key: &str| -> f64 {
             let k = ns(key);
             let value: Obj = msg_send![bounds, objectForKey:Retained::as_ptr(&k)];
-            if value.is_null() { 0. } else { msg_send![value, doubleValue] }
+            if value.is_null() {
+                0.
+            } else {
+                msg_send![value, doubleValue]
+            }
         };
         let frame = NSRect::new(
             NSPoint::new(edge("X"), edge("Y")),
@@ -1198,11 +1218,125 @@ unsafe fn mouse(
     post(pid, ev, 0, cancel)?;
     Ok(())
 }
+
+struct TypeTarget {
+    window: Option<Owned>,
+    window_frame: NSRect,
+    node: Owned,
+    before: String,
+    role: String,
+    enabled: Option<bool>,
+    frame: NSRect,
+    direct_write: bool,
+    protected: bool,
+    identity: Option<controls::DraftFieldIdentity>,
+    owned_identity: Option<controls::DraftFieldIdentity>,
+    plan: controls::WritePlan,
+}
+
+fn allowed_write_plan(plan: controls::WritePlan) -> bool {
+    matches!(
+        plan,
+        controls::WritePlan::NoOp
+            | controls::WritePlan::DirectWrite
+            | controls::WritePlan::ReadonlyPaste
+            | controls::WritePlan::ReplaceOwnedDirect
+            | controls::WritePlan::ReplaceOwnedPaste
+    )
+}
+
+/// Capture every property that must still describe the same editable field
+/// at the point a write is committed. The ownership decision is derived from
+/// the same snapshot, so a resize, focus move, node replacement, value change,
+/// or lost ledger entry cannot silently downgrade a write plan.
+unsafe fn capture_type_target(
+    pid: i32,
+    app: Obj,
+    window: Option<&Owned>,
+    window_frame: NSRect,
+    text: &str,
+    cancel: &Cancel,
+) -> Result<TypeTarget, String> {
+    cancel.check()?;
+    let front = active();
+    if front != pid && front != std::process::id() as i32 {
+        return Err("目标应用已离开前台，未提交输入".into());
+    }
+    let current_window =
+        controls::current_window(app).map_err(|_| "目标窗口无法核实，未提交输入".to_owned())?;
+    let window_ok = match window {
+        Some(expected) => {
+            current_window
+                .as_ref()
+                .is_some_and(|current| CFEqual(current.0, expected.0))
+                && frame_of(expected.0) == Some(window_frame)
+        }
+        None => current_window.is_none(),
+    };
+    if !window_ok {
+        return Err("目标窗口或窗口位置已变化，未提交输入".into());
+    }
+    let node =
+        controls::attr(app, "AXFocusedUIElement").ok_or("没有可核实的输入焦点，未提交输入")?;
+    let role = string_value(node.0, "AXRole").unwrap_or_default();
+    if !text_role(&role) {
+        return Err("当前焦点不是普通文本编辑区，未提交输入".into());
+    }
+    let frame = frame_of(node.0).ok_or("无法核对文本框位置，未提交输入")?;
+    let before = string_value(node.0, "AXValue").ok_or("无法核对文本框原值，未提交输入")?;
+    let enabled = boolean(node.0, "AXEnabled");
+    let protected = observe::protected(node.0);
+    let direct_write = controls::ax_value_directly_writable(node.0);
+    let identity = controls::draft_field_identity(pid, window, window_frame, &node, frame);
+    let owned_identity = controls::owned_identity(identity.as_ref(), &before);
+    let plan = controls::write_plan_for_owner(
+        &role,
+        enabled,
+        protected,
+        direct_write,
+        Some(&before),
+        text,
+        owned_identity.is_some(),
+    );
+    if !allowed_write_plan(plan) {
+        return Err(controls::write_plan_error(plan).into());
+    }
+    Ok(TypeTarget {
+        window: window.map(|window| Owned(CFRetain(window.0))),
+        window_frame,
+        node,
+        before,
+        role,
+        enabled,
+        frame,
+        direct_write,
+        protected,
+        identity,
+        owned_identity,
+        plan,
+    })
+}
+
+unsafe fn same_type_target(expected: &TypeTarget, current: &TypeTarget) -> bool {
+    CFEqual(expected.node.0, current.node.0)
+        && same_element(expected.window.as_ref(), current.window.as_ref())
+        && expected.window_frame == current.window_frame
+        && expected.role == current.role
+        && expected.before == current.before
+        && expected.enabled == current.enabled
+        && expected.frame == current.frame
+        && expected.direct_write == current.direct_write
+        && expected.protected == current.protected
+        && expected.identity == current.identity
+        && expected.owned_identity == current.owned_identity
+        && expected.plan == current.plan
+}
+
 unsafe fn send(
     pid: i32,
     step: &Decision,
     size: NSSize,
-    field: Option<&Owned>,
+    type_target: Option<&TypeTarget>,
     app: Obj,
     window: Option<&Owned>,
     window_frame: NSRect,
@@ -1214,46 +1348,39 @@ unsafe fn send(
         Key { key } => {
             require_event_permission()?;
             let (code, flags) = chord(key).ok_or("未支持此快捷键")?;
-            post(pid, CGEventCreateKeyboardEvent(NIL, code, true), flags, cancel)?;
-            post(pid, CGEventCreateKeyboardEvent(NIL, code, false), flags, cancel)?;
+            post(
+                pid,
+                CGEventCreateKeyboardEvent(NIL, code, true),
+                flags,
+                cancel,
+            )?;
+            post(
+                pid,
+                CGEventCreateKeyboardEvent(NIL, code, false),
+                flags,
+                cancel,
+            )?;
             Ok(false)
         }
         Type { text } => {
-            let f = field.ok_or("没有可核实的输入焦点，未提交输入")?;
-            let node = f.0;
-            cancel.check()?;
-            let node_role = string(node, "AXRole");
-            if !text_role(&node_role) {
-                return Err("当前焦点不是普通文本编辑区，未提交输入".into());
+            let baseline = type_target.ok_or("没有可核实的输入焦点，未提交输入")?;
+            let current = capture_type_target(pid, app, window, window_frame, text, cancel)?;
+            if !same_type_target(baseline, &current) {
+                return Err("输入目标、字段内容或窗口在提交前已变化，未提交输入".into());
             }
-            if !same_element(Some(f), attr(app, "AXFocusedUIElement").as_ref()) {
-                return Err("AXFocusedUIElement 与目标字段不一致，未提交输入".into());
-            }
-            let node_frame = frame_of(node).ok_or("无法核对文本框位置，未提交输入")?;
-            let before = string_value(node, "AXValue")
-                .ok_or("无法核对文本框原值，未提交输入")?;
+            let node = current.node.0;
+            let node_frame = current.frame;
+            let before = current.before.as_str();
+            let node_role = current.role.as_str();
             let key = ns("AXValue");
-            let direct_write = controls::ax_value_directly_writable(node);
-            let plan = controls::write_plan(
-                &node_role,
-                boolean(node, "AXEnabled"),
-                observe::protected(node),
-                direct_write,
-                Some(&before),
-                text,
-            );
-            if !matches!(
-                plan,
-                controls::WritePlan::NoOp
-                    | controls::WritePlan::DirectWrite
-                    | controls::WritePlan::ReadonlyPaste
-            ) {
-                return Err(controls::write_plan_error(plan).into());
-            }
-            match plan {
+            match current.plan {
                 controls::WritePlan::NoOp => return Ok(true),
-                controls::WritePlan::ReadonlyPaste => {
-                    let window = window.ok_or("没有可核实的辅助功能窗口，未提交输入")?;
+                controls::WritePlan::ReadonlyPaste | controls::WritePlan::ReplaceOwnedPaste => {
+                    let window = current
+                        .window
+                        .as_ref()
+                        .or(window)
+                        .ok_or("没有可核实的辅助功能窗口，未提交输入")?;
                     // Read-only Chromium/Electron editors accept a paste but
                     // ignore AXValue writes. Re-verify the unique target,
                     // focus it without claiming dispatch, then re-verify
@@ -1263,10 +1390,12 @@ unsafe fn send(
                         app,
                         window,
                         window_frame,
-                        f,
+                        &current.node,
                         node_frame,
-                        &node_role,
-                        &before,
+                        node_role,
+                        before,
+                        text,
+                        current.owned_identity.as_ref(),
                         cancel,
                     )?;
                     if !controls::strict_readonly_paste_target(
@@ -1276,14 +1405,16 @@ unsafe fn send(
                         window_frame,
                         &focused,
                         node_frame,
-                        &node_role,
-                        &before,
+                        node_role,
+                        before,
+                        text,
+                        current.owned_identity.as_ref(),
                         cancel,
                     )? {
                         return Err("粘贴前目标字段状态已变化，未提交输入".into());
                     }
                     replace_paste(pid, text, cancel)?;
-                    controls::verify_pasted_text(
+                    let readback = controls::verify_pasted_text(
                         pid,
                         app,
                         Some(window),
@@ -1295,9 +1426,10 @@ unsafe fn send(
                         text,
                         cancel,
                     )?;
+                    controls::record_owned_readback(pid, Some(window), window_frame, &readback);
                     return Ok(true);
                 }
-                controls::WritePlan::DirectWrite => {
+                controls::WritePlan::DirectWrite | controls::WritePlan::ReplaceOwnedDirect => {
                     cancel.mark_dispatched();
                     let result = AXUIElementSetAttributeValue(
                         node,
@@ -1313,7 +1445,8 @@ unsafe fn send(
                     // readback is delayed, partial, or the application
                     // transforms text. Accept only an exact full readback.
                     let started_at = Instant::now();
-                    let deadline = started_at + Duration::from_millis(controls::READBACK_DEADLINE_MS);
+                    let deadline =
+                        started_at + Duration::from_millis(controls::READBACK_DEADLINE_MS);
                     let mut schedule = controls::ReadbackSchedule::default();
                     let mut last_readback: Option<controls::TextReadback> = None;
                     loop {
@@ -1330,7 +1463,7 @@ unsafe fn send(
                             })
                             || frame_of(node) != Some(node_frame)
                             || !same_element(
-                                Some(f),
+                                Some(&current.node),
                                 attr(app, "AXFocusedUIElement").as_ref(),
                             );
                         let allow_extra_line_breaks = string(node, "AXRole") == "AXTextArea";
@@ -1347,8 +1480,14 @@ unsafe fn send(
                                 app,
                                 window,
                                 window_frame,
-                                f,
+                                &current.node,
                                 text,
+                            );
+                            controls::record_owned_readback(
+                                pid,
+                                current.window.as_ref(),
+                                window_frame,
+                                &readback,
                             );
                             controls::record_text_readback("success", &readback);
                             return Ok(true);
@@ -1364,17 +1503,24 @@ unsafe fn send(
                                 app,
                                 window,
                                 window_frame,
-                                f,
+                                &current.node,
                                 node,
                                 text,
                                 cancel,
                             )?;
                             schedule.finish_scan(controls::readback_elapsed_ms(started_at));
                             if readback.confirmed {
+                                controls::record_owned_readback(
+                                    pid,
+                                    current.window.as_ref(),
+                                    window_frame,
+                                    &readback,
+                                );
                                 controls::record_text_readback("success", &readback);
                                 return Ok(true);
                             }
                             let strict_now = scan == controls::ReadbackScan::PrePaste
+                                && current.plan == controls::WritePlan::DirectWrite
                                 && controls::may_paste_after_strict_scan(
                                     classified,
                                     &before,
@@ -1382,29 +1528,38 @@ unsafe fn send(
                                     &readback,
                                 );
                             if strict_now
-                                && controls::strict_paste_target(
+                                && controls::strict_direct_paste_target(
                                     pid,
                                     app,
-                                    window,
+                                    current.window.as_ref(),
                                     window_frame,
-                                    f,
+                                    &current.node,
+                                    node_frame,
+                                    &before,
+                                    text,
                                     cancel,
                                 )?
                             {
                                 controls::record_text_readback("strict", &readback);
                                 replace_paste(pid, text, cancel)?;
-                                controls::verify_pasted_text(
+                                let readback = controls::verify_pasted_text(
                                     pid,
                                     app,
-                                    window,
+                                    current.window.as_ref(),
                                     window_frame,
-                                    f,
-                                    f,
+                                    &current.node,
+                                    &current.node,
                                     node_frame,
                                     &before,
                                     text,
                                     cancel,
                                 )?;
+                                controls::record_owned_readback(
+                                    pid,
+                                    current.window.as_ref(),
+                                    window_frame,
+                                    &readback,
+                                );
                                 return Ok(true);
                             }
                             last_readback = Some(readback);
@@ -1416,13 +1571,19 @@ unsafe fn send(
                                     app,
                                     window,
                                     window_frame,
-                                    f,
+                                    &current.node,
                                     node,
                                     text,
                                     cancel,
                                 )?;
                                 schedule.finish_scan(controls::READBACK_DEADLINE_MS);
                                 if readback.confirmed {
+                                    controls::record_owned_readback(
+                                        pid,
+                                        current.window.as_ref(),
+                                        window_frame,
+                                        &readback,
+                                    );
                                     controls::record_text_readback("success", &readback);
                                     return Ok(true);
                                 }
@@ -1437,12 +1598,16 @@ unsafe fn send(
                                 )
                             });
                             if strict_readback
-                                && controls::strict_paste_target(
+                                && current.plan == controls::WritePlan::DirectWrite
+                                && controls::strict_direct_paste_target(
                                     pid,
                                     app,
-                                    window,
+                                    current.window.as_ref(),
                                     window_frame,
-                                    f,
+                                    &current.node,
+                                    node_frame,
+                                    &before,
+                                    text,
                                     cancel,
                                 )?
                             {
@@ -1450,18 +1615,24 @@ unsafe fn send(
                                     controls::record_text_readback("strict", readback);
                                 }
                                 replace_paste(pid, text, cancel)?;
-                                controls::verify_pasted_text(
+                                let readback = controls::verify_pasted_text(
                                     pid,
                                     app,
-                                    window,
+                                    current.window.as_ref(),
                                     window_frame,
-                                    f,
-                                    f,
+                                    &current.node,
+                                    &current.node,
                                     node_frame,
                                     &before,
                                     text,
                                     cancel,
                                 )?;
+                                controls::record_owned_readback(
+                                    pid,
+                                    current.window.as_ref(),
+                                    window_frame,
+                                    &readback,
+                                );
                                 return Ok(true);
                             }
                             if let Some(readback) = &last_readback {
@@ -1476,7 +1647,7 @@ unsafe fn send(
                         }
                     }
                 }
-                _ => return Err(controls::write_plan_error(plan).into()),
+                _ => return Err(controls::write_plan_error(current.plan).into()),
             }
         }
         _ => {
@@ -1541,8 +1712,18 @@ pub(super) unsafe fn replace_paste(pid: i32, text: &str, cancel: &Cancel) -> Res
     let result = (|| {
         for code in REPLACE_PASTE_KEYS {
             cancel.check()?;
-            post(pid, CGEventCreateKeyboardEvent(NIL, code, true), command, cancel)?;
-            post(pid, CGEventCreateKeyboardEvent(NIL, code, false), command, cancel)?;
+            post(
+                pid,
+                CGEventCreateKeyboardEvent(NIL, code, true),
+                command,
+                cancel,
+            )?;
+            post(
+                pid,
+                CGEventCreateKeyboardEvent(NIL, code, false),
+                command,
+                cancel,
+            )?;
             std::thread::sleep(Duration::from_millis(35));
         }
         std::thread::sleep(Duration::from_millis(220));
@@ -1723,8 +1904,7 @@ unsafe fn step(
         None
     };
     if let Some(expected) = expected_target
-        && (!expected.matches(pid, &resolved)
-            || pos.is_some() && geometry != Some(expected.frame))
+        && (!expected.matches(pid, &resolved) || pos.is_some() && geometry != Some(expected.frame))
     {
         return Err("窗口已变化，本步未执行".into());
     }
@@ -1761,31 +1941,15 @@ unsafe fn step(
         })
         .transpose()?;
     let field = attr(app, "AXFocusedUIElement");
-    let original = if let Decision::Type { text } = decision {
-        let field = field
-            .as_ref()
-            .ok_or("没有可核实的输入焦点，本步未执行")?;
-        let role = string(field.0, "AXRole");
-        let enabled = boolean(field.0, "AXEnabled");
-        let protected = observe::protected(field.0);
-        let before = string_value(field.0, "AXValue");
-        let plan = controls::write_plan(
-            &role,
-            enabled,
-            protected,
-            controls::ax_value_directly_writable(field.0),
-            before.as_deref(),
+    let type_baseline = if let Decision::Type { text } = decision {
+        Some(capture_type_target(
+            pid,
+            app,
+            resolved.ax_window.as_ref(),
+            resolved.frame,
             text,
-        );
-        if !matches!(
-            plan,
-            controls::WritePlan::NoOp
-                | controls::WritePlan::DirectWrite
-                | controls::WritePlan::ReadonlyPaste
-        ) {
-            return Err(controls::write_plan_error(plan).into());
-        }
-        Some(before.ok_or("无法核对文本框原值，本步未执行")?)
+            cancel,
+        )?)
     } else {
         None
     };
@@ -1852,35 +2016,30 @@ unsafe fn step(
             }
         }
     } else {
-        let focus = attr(now.app.0, "AXFocusedUIElement");
-        if !same_element(field.as_ref(), focus.as_ref())
-            || original.is_some()
-                && focus.as_ref().and_then(|v| string_value(v.0, "AXValue")) != original
-        {
-            return Err("输入目标已变化".into());
-        }
-        if let Decision::Type { text } = decision {
-            let focus = focus.as_ref().ok_or("输入焦点已消失，本步未提交")?;
-            let role = string(focus.0, "AXRole");
-            let value = string_value(focus.0, "AXValue");
-            let plan = controls::write_plan(
-                &role,
-                boolean(focus.0, "AXEnabled"),
-                observe::protected(focus.0),
-                controls::ax_value_directly_writable(focus.0),
-                value.as_deref(),
-                text,
-            );
-            if !matches!(
-                plan,
-                controls::WritePlan::NoOp
-                    | controls::WritePlan::DirectWrite
-                    | controls::WritePlan::ReadonlyPaste
-            ) {
-                return Err(controls::write_plan_error(plan).into());
+        if type_baseline.is_none() {
+            let focus = attr(now.app.0, "AXFocusedUIElement");
+            if !same_element(field.as_ref(), focus.as_ref()) {
+                return Err("输入目标已变化".into());
             }
         }
     }
+    let type_target = if let (Some(baseline), Decision::Type { text }) = (&type_baseline, decision)
+    {
+        let current = capture_type_target(
+            pid,
+            now.app.0,
+            now.ax_window.as_ref(),
+            now.frame,
+            text,
+            cancel,
+        )?;
+        if !same_type_target(baseline, &current) {
+            return Err("确认等待期间输入目标或字段内容已变化，未提交输入".into());
+        }
+        Some(current)
+    } else {
+        None
+    };
     verify()?;
     // Capture the pre-dispatch baseline as late as possible so confirmation
     // waits cannot make it stale before the first native event is posted.
@@ -1895,7 +2054,7 @@ unsafe fn step(
             pid,
             decision,
             size,
-            field.as_ref(),
+            type_target.as_ref(),
             now.app.0,
             now.ax_window.as_ref(),
             now.frame,
@@ -2128,7 +2287,9 @@ impl WindowRead {
         })
     }
     fn matches_window(&self, ax_window: Option<&Owned>, cg: CgWindow, frame: NSRect) -> bool {
-        self.cg == cg && self.frame == frame && unsafe { same_element(self.ax_window.as_ref(), ax_window) }
+        self.cg == cg
+            && self.frame == frame
+            && unsafe { same_element(self.ax_window.as_ref(), ax_window) }
     }
     pub(in crate::native) fn same_target(&self, other: &Self) -> bool {
         self.pid == other.pid
@@ -2397,13 +2558,7 @@ pub(in crate::native) fn read_screen(
     let resolved = unsafe { resolved_target(pid)? };
     let frame = resolved.frame;
     let (web_area, region) = match resolved.ax_window.as_ref() {
-        Some(window) => read_region(
-            &resolved.app,
-            window,
-            frame,
-            content_only,
-            cancel,
-        )?,
+        Some(window) => read_region(&resolved.app, window, frame, content_only, cancel)?,
         None => (None, frame),
     };
     let prior = prior.filter(|old| {
@@ -2691,9 +2846,9 @@ fn drive(
             // fallback baseline, never a silent permission or cancellation.
             Err(_) => None,
         };
-        let baseline_ready = baseline.as_ref().is_some_and(|view| {
-            action_baseline_ready(view.is_action_ready(), view.fingerprint())
-        });
+        let baseline_ready = baseline
+            .as_ref()
+            .is_some_and(|view| action_baseline_ready(view.is_action_ready(), view.fingerprint()));
         let expected_fingerprint = baseline.as_ref().map_or(0, |view| view.fingerprint());
         let resolved = objc2::rc::autoreleasepool(|_| unsafe { resolved_target(pid) })?;
         let expected_target = resolved.identity(pid);
@@ -2701,9 +2856,8 @@ fn drive(
             .ax_window
             .as_ref()
             .map(|window| Owned(unsafe { CFRetain(window.0) }));
-        let focus = objc2::rc::autoreleasepool(|_| unsafe {
-            attr(resolved.app.0, "AXFocusedUIElement")
-        });
+        let focus =
+            objc2::rc::autoreleasepool(|_| unsafe { attr(resolved.app.0, "AXFocusedUIElement") });
         let focused_window = window.as_ref().is_some_and(|window| {
             objc2::rc::autoreleasepool(|_| unsafe {
                 current_window(resolved.app.0)
@@ -2751,9 +2905,7 @@ fn drive(
                 );
             }
         } else if matches!(action, Decision::Type { .. }) && focus.is_none() {
-            return Err(
-                "当前窗口没有可核实的 AX 输入焦点，不能盲派发文本输入".into(),
-            );
+            return Err("当前窗口没有可核实的 AX 输入焦点，不能盲派发文本输入".into());
         }
         match action {
             Decision::Done { note } => {
@@ -2961,7 +3113,10 @@ mod tests {
         let valid = frame(10., 20., 900., 700.);
         assert_eq!(
             strict_cg_window(42, 0, 1.0, 7, valid),
-            Some(CgWindow { id: 7, frame: valid })
+            Some(CgWindow {
+                id: 7,
+                frame: valid
+            })
         );
         assert!(strict_cg_window(0, 0, 1.0, 7, valid).is_none());
         assert!(strict_cg_window(-1, 0, 1.0, 7, valid).is_none());
@@ -2991,15 +3146,17 @@ mod tests {
         .unwrap();
         assert_eq!(chosen.id, 2);
 
-        assert!(choose_cg_window(
-            [
-                (42, 1, 1.0, 1, large),
-                (42, 0, 0.0, 2, large),
-                (42, 0, 1.0, 3, frame(0., 0., 10., 10.)),
-            ]
-            .into_iter()
-        )
-        .is_none());
+        assert!(
+            choose_cg_window(
+                [
+                    (42, 1, 1.0, 1, large),
+                    (42, 0, 0.0, 2, large),
+                    (42, 0, 1.0, 3, frame(0., 0., 10., 10.)),
+                ]
+                .into_iter()
+            )
+            .is_none()
+        );
     }
 
     fn window_read() -> WindowRead {
@@ -3125,7 +3282,8 @@ mod tests {
     }
 
     #[test]
-    fn single_action_mode_stops_after_submission_or_success_but_allows_unsubmitted_precheck_retry() {
+    fn single_action_mode_stops_after_submission_or_success_but_allows_unsubmitted_precheck_retry()
+    {
         let single = Mode {
             single_action: true,
             ..Mode::default()
@@ -3134,7 +3292,10 @@ mod tests {
         assert_eq!(single_action_step(single, true, false), DriveStep::Stop);
         assert_eq!(single_action_step(single, true, true), DriveStep::Stop);
         assert_eq!(single_action_step(single, false, true), DriveStep::Stop);
-        assert_eq!(single_action_step(single, false, false), DriveStep::Continue);
+        assert_eq!(
+            single_action_step(single, false, false),
+            DriveStep::Continue
+        );
         assert_eq!(single_action_step(multi, true, true), DriveStep::Continue);
         assert_eq!(single_action_step(multi, false, false), DriveStep::Continue);
     }
@@ -3266,7 +3427,10 @@ mod tests {
 
     #[test]
     fn replace_paste_is_cmd_a_then_cmd_v_without_return() {
-        assert_eq!(REPLACE_PASTE_KEYS, [chord("cmd+a").unwrap().0, chord("cmd+v").unwrap().0]);
+        assert_eq!(
+            REPLACE_PASTE_KEYS,
+            [chord("cmd+a").unwrap().0, chord("cmd+v").unwrap().0]
+        );
         assert_eq!(REPLACE_PASTE_KEYS, [0, 9]);
         assert!(!REPLACE_PASTE_KEYS.contains(&36));
     }

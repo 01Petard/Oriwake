@@ -200,12 +200,7 @@ impl Plan {
                             )
                     });
                     nonempty
-                        && text.chars().count()
-                            <= if edit_area {
-                                AGENT_EDIT_TEXT_MAX
-                            } else {
-                                160
-                            }
+                        && text.chars().count() <= if edit_area { AGENT_EDIT_TEXT_MAX } else { 160 }
                         && !forbidden
                 });
                 if !valid {
@@ -870,7 +865,9 @@ fn observe<D: Desktop>(
         let observation = desktop.wait_probe(step, cancel)?;
         cancel.check()?;
         match observation {
-            WaitProbe::Found(target, frame) if !verify || desktop.checked(&target) == step.wanted() => {
+            WaitProbe::Found(target, frame)
+                if !verify || desktop.checked(&target) == step.wanted() =>
+            {
                 return Ok((target, frame));
             }
             WaitProbe::AbsentSettled => {
@@ -1664,11 +1661,7 @@ mod tests {
         fn find(&mut self, _: &Step, _: &Cancel) -> Result<Option<(Self::Target, Bounds)>, String> {
             panic!("wait_probe must be used directly instead of find plus a second check");
         }
-        fn wait_probe(
-            &mut self,
-            _: &Step,
-            _: &Cancel,
-        ) -> Result<WaitProbe<Self::Target>, String> {
+        fn wait_probe(&mut self, _: &Step, _: &Cancel) -> Result<WaitProbe<Self::Target>, String> {
             self.calls += 1;
             if self.probes.is_empty() {
                 Ok(WaitProbe::AbsentProvisional)
@@ -1725,9 +1718,15 @@ mod tests {
         )
         .err()
         .unwrap();
-        assert!(error.starts_with("[BLOCKED_OBSERVATION_INCOMPLETE]"), "{error}");
+        assert!(
+            error.starts_with("[BLOCKED_OBSERVATION_INCOMPLETE]"),
+            "{error}"
+        );
         assert!(error.contains("观察不完整"), "{error}");
-        assert!(error.contains("未把稀疏或未稳定观察当作目标不存在"), "{error}");
+        assert!(
+            error.contains("未把稀疏或未稳定观察当作目标不存在"),
+            "{error}"
+        );
         assert!(!error.contains("已确认当前窗口稳定且没有该目标"), "{error}");
         assert!(desktop.calls >= 1);
     }

@@ -106,11 +106,10 @@ impl View {
             &other.summary,
             other.selection,
             other.fingerprint,
-        )
-            && unsafe {
-                CFEqual(self.window.0, other.window.0)
-                    && same_element(self.focus.as_ref(), other.focus.as_ref())
-            }
+        ) && unsafe {
+            CFEqual(self.window.0, other.window.0)
+                && same_element(self.focus.as_ref(), other.focus.as_ref())
+        }
     }
     fn mark_settled(&mut self) {
         self.stable = !self.partial && !self.sparse;
@@ -356,12 +355,7 @@ impl StructureHasher {
     }
 }
 
-fn hash_view_root(
-    hasher: &mut StructureHasher,
-    pid: i32,
-    window: Option<NSRect>,
-    modal: bool,
-) {
+fn hash_view_root(hasher: &mut StructureHasher, pid: i32, window: Option<NSRect>, modal: bool) {
     hasher.number("pid", pid as isize);
     hasher.rect("window", window);
     hasher.flag("modal", Some(modal));
@@ -511,7 +505,9 @@ unsafe fn scan(pid: i32, cancel: &Cancel) -> Result<View, String> {
                     })
                 });
             let focused = focus.as_ref().is_some_and(|f| CFEqual(f.0, node.0));
-            let checked = (role == "AXCheckBox").then(|| boolean(node.0, "AXValue")).flatten();
+            let checked = (role == "AXCheckBox")
+                .then(|| boolean(node.0, "AXValue"))
+                .flatten();
             hash_control(&mut hasher, kind, label.as_deref(), focused, checked);
             // Display capping is intentionally separate from scan completeness:
             // large Electron/Chromium windows can expose more than 160 controls
@@ -570,7 +566,8 @@ unsafe fn scan(pid: i32, cancel: &Cancel) -> Result<View, String> {
         "稳定":false,
         "可决策":false,
         "控件":controls
-    }).to_string();
+    })
+    .to_string();
     let sparse = seen_semantic == 0;
     let view = View {
         selection,
@@ -635,10 +632,7 @@ pub(in crate::native) fn read(pid: i32, cancel: &Cancel, wait: bool) -> Result<V
                 // window expires, then return the honest unstable view. The
                 // same applies to a partial large tree: keep polling until two
                 // complete identical snapshots agree.
-                if !candidate.sparse
-                    && !candidate.partial
-                    && previous.is_stable_match(&candidate)
-                {
+                if !candidate.sparse && !candidate.partial && previous.is_stable_match(&candidate) {
                     view = candidate;
                     view.mark_settled();
                     break;
@@ -906,7 +900,8 @@ fn read_content_stable(
                     if let Some(frame) = pilot::frame_of(node.0)
                         && contains(window_frame, frame)
                     {
-                        let value = string_value(node.0, "AXValue").or_else(|| string_value(node.0, "AXTitle"));
+                        let value = string_value(node.0, "AXValue")
+                            .or_else(|| string_value(node.0, "AXTitle"));
                         if let Some(value) = value {
                             readout.push(
                                 &value,
@@ -926,7 +921,8 @@ fn read_content_stable(
                     && CFGetTypeID(list.0) == CFArrayGetTypeID()
                 {
                     let count: usize = msg_send![list.0, count];
-                    let take = count.min(CONTENT_SCAN_NODE_LIMIT.saturating_sub(visited + queue.len()));
+                    let take =
+                        count.min(CONTENT_SCAN_NODE_LIMIT.saturating_sub(visited + queue.len()));
                     readout.partial |= take < count;
                     for i in 0..take {
                         let child: Obj = msg_send![list.0,objectAtIndex:i];
@@ -1043,14 +1039,14 @@ impl ContentReadout {
         self.text_count = self.text_count.saturating_add(1);
         self.fingerprint = fingerprint_update(self.fingerprint, text.as_bytes());
         for value in bounds {
-            self.fingerprint =
-                fingerprint_update(self.fingerprint, &value.to_bits().to_le_bytes());
+            self.fingerprint = fingerprint_update(self.fingerprint, &value.to_bits().to_le_bytes());
         }
         if expected.is_some_and(|wanted| wanted.trim() == text) {
             self.expected_matches = self.expected_matches.saturating_add(1);
             self.verified_expected = expected.map(|wanted| wanted.trim().to_owned());
         }
-        let cap = crate::task::READ_TEXT_MAX.min(crate::task::READ_TEXT_MAX.saturating_sub(self.chars));
+        let cap =
+            crate::task::READ_TEXT_MAX.min(crate::task::READ_TEXT_MAX.saturating_sub(self.chars));
         if self.items.len() >= CONTENT_DISPLAY_ITEM_LIMIT || cap == 0 {
             // The tree was still traversed completely. Only the bounded
             // response omitted later items, so do not mark the scan partial.
@@ -1138,14 +1134,14 @@ impl Readout {
         self.text_count = self.text_count.saturating_add(1);
         self.fingerprint = fingerprint_update(self.fingerprint, text.as_bytes());
         for value in bounds {
-            self.fingerprint =
-                fingerprint_update(self.fingerprint, &value.to_bits().to_le_bytes());
+            self.fingerprint = fingerprint_update(self.fingerprint, &value.to_bits().to_le_bytes());
         }
         if expected.is_some_and(|wanted| wanted.trim() == text) {
             self.expected_matches = self.expected_matches.saturating_add(1);
             self.verified_expected = expected.map(|wanted| wanted.trim().to_owned());
         }
-        let cap = crate::task::READ_TEXT_MAX.min(crate::task::READ_TEXT_MAX.saturating_sub(self.chars));
+        let cap =
+            crate::task::READ_TEXT_MAX.min(crate::task::READ_TEXT_MAX.saturating_sub(self.chars));
         if self.items.len() >= 48 || cap == 0 {
             // Response truncation is not scan incompleteness.
             return;
@@ -1497,7 +1493,11 @@ mod readout_tests {
         assert_eq!(readout.items.len(), 48);
         assert_eq!(readout.text_count, 60);
         assert!(!readout.partial);
-        readout.push_expected("唯一结果在第 49 项之后", [60.; 4], Some("唯一结果在第 49 项之后"));
+        readout.push_expected(
+            "唯一结果在第 49 项之后",
+            [60.; 4],
+            Some("唯一结果在第 49 项之后"),
+        );
         assert!(readout.items.len() <= 48);
         assert!(readout.verifies("唯一结果在第 49 项之后"));
     }
@@ -1529,7 +1529,11 @@ mod readout_tests {
             let text = format!("页面文字-{index}");
             first.push(&text, [index as f64; 4]);
             changed.push(
-                &if index == 59 { "尾部文字已改变".to_string() } else { text },
+                &if index == 59 {
+                    "尾部文字已改变".to_string()
+                } else {
+                    text
+                },
                 [index as f64; 4],
             );
         }
@@ -1573,14 +1577,8 @@ mod readout_tests {
 
     #[test]
     fn incomplete_observation_states_return_a_terminal_block() {
-        assert_eq!(
-            content_terminal_block(ContentState::CompleteEmpty),
-            None
-        );
-        assert_eq!(
-            content_terminal_block(ContentState::CompleteText),
-            None
-        );
+        assert_eq!(content_terminal_block(ContentState::CompleteEmpty), None);
+        assert_eq!(content_terminal_block(ContentState::CompleteText), None);
         for state in [
             ContentState::Partial,
             ContentState::Incomplete,

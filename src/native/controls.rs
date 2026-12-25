@@ -21,7 +21,10 @@ pub(super) unsafe fn own_event(e: Obj) -> bool {
 use crate::scene::{self, Region};
 use crate::task::{Bounds, Cancel, Desktop, Notice, Op, Step, WaitProbe};
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -263,10 +266,7 @@ pub(super) unsafe fn dump_tree(pid: i32, limit: usize, needle: &str, out: Option
                 {
                     continue;
                 }
-                visited
-                    .entry(hash)
-                    .or_default()
-                    .push(Owned(CFRetain(node)));
+                visited.entry(hash).or_default().push(Owned(CFRetain(node)));
                 n += 1;
                 let role = string(node, "AXRole");
                 let title = string(node, "AXTitle");
@@ -354,7 +354,7 @@ impl Clone for Owned {
         Self(unsafe { CFRetain(self.0) })
     }
 }
-unsafe fn attr(o: Obj, k: &str) -> Option<Owned> {
+pub(super) unsafe fn attr(o: Obj, k: &str) -> Option<Owned> {
     let mut v = NIL;
     if AXUIElementCopyAttributeValue(o, Retained::as_ptr(&ns(k)) as Obj, &mut v) == 0
         && !v.is_null()
@@ -366,7 +366,7 @@ unsafe fn attr(o: Obj, k: &str) -> Option<Owned> {
 }
 // A modal sheet owns interaction until dismissed. Never guess which of
 // multiple windows should receive an action when the focus is unavailable.
-unsafe fn current_window(app: Obj) -> Result<Option<Owned>, String> {
+pub(super) unsafe fn current_window(app: Obj) -> Result<Option<Owned>, String> {
     unsafe fn unique(list: Owned) -> Result<Option<Owned>, String> {
         if CFGetTypeID(list.0) != CFArrayGetTypeID() {
             return Err("无法核实窗口列表".into());
@@ -403,7 +403,7 @@ pub(super) unsafe fn string_value(o: Obj, k: &str) -> Option<String> {
         .filter(|v| CFGetTypeID(v.0) == CFStringGetTypeID())
         .map(|v| (&*(v.0 as *const NSString)).to_string())
 }
-unsafe fn boolean(o: Obj, k: &str) -> Option<bool> {
+pub(super) unsafe fn boolean(o: Obj, k: &str) -> Option<bool> {
     let v = attr(o, k)?;
     let ty = CFGetTypeID(v.0);
     if ty != CFBooleanGetTypeID() && ty != CFNumberGetTypeID() {
@@ -455,6 +455,16 @@ struct Field {
     value: String,
     frame: NSRect,
     direct_write: bool,
+    identity: Option<DraftFieldIdentity>,
+}
+
+impl Field {
+    fn owned(&self) -> Option<&DraftFieldIdentity> {
+        (!self.value.is_empty())
+            .then_some(self.identity.as_ref())
+            .flatten()
+            .filter(|identity| ledger_owner(identity, &self.value))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -554,9 +564,9 @@ impl ReadbackSchedule {
             return ReadbackScan::PrePaste;
         }
         if self.scanning
-            && self.last_scan_ms.is_none_or(|at| {
-                elapsed_ms.saturating_sub(at) >= READBACK_SCAN_INTERVAL_MS
-            })
+            && self
+                .last_scan_ms
+                .is_none_or(|at| elapsed_ms.saturating_sub(at) >= READBACK_SCAN_INTERVAL_MS)
         {
             self.last_scan_ms = Some(elapsed_ms);
             return ReadbackScan::Periodic;
@@ -670,8 +680,7 @@ pub(super) fn classify_fill(
         actual_lines: line_count(actual),
         first_diff: first_difference(expected, actual),
     };
-    let (matches, _) =
-        text_content_match(expected, actual, allow_extra_line_breaks);
+    let (matches, _) = text_content_match(expected, actual, allow_extra_line_breaks);
     if matches {
         // A direct AXValue readback from the original field is stronger
         // evidence than ancillary focus/window churn. Rich editors such as
@@ -706,11 +715,24 @@ pub(super) fn ax_text_role(role: &str) -> bool {
 }
 
 pub(super) struct ScannedTextNode {
+    pub node: Option<Owned>,
+    pub frame: Option<NSRect>,
     pub role: String,
     pub protected: bool,
     pub enabled: bool,
     pub available: bool,
     pub value: Option<String>,
+    #[cfg(test)]
+    test_node: Option<u64>,
+}
+
+pub(super) struct WindowContentMatch {
+    pub matches: usize,
+    pub adjusted: bool,
+    pub value: Option<String>,
+    pub node: Option<Owned>,
+    pub frame: Option<NSRect>,
+    pub target_confirmed: bool,
 }
 
 pub(super) struct WindowTextScan {
@@ -722,38 +744,171 @@ pub(super) struct WindowTextScan {
     pub candidates: Vec<ScannedTextNode>,
 }
 
-/// Confirm a write from a bounded, read-only scan of the same window. This is
-/// deliberately stricter than the focused-node fast path: one and only one
-/// unprotected, editable, usable text node may expose the exact full value.
-fn window_content_matches(expected: &str, scan: &WindowTextScan) -> (usize, bool) {
+#[derive(Clone, Copy)]
+enum NodeToken<'a> {
+    Ax(&'a Owned),
+    #[cfg(test)]
+    Test(u64),
+}
+
+#[derive(Clone, Copy)]
+struct WindowMatchProvenance<'a> {
+    original: Option<NodeToken<'a>>,
+    original_frame: Option<NSRect>,
+    original_role: &'a str,
+    target_focus: Option<NodeToken<'a>>,
+    current_focus: Option<NodeToken<'a>>,
+}
+
+fn scanned_node_is(node: &ScannedTextNode, token: NodeToken<'_>) -> bool {
+    match token {
+        NodeToken::Ax(expected) => node
+            .node
+            .as_ref()
+            .is_some_and(|candidate| unsafe { CFEqual(expected.0, candidate.0) }),
+        #[cfg(test)]
+        NodeToken::Test(expected) => node.test_node == Some(expected),
+    }
+}
+
+/// Compare scanned editable values with the requested write. `matches` is the
+/// total number of unprotected usable text nodes carrying the expected value;
+/// `target_matches` counts only nodes that can be tied to the original write
+/// target. A same-value field elsewhere in the window is evidence of duplicate
+/// content, never evidence that the original field accepted the write.
+fn window_content_matches(
+    expected: &str,
+    scan: &WindowTextScan,
+    target: WindowMatchProvenance<'_>,
+) -> WindowContentMatch {
     let mut matches = 0usize;
     let mut newline_adjusted = false;
+    let mut first_value = None;
+    let mut first_node = None;
+    let mut first_frame = None;
+    let mut target_matches = 0usize;
+    let mut target_value = None;
+    let mut target_node = None;
+    let mut target_frame = None;
+    let original_present = target
+        .original
+        .is_some_and(|original| scan.candidates.iter().any(|node| scanned_node_is(node, original)));
     for node in &scan.candidates {
         let Some(value) = node.value.as_deref() else {
             continue;
         };
-        let matched = ax_text_role(&node.role)
-            && node.enabled
-            && node.available
-            && !node.protected
-            && {
-                let (ok, adjusted) =
-                    text_content_match(expected, value, node.role == "AXTextArea");
+        let matched =
+            ax_text_role(&node.role) && node.enabled && node.available && !node.protected && {
+                let (ok, adjusted) = text_content_match(expected, value, node.role == "AXTextArea");
                 newline_adjusted |= adjusted;
                 ok
             };
         if matched {
             matches += 1;
+            if matches == 1 {
+                first_value = Some(value.to_owned());
+                first_node = node
+                    .node
+                    .as_ref()
+                    .map(|node| Owned(unsafe { CFRetain(node.0) }));
+                first_frame = node.frame;
+            }
+            let same_original = target
+                .original
+                .is_some_and(|original| scanned_node_is(node, original));
+            let same_frame = target
+                .original_frame
+                .zip(node.frame)
+                .is_some_and(|(a, b)| a == b);
+            let same_role = target.original_role == node.role;
+            let same_known_focus = target
+                .target_focus
+                .is_some_and(|focus| scanned_node_is(node, focus))
+                || target
+                    .current_focus
+                    .is_some_and(|focus| scanned_node_is(node, focus));
+            // A replacement node is accepted only at the original geometry,
+            // with the original role. If the old AX node still exists and
+            // exposes a different value, the replacement must also be the
+            // known focused target so a second control at the same frame can
+            // never spoof a successful write.
+            let replacement = !same_original
+                && same_role
+                && same_frame
+                && (!original_present || same_known_focus);
+            if same_original || replacement {
+                target_matches += 1;
+                if target_matches == 1 {
+                    target_value = Some(value.to_owned());
+                    target_node = node
+                        .node
+                        .as_ref()
+                        .map(|node| Owned(unsafe { CFRetain(node.0) }));
+                    target_frame = node.frame;
+                }
+            }
         }
     }
-    (matches, newline_adjusted)
+    let unique = matches == 1;
+    let proven_matches = if target.original.is_some() {
+        target_matches
+    } else {
+        matches
+    };
+    let target_confirmed = proven_matches == 1 && unique;
+    let selected_value = if target_confirmed {
+        if target_matches == 1 {
+            target_value
+        } else {
+            first_value
+        }
+    } else {
+        None
+    };
+    let selected_node = if target_confirmed {
+        if target_matches == 1 {
+            target_node
+        } else {
+            first_node
+        }
+    } else {
+        None
+    };
+    let selected_frame = if target_confirmed {
+        if target_matches == 1 {
+            target_frame
+        } else {
+            first_frame
+        }
+    } else {
+        None
+    };
+    WindowContentMatch {
+        matches,
+        adjusted: newline_adjusted,
+        value: selected_value,
+        node: selected_node,
+        frame: selected_frame,
+        target_confirmed,
+    }
 }
 
 pub(super) fn window_text_confirms(expected: &str, scan: &WindowTextScan) -> bool {
     if !window_context_valid(scan) {
         return false;
     }
-    window_content_matches(expected, scan).0 == 1
+    let matched = window_content_matches(
+        expected,
+        scan,
+        WindowMatchProvenance {
+            original: None,
+            original_frame: None,
+            original_role: "",
+            target_focus: None,
+            current_focus: None,
+        },
+    );
+    matched.matches == 1 && matched.target_confirmed
 }
 
 fn window_context_valid(scan: &WindowTextScan) -> bool {
@@ -827,8 +982,7 @@ pub(super) unsafe fn replacement_window_readback(
             protected_seen = true;
             continue;
         }
-        if boolean(node.0, "AXHidden") == Some(true)
-            || boolean(node.0, "AXVisible") == Some(false)
+        if boolean(node.0, "AXHidden") == Some(true) || boolean(node.0, "AXVisible") == Some(false)
         {
             continue;
         }
@@ -841,11 +995,15 @@ pub(super) unsafe fn replacement_window_readback(
             let value = string_value(node.0, "AXValue");
             if candidates.len() < CANDIDATE_LIMIT {
                 candidates.push(ScannedTextNode {
+                    node: Some(Owned(CFRetain(node.0))),
+                    frame: pilot::frame_of(node.0),
                     role,
                     protected: false,
                     enabled,
                     available,
                     value,
+                    #[cfg(test)]
+                    test_node: None,
                 });
             } else {
                 complete = false;
@@ -880,8 +1038,7 @@ pub(super) unsafe fn replacement_window_readback(
         && pilot::frame_of(window.0) == Some(window_frame);
     let complete = complete && start.elapsed() < TIME_LIMIT;
     let front = active();
-    let app_foreground = app_foreground
-        && (front == pid || front == std::process::id() as i32);
+    let app_foreground = app_foreground && (front == pid || front == std::process::id() as i32);
     Ok(WindowTextScan {
         app_foreground,
         window_unchanged,
@@ -916,6 +1073,17 @@ pub(super) struct TextReadback {
     pub exact_matches: usize,
     pub newline_adjusted: bool,
     pub confirmed: bool,
+    // Internal write evidence. These fields are never emitted in metrics and
+    // contain the real AXValue read back from the field, which may differ
+    // from the requested text because rich editors normalize line breaks.
+    pub(super) exact_value: Option<String>,
+    pub(super) exact_node: Option<Owned>,
+    pub(super) exact_frame: Option<NSRect>,
+    // True only when the exact evidence was tied back to the original target
+    // by node identity, same-frame replacement provenance, or the original
+    // focused element. Ledger ownership must never be recorded from a mere
+    // window-wide text match.
+    pub(super) exact_proven: bool,
 }
 
 /// Only an untouched, previously empty text field may receive the single
@@ -953,15 +1121,24 @@ pub(super) fn may_paste_after_strict_scan(
 pub(super) fn readonly_paste_preconditions(
     direct_write: bool,
     before: &str,
+    target: &str,
     role: &str,
     enabled: Option<bool>,
     protected: bool,
+    identity: Option<&DraftFieldIdentity>,
+    owned_identity: Option<&DraftFieldIdentity>,
+    ledger_matches: bool,
 ) -> bool {
     !direct_write
-        && before.is_empty()
         && ax_text_role(role)
         && enabled != Some(false)
         && !protected
+        && before != target
+        && if before.is_empty() {
+            owned_identity.is_none()
+        } else {
+            owned_identity.is_some_and(|owned| identity == Some(owned) && ledger_matches)
+        }
 }
 
 /// The complete write decision for a literal text edit. This is deliberately
@@ -973,6 +1150,8 @@ pub(super) enum WritePlan {
     NoOp,
     DirectWrite,
     ReadonlyPaste,
+    ReplaceOwnedDirect,
+    ReplaceOwnedPaste,
     RejectProtected,
     RejectDisabled,
     RejectNonText,
@@ -987,6 +1166,26 @@ pub(super) fn write_plan(
     direct_write: bool,
     before: Option<&str>,
     target: &str,
+) -> WritePlan {
+    write_plan_for_owner(
+        role,
+        enabled,
+        protected,
+        direct_write,
+        before,
+        target,
+        false,
+    )
+}
+
+pub(super) fn write_plan_for_owner(
+    role: &str,
+    enabled: Option<bool>,
+    protected: bool,
+    direct_write: bool,
+    before: Option<&str>,
+    target: &str,
+    owned_draft: bool,
 ) -> WritePlan {
     if protected {
         return WritePlan::RejectProtected;
@@ -1008,9 +1207,36 @@ pub(super) fn write_plan(
         } else {
             WritePlan::ReadonlyPaste
         }
+    } else if owned_draft {
+        if direct_write {
+            WritePlan::ReplaceOwnedDirect
+        } else {
+            WritePlan::ReplaceOwnedPaste
+        }
     } else {
         WritePlan::RejectExistingDraft
     }
+}
+
+/// The only permitted fallback after an AXValue write to an originally empty
+/// field returned success without producing a readable value. This predicate
+/// is deliberately narrower than `readonly_paste_preconditions`: it only
+/// applies to `DirectWrite`, never to an owned-draft replacement, and it
+/// requires direct writability instead of rejecting it.
+pub(super) fn strict_direct_paste_preconditions(
+    direct_write: bool,
+    before: &str,
+    target: &str,
+    role: &str,
+    enabled: Option<bool>,
+    protected: bool,
+) -> bool {
+    direct_write
+        && before.is_empty()
+        && before != target
+        && ax_text_role(role)
+        && enabled != Some(false)
+        && !protected
 }
 
 pub(super) fn write_plan_error(plan: WritePlan) -> &'static str {
@@ -1020,8 +1246,254 @@ pub(super) fn write_plan_error(plan: WritePlan) -> &'static str {
         WritePlan::RejectNonText => "目标不是文本编辑区，已停止",
         WritePlan::RejectUnknownValue => "无法读取字段原值，已停止",
         WritePlan::RejectExistingDraft => "目标字段已有未知草稿，拒绝覆盖",
-        WritePlan::NoOp | WritePlan::DirectWrite | WritePlan::ReadonlyPaste => "",
+        WritePlan::NoOp
+        | WritePlan::DirectWrite
+        | WritePlan::ReadonlyPaste
+        | WritePlan::ReplaceOwnedDirect
+        | WritePlan::ReplaceOwnedPaste => "",
     }
+}
+
+// Draft ownership is deliberately scoped to the process that wrote the text.
+// Restarting WaLi (or changing PID/window/field geometry) must lose ownership
+// instead of guessing from history or content. Only identity and fingerprints
+// are retained; draft bodies and user-entered text are never stored or logged.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct DraftFieldIdentity {
+    pid: i32,
+    window_identity: String,
+    field_identity: String,
+    frame: [u64; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DraftFingerprint {
+    hash_a: u64,
+    hash_b: u64,
+    chars: usize,
+}
+
+impl DraftFingerprint {
+    fn text(text: &str) -> Self {
+        Self {
+            hash_a: stable_hash(text.as_bytes(), 0xcbf29ce484222325),
+            hash_b: stable_hash(text.as_bytes(), 0x84222325cbf29ce4),
+            chars: text.chars().count(),
+        }
+    }
+}
+
+fn stable_hash(bytes: &[u8], seed: u64) -> u64 {
+    let mut hash = seed;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn rect_key(rect: NSRect) -> Option<[u64; 4]> {
+    let values = [
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+    ];
+    values
+        .iter()
+        .all(|value| value.is_finite())
+        .then(|| values.map(|value| if value == 0. { 0 } else { value.to_bits() }))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct OwnedDraft {
+    identity: DraftFieldIdentity,
+    fingerprint: DraftFingerprint,
+    last_touch: u64,
+}
+
+const DRAFT_LEDGER_CAPACITY: usize = 128;
+
+struct DraftLedger {
+    sequence: u64,
+    entries: Vec<OwnedDraft>,
+}
+
+impl DraftLedger {
+    fn new() -> Self {
+        Self {
+            sequence: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    fn owner_direct(
+        &mut self,
+        identity: &DraftFieldIdentity,
+        fingerprint: DraftFingerprint,
+    ) -> bool {
+        let position = self
+            .entries
+            .iter()
+            .position(|entry| entry.identity == *identity && entry.fingerprint == fingerprint);
+        let Some(position) = position else {
+            return false;
+        };
+        self.sequence = self.sequence.wrapping_add(1);
+        self.entries[position].last_touch = self.sequence;
+        true
+    }
+
+    fn record(&mut self, identity: DraftFieldIdentity, fingerprint: DraftFingerprint) {
+        self.sequence = self.sequence.wrapping_add(1);
+        self.entries.retain(|entry| entry.identity != identity);
+        self.entries.push(OwnedDraft {
+            identity,
+            fingerprint,
+            last_touch: self.sequence,
+        });
+        if self.entries.len() > DRAFT_LEDGER_CAPACITY {
+            let oldest = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.last_touch)
+                .map(|(index, _)| index);
+            if let Some(index) = oldest {
+                self.entries.remove(index);
+            }
+        }
+    }
+}
+
+fn draft_ledger() -> &'static Mutex<DraftLedger> {
+    static LEDGER: OnceLock<Mutex<DraftLedger>> = OnceLock::new();
+    LEDGER.get_or_init(|| Mutex::new(DraftLedger::new()))
+}
+
+fn ledger_owner(identity: &DraftFieldIdentity, value: &str) -> bool {
+    let fingerprint = DraftFingerprint::text(value);
+    draft_ledger()
+        .lock()
+        .is_ok_and(|mut ledger| ledger.owner_direct(identity, fingerprint))
+}
+
+pub(super) fn owned_identity(
+    identity: Option<&DraftFieldIdentity>,
+    value: &str,
+) -> Option<DraftFieldIdentity> {
+    identity
+        .filter(|identity| !value.is_empty() && ledger_owner(identity, value))
+        .cloned()
+}
+
+fn record_readback_for_identity(
+    ledger: &mut DraftLedger,
+    identity: Option<DraftFieldIdentity>,
+    readback: &TextReadback,
+) {
+    if !readback.confirmed || !readback.exact_proven {
+        return;
+    }
+    let Some(identity) = identity else {
+        return;
+    };
+    let Some(value) = readback
+        .exact_value
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    else {
+        return;
+    };
+    ledger.record(identity, DraftFingerprint::text(value));
+}
+
+/// Register draft ownership only from the actual AXValue read back after a
+/// confirmed write. The identity is rebuilt from the exact node and frame
+/// returned by that readback, so a rich editor that replaces its AX node can
+/// still be safely replaced later while a stale or requested identity cannot.
+pub(super) unsafe fn record_owned_readback(
+    pid: i32,
+    window: Option<&Owned>,
+    window_frame: NSRect,
+    readback: &TextReadback,
+) {
+    if !readback.confirmed || !readback.exact_proven {
+        return;
+    }
+    let Some(node) = readback.exact_node.as_ref() else {
+        return;
+    };
+    let Some(frame) = readback.exact_frame else {
+        return;
+    };
+    if pilot::frame_of(node.0) != Some(frame)
+        || !ax_text_role(&string(node.0, "AXRole"))
+        || observe::protected(node.0)
+    {
+        return;
+    }
+    let identity = draft_field_identity(pid, window, window_frame, node, frame);
+    if let Ok(mut ledger) = draft_ledger().lock() {
+        record_readback_for_identity(&mut ledger, identity, readback);
+    }
+}
+
+fn identity_part(out: &mut String, key: &str, value: &str) {
+    out.push_str(key);
+    out.push('=');
+    out.push_str(&value.len().to_string());
+    out.push(':');
+    out.push_str(value);
+    out.push(';');
+}
+
+unsafe fn element_identity(node: Obj) -> String {
+    let attrs = [
+        "AXRole",
+        "AXSubrole",
+        "AXIdentifier",
+        "AXTitle",
+        "AXDescription",
+        "AXPlaceholderValue",
+        "AXHelp",
+    ];
+    let mut out = String::new();
+    for key in attrs {
+        identity_part(&mut out, key, &string(node, key));
+    }
+    out
+}
+
+/// Build a conservative ownership key for one editable field. Missing geometry
+/// or a missing AX window makes the key unavailable, so that write can never
+/// inherit ownership from another window or process.
+pub(super) unsafe fn draft_field_identity(
+    pid: i32,
+    window: Option<&Owned>,
+    window_frame: NSRect,
+    node: &Owned,
+    node_frame: NSRect,
+) -> Option<DraftFieldIdentity> {
+    let window = window?;
+    let frame = rect_key(node_frame)?;
+    if pid <= 0 || rect_key(window_frame).is_none() {
+        return None;
+    }
+    let mut window_identity = element_identity(window.0);
+    identity_part(
+        &mut window_identity,
+        "frame",
+        &format!("{:?}", rect_key(window_frame)?),
+    );
+    let mut field_identity = element_identity(node.0);
+    identity_part(&mut field_identity, "frame", &format!("{frame:?}"));
+    Some(DraftFieldIdentity {
+        pid,
+        window_identity,
+        field_identity,
+        frame,
+    })
 }
 
 unsafe fn populate_readback_context(
@@ -1060,14 +1532,11 @@ unsafe fn populate_readback_context(
         !readback.focus_protected
             && ax_text_role(&readback.focus_role)
             && boolean(node.0, "AXEnabled") != Some(false)
-            && string_value(node.0, "AXValue").as_deref().is_some_and(|actual| {
-                text_content_match(
-                    expected,
-                    actual,
-                    readback.focus_role == "AXTextArea",
-                )
-                .0
-            })
+            && string_value(node.0, "AXValue")
+                .as_deref()
+                .is_some_and(|actual| {
+                    text_content_match(expected, actual, readback.focus_role == "AXTextArea").0
+                })
             && CFEqual(focus_target.0, node.0)
     });
 }
@@ -1106,6 +1575,10 @@ pub(super) unsafe fn original_exact_readback(
         exact_matches: 1,
         newline_adjusted: original_newline_adjusted,
         confirmed: true,
+        exact_value: Some(original_value),
+        exact_node: Some(Owned(CFRetain(focus_target.0))),
+        exact_frame: pilot::frame_of(focus_target.0),
+        exact_proven: true,
     };
     populate_readback_context(
         &mut readback,
@@ -1136,8 +1609,8 @@ pub(super) unsafe fn confirm_written_text(
     cancel.check()?;
     let original_value = string_value(original, "AXValue").unwrap_or_default();
     let original_role = string(original, "AXRole");
-    let original_newline_adjusted = ax_text_role(&original_role)
-        && newline_adjusted(expected, &original_value);
+    let original_newline_adjusted =
+        ax_text_role(&original_role) && newline_adjusted(expected, &original_value);
     let original_state = if original_newline_adjusted {
         OriginalTextState::Equivalent
     } else if original_value == expected {
@@ -1160,20 +1633,22 @@ pub(super) unsafe fn confirm_written_text(
         scan_truncated: false,
         protected_seen: false,
         nodes: 0,
-        exact_matches: usize::from(text_content_match(
-            expected,
-            &original_value,
-            original_role == "AXTextArea",
-        )
-        .0),
+        exact_matches: usize::from(
+            text_content_match(expected, &original_value, original_role == "AXTextArea").0,
+        ),
         newline_adjusted: original_newline_adjusted,
-        confirmed: text_content_match(
-            expected,
-            &original_value,
-            original_role == "AXTextArea",
-        )
-        .0,
+        confirmed: text_content_match(expected, &original_value, original_role == "AXTextArea").0,
+        exact_value: None,
+        exact_node: None,
+        exact_frame: None,
+        exact_proven: false,
     };
+    if readback.confirmed {
+        readback.exact_value = Some(original_value.clone());
+        readback.exact_node = Some(Owned(CFRetain(original)));
+        readback.exact_frame = pilot::frame_of(original);
+        readback.exact_proven = true;
+    }
     populate_readback_context(
         &mut readback,
         pid,
@@ -1189,6 +1664,12 @@ pub(super) unsafe fn confirm_written_text(
     if readback.focus_value_exact {
         readback.exact_matches = 1;
         readback.confirmed = true;
+        if let Some(focus) = attr(app, "AXFocusedUIElement") {
+            readback.exact_value = string_value(focus.0, "AXValue");
+            readback.exact_frame = pilot::frame_of(focus.0);
+            readback.exact_node = Some(focus);
+            readback.exact_proven = true;
+        }
         return Ok(readback);
     }
     // A replacement-node scan is only safe when an actual AX window is known
@@ -1202,12 +1683,30 @@ pub(super) unsafe fn confirm_written_text(
     readback.scan_truncated = !scan.complete;
     readback.protected_seen = scan.protected_seen;
     readback.nodes = scan.nodes;
-    let (matches, adjusted) = window_content_matches(expected, &scan);
-    readback.exact_matches = matches;
-    readback.newline_adjusted |= adjusted;
+    let current_focus = attr(app, "AXFocusedUIElement");
+    let original_owned = Owned(CFRetain(original));
+    let matched = window_content_matches(
+        expected,
+        &scan,
+        WindowMatchProvenance {
+            original: Some(NodeToken::Ax(&original_owned)),
+            original_frame: pilot::frame_of(original),
+            original_role: &original_role,
+            target_focus: Some(NodeToken::Ax(focus_target)),
+            current_focus: current_focus.as_ref().map(NodeToken::Ax),
+        },
+    );
+    readback.exact_matches = matched.matches;
+    readback.newline_adjusted |= matched.adjusted;
     readback.app_foreground &= scan.app_foreground;
     readback.window_unchanged &= scan.window_unchanged;
-    readback.confirmed = window_context_valid(&scan) && matches == 1;
+    readback.confirmed = window_context_valid(&scan) && matched.target_confirmed;
+    if readback.confirmed {
+        readback.exact_value = matched.value;
+        readback.exact_node = matched.node;
+        readback.exact_frame = matched.frame;
+        readback.exact_proven = true;
+    }
     Ok(readback)
 }
 
@@ -1324,8 +1823,7 @@ const FULL_WINDOW_SCAN_NODE_LIMIT: usize = 2600;
 const FULL_WINDOW_SCAN_TIME_LIMIT: Duration = Duration::from_millis(850);
 const FULL_WINDOW_RETRY_BUDGET: Duration = Duration::from_millis(1800);
 const FULL_WINDOW_POLL_INTERVAL: Duration = Duration::from_millis(90);
-const OBSERVATION_INCOMPLETE: &str =
-    "[BLOCKED_OBSERVATION_INCOMPLETE] 窗口观察未在预算内完整稳定，无法确认目标；这只表示观察不完整，不表示控件不存在。不得据此进行坐标猜测；可按工具提示进行一次受护栏约束的视觉恢复。";
+const OBSERVATION_INCOMPLETE: &str = "[BLOCKED_OBSERVATION_INCOMPLETE] 窗口观察未在预算内完整稳定，无法确认目标；这只表示观察不完整，不表示控件不存在。不得据此进行坐标猜测；可按工具提示进行一次受护栏约束的视觉恢复。";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScanAdmission {
@@ -1435,10 +1933,10 @@ impl ScanBudget {
 }
 
 fn observation_incomplete(error: &str) -> bool {
-    error
-        .lines()
-        .next()
-        .is_some_and(|line| line.trim_start().starts_with("[BLOCKED_OBSERVATION_INCOMPLETE]"))
+    error.lines().next().is_some_and(|line| {
+        line.trim_start()
+            .starts_with("[BLOCKED_OBSERVATION_INCOMPLETE]")
+    })
 }
 
 fn provisional_wait_error(error: &str) -> bool {
@@ -1495,6 +1993,7 @@ struct WindowTextNode {
     enabled: Option<bool>,
     protected: bool,
     direct_write: bool,
+    identity: Option<DraftFieldIdentity>,
 }
 
 struct FullWindowScan {
@@ -1515,19 +2014,16 @@ impl FullWindowScan {
                 .iter()
                 .zip(&other.evidence)
                 .all(|(a, b)| a.same_as(b))
-            && self
-                .text_nodes
-                .iter()
-                .zip(&other.text_nodes)
-                .all(|(a, b)| {
-                    CFEqual(a.node.0, b.node.0)
-                        && a.frame == b.frame
-                        && a.role == b.role
-                        && a.value == b.value
-                        && a.enabled == b.enabled
-                        && a.protected == b.protected
-                        && a.direct_write == b.direct_write
-                })
+            && self.text_nodes.iter().zip(&other.text_nodes).all(|(a, b)| {
+                CFEqual(a.node.0, b.node.0)
+                    && a.frame == b.frame
+                    && a.role == b.role
+                    && a.value == b.value
+                    && a.enabled == b.enabled
+                    && a.protected == b.protected
+                    && a.direct_write == b.direct_write
+                    && a.identity == b.identity
+            })
     }
 }
 
@@ -1535,6 +2031,7 @@ impl FullWindowScan {
 /// unique-editor decision. This mirrors observe::read: a transient lazy-AX
 /// snapshot is never allowed to prove that one field is the only text input.
 unsafe fn stable_window_inventory(
+    pid: i32,
     app: Obj,
     window: &Owned,
     cancel: &Cancel,
@@ -1545,7 +2042,7 @@ unsafe fn stable_window_inventory(
     let mut previous: Option<FullWindowScan> = None;
     loop {
         cancel.check()?;
-        let scan = scan_window_once(app, window, window_frame, cancel)?;
+        let scan = scan_window_once(pid, app, window, window_frame, cancel)?;
         if scan.nodes < FULL_WINDOW_SCAN_NODE_LIMIT
             && previous
                 .as_ref()
@@ -1566,6 +2063,7 @@ unsafe fn stable_window_inventory(
 }
 
 unsafe fn scan_window_once(
+    pid: i32,
     app: Obj,
     window: &Owned,
     window_frame: NSRect,
@@ -1588,8 +2086,7 @@ unsafe fn scan_window_once(
     let started = Instant::now();
     while let Some(node) = queue.pop_front() {
         cancel.check()?;
-        if nodes >= FULL_WINDOW_SCAN_NODE_LIMIT
-            || started.elapsed() >= FULL_WINDOW_SCAN_TIME_LIMIT
+        if nodes >= FULL_WINDOW_SCAN_NODE_LIMIT || started.elapsed() >= FULL_WINDOW_SCAN_TIME_LIMIT
         {
             return Err(OBSERVATION_INCOMPLETE.into());
         }
@@ -1645,7 +2142,11 @@ unsafe fn scan_window_once(
         });
         if text_role(&role) {
             if !hidden && visible != Some(false) {
+                let identity = frame.and_then(|node_frame| {
+                    draft_field_identity(pid, Some(window), window_frame, &node, node_frame)
+                });
                 text_nodes.push(WindowTextNode {
+                    identity,
                     node: Owned(CFRetain(node.0)),
                     frame: frame.unwrap_or_default(),
                     role,
@@ -1894,14 +2395,7 @@ impl Ax {
         let mut shown = Vec::new();
         let mut zones = Vec::new();
         let mut scan = self.scan_root(
-            &window,
-            step,
-            cancel,
-            &label,
-            anchor,
-            spatial,
-            &mut shown,
-            budget,
+            &window, step, cancel, &label, anchor, spatial, &mut shown, budget,
         )?;
         zones.append(&mut scan.zones);
         let mut root = Owned(CFRetain(window.0));
@@ -1989,7 +2483,7 @@ impl Ax {
         // The window that actually contained the target: a menu item found in
         // a popup keeps that popup as its window, so hit() agrees later.
         let window = root;
-        Self::finish_target(&app, window, node, frame, step)
+        Self::finish_target(self.pid, &app, window, node, frame, step)
     }
 
     // Resolve a generic input request to a unique safe text target. The scan
@@ -2002,7 +2496,7 @@ impl Ax {
         step: &Step,
         cancel: &Cancel,
     ) -> Result<Option<(Target, Bounds)>, String> {
-        let scan = stable_window_inventory(app.0, window, cancel)?;
+        let scan = stable_window_inventory(self.pid, app.0, window, cancel)?;
         if scan.protected {
             return Err("窗口中发现受保护字段，拒绝自动填写".into());
         }
@@ -2017,6 +2511,7 @@ impl Ax {
             };
         };
         Self::finish_target(
+            self.pid,
             app,
             Owned(CFRetain(window.0)),
             Owned(CFRetain(candidate.node.0)),
@@ -2028,6 +2523,7 @@ impl Ax {
     // Shared tail of lookup(): validate the node for the step's operation and
     // assemble the Target plus its bounds.
     unsafe fn finish_target(
+        pid: i32,
         app: &Owned,
         window: Owned,
         node: Owned,
@@ -2065,17 +2561,28 @@ impl Ax {
             let direct_write = rc == 0 && settable != 0;
             let value = string_value(node.0, "AXValue");
             let text = step.text.as_deref().ok_or("缺少要填写的文字")?;
-            let plan = write_plan(
+            let window_frame = pilot::frame_of(window.0).ok_or("无法读取目标窗口位置")?;
+            let identity = draft_field_identity(pid, Some(&window), window_frame, &node, frame);
+            let owned = identity
+                .as_ref()
+                .zip(value.as_deref())
+                .is_some_and(|(identity, value)| ledger_owner(identity, value));
+            let plan = write_plan_for_owner(
                 &role,
                 enabled,
                 observe::protected(node.0),
                 direct_write,
                 value.as_deref(),
                 text,
+                owned,
             );
             if !matches!(
                 plan,
-                WritePlan::NoOp | WritePlan::DirectWrite | WritePlan::ReadonlyPaste
+                WritePlan::NoOp
+                    | WritePlan::DirectWrite
+                    | WritePlan::ReadonlyPaste
+                    | WritePlan::ReplaceOwnedDirect
+                    | WritePlan::ReplaceOwnedPaste
             ) {
                 return Err(write_plan_error(plan).into());
             }
@@ -2086,6 +2593,7 @@ impl Ax {
                 value,
                 frame,
                 direct_write,
+                identity,
             })
         } else {
             None
@@ -2532,9 +3040,7 @@ impl Desktop for Ax {
                 self.wait_rechecked = true;
                 let unchanged = match baseline.still_matches(self.pid, true, cancel) {
                     Ok(unchanged) => unchanged,
-                    Err(error) if provisional_wait_error(&error) => {
-                        false
-                    }
+                    Err(error) if provisional_wait_error(&error) => false,
                     Err(error) => {
                         self.clear_wait_cache();
                         return Err(error);
@@ -2836,19 +3342,29 @@ impl Desktop for Ax {
             if front != self.pid && front != std::process::id() as i32 {
                 return Err("目标应用已离开前台，已取消填写".into());
             }
+            let owned_identity = field.owned().cloned();
             let current_role = string(now.node.0, "AXRole");
             let current_value = string_value(now.node.0, "AXValue");
-            let plan = write_plan(
+            let current_owned = current_value
+                .as_deref()
+                .zip(owned_identity.as_ref())
+                .is_some_and(|(value, identity)| ledger_owner(identity, value));
+            let plan = write_plan_for_owner(
                 &current_role,
                 boolean(now.node.0, "AXEnabled"),
                 observe::protected(now.node.0),
                 field.direct_write,
                 current_value.as_deref(),
                 text,
+                current_owned,
             );
             if !matches!(
                 plan,
-                WritePlan::NoOp | WritePlan::DirectWrite | WritePlan::ReadonlyPaste
+                WritePlan::NoOp
+                    | WritePlan::DirectWrite
+                    | WritePlan::ReadonlyPaste
+                    | WritePlan::ReplaceOwnedDirect
+                    | WritePlan::ReplaceOwnedPaste
             ) {
                 return Err(write_plan_error(plan).into());
             }
@@ -2858,9 +3374,12 @@ impl Desktop for Ax {
             if plan == WritePlan::NoOp {
                 return Ok(());
             }
-            let window_frame = pilot::frame_of(now.window.0)
-                .ok_or("无法读取目标窗口位置，已取消填写")?;
-            if !field.direct_write {
+            let window_frame =
+                pilot::frame_of(now.window.0).ok_or("无法读取目标窗口位置，已取消填写")?;
+            if matches!(
+                plan,
+                WritePlan::ReadonlyPaste | WritePlan::ReplaceOwnedPaste
+            ) {
                 let role = string(now.node.0, "AXRole");
                 let before_value = before.value.clone();
                 // Re-run the unique target lookup before focusing so a second
@@ -2873,6 +3392,8 @@ impl Desktop for Ax {
                     || current.frame != now.frame
                     || current_field.direct_write
                     || current_field.value != before_value
+                    || (matches!(plan, WritePlan::ReplaceOwnedPaste)
+                        && current_field.owned() != owned_identity.as_ref())
                 {
                     return Err("目标字段状态已变化，已取消填写".into());
                 }
@@ -2885,6 +3406,8 @@ impl Desktop for Ax {
                     now.frame,
                     &role,
                     &before_value,
+                    text,
+                    owned_identity.as_ref(),
                     cancel,
                 )?;
                 // Focusing can cause an app to rebuild its AX tree. The
@@ -2899,12 +3422,14 @@ impl Desktop for Ax {
                     now.frame,
                     &role,
                     &before_value,
+                    text,
+                    owned_identity.as_ref(),
                     cancel,
                 )? {
                     return Err("粘贴前目标字段状态已变化，已取消填写".into());
                 }
                 pilot::replace_paste(self.pid, text, cancel)?;
-                return verify_pasted_text(
+                let readback = verify_pasted_text(
                     self.pid,
                     field.app.0,
                     Some(&now.window),
@@ -2915,7 +3440,9 @@ impl Desktop for Ax {
                     &before_value,
                     text,
                     cancel,
-                );
+                )?;
+                record_owned_readback(self.pid, Some(&now.window), window_frame, &readback);
+                return Ok(());
             }
             cancel.mark_dispatched();
             let result = AXUIElementSetAttributeValue(
@@ -2944,7 +3471,10 @@ impl Desktop for Ax {
                                 && current.frame == now.frame
                                 && current.field.as_ref().is_some_and(|current| {
                                     current.frame == field.frame
-                                        && same_element(field.focus.as_ref(), current.focus.as_ref())
+                                        && same_element(
+                                            field.focus.as_ref(),
+                                            current.focus.as_ref(),
+                                        )
                                 })
                         }
                         Ok(None) => false,
@@ -2963,7 +3493,10 @@ impl Desktop for Ax {
                                 && current.frame == now.frame
                                 && current.field.as_ref().is_some_and(|current| {
                                     current.frame == field.frame
-                                        && same_element(field.focus.as_ref(), current.focus.as_ref())
+                                        && same_element(
+                                            field.focus.as_ref(),
+                                            current.focus.as_ref(),
+                                        )
                                 })
                         }
                         Ok(None) => false,
@@ -2984,8 +3517,7 @@ impl Desktop for Ax {
                         cancel,
                     )?;
                 let actual = string_value(now.node.0, "AXValue").unwrap_or_default();
-                let allow_extra_line_breaks =
-                    string(now.node.0, "AXRole") == "AXTextArea";
+                let allow_extra_line_breaks = string(now.node.0, "AXRole") == "AXTextArea";
                 let classified = classify_fill(
                     text,
                     &before.value,
@@ -3002,6 +3534,7 @@ impl Desktop for Ax {
                         &now.node,
                         text,
                     );
+                    record_owned_readback(self.pid, Some(&now.window), window_frame, &readback);
                     record_text_readback("success", &readback);
                     return cancel.check();
                 }
@@ -3028,10 +3561,12 @@ impl Desktop for Ax {
                     )?;
                     schedule.finish_scan(readback_elapsed_ms(started_at));
                     if readback.confirmed {
+                        record_owned_readback(self.pid, Some(&now.window), window_frame, &readback);
                         record_text_readback("success", &readback);
                         return cancel.check();
                     }
-                    let strict_now = scan == ReadbackScan::PrePaste
+                    let strict_now = plan == WritePlan::DirectWrite
+                        && scan == ReadbackScan::PrePaste
                         && may_paste_after_strict_scan(
                             classified,
                             &before.value,
@@ -3039,18 +3574,21 @@ impl Desktop for Ax {
                             &readback,
                         );
                     if strict_now
-                        && strict_paste_target(
+                        && strict_direct_paste_target(
                             self.pid,
                             field.app.0,
                             Some(&now.window),
                             window_frame,
                             &now.node,
+                            now.frame,
+                            &before.value,
+                            text,
                             cancel,
                         )?
                     {
                         record_text_readback("strict", &readback);
                         pilot::replace_paste(self.pid, text, cancel)?;
-                        return verify_pasted_text(
+                        let readback = verify_pasted_text(
                             self.pid,
                             field.app.0,
                             Some(&now.window),
@@ -3061,7 +3599,9 @@ impl Desktop for Ax {
                             &before.value,
                             text,
                             cancel,
-                        );
+                        )?;
+                        record_owned_readback(self.pid, Some(&now.window), window_frame, &readback);
+                        return cancel.check();
                     }
                     last_readback = Some(readback);
                 }
@@ -3079,6 +3619,12 @@ impl Desktop for Ax {
                         )?;
                         schedule.finish_scan(READBACK_DEADLINE_MS);
                         if readback.confirmed {
+                            record_owned_readback(
+                                self.pid,
+                                Some(&now.window),
+                                window_frame,
+                                &readback,
+                            );
                             record_text_readback("success", &readback);
                             return cancel.check();
                         }
@@ -3087,29 +3633,31 @@ impl Desktop for Ax {
                     // A setter that returned success with a partial, foreign
                     // or state-changed result is terminal. Never paste a
                     // second copy over an outcome we cannot trust.
-                    if classified.category != FillMismatch::Unchanged
-                        || !before.value.is_empty()
-                    {
+                    if classified.category != FillMismatch::Unchanged || !before.value.is_empty() {
                         if let Some(readback) = &last_readback {
                             record_text_readback("final", readback);
                         }
                         return Err(format_fill_error(classified, text));
                     }
-                    let strict_readback = last_readback.as_ref().is_some_and(|readback| {
-                        may_paste_after_strict_scan(
-                            classified,
-                            &before.value,
-                            !state_changed,
-                            readback,
-                        )
-                    });
+                    let strict_readback = plan == WritePlan::DirectWrite
+                        && last_readback.as_ref().is_some_and(|readback| {
+                            may_paste_after_strict_scan(
+                                classified,
+                                &before.value,
+                                !state_changed,
+                                readback,
+                            )
+                        });
                     if strict_readback
-                        && strict_paste_target(
+                        && strict_direct_paste_target(
                             self.pid,
                             field.app.0,
                             Some(&now.window),
                             window_frame,
                             &now.node,
+                            now.frame,
+                            &before.value,
+                            text,
                             cancel,
                         )?
                     {
@@ -3117,7 +3665,7 @@ impl Desktop for Ax {
                             record_text_readback("strict", readback);
                         }
                         pilot::replace_paste(self.pid, text, cancel)?;
-                        return verify_pasted_text(
+                        let readback = verify_pasted_text(
                             self.pid,
                             field.app.0,
                             Some(&now.window),
@@ -3128,7 +3676,9 @@ impl Desktop for Ax {
                             &before.value,
                             text,
                             cancel,
-                        );
+                        )?;
+                        record_owned_readback(self.pid, Some(&now.window), window_frame, &readback);
+                        return cancel.check();
                     }
                     if let Some(readback) = &last_readback {
                         record_text_readback("final", readback);
@@ -3184,7 +3734,7 @@ pub(super) unsafe fn verify_pasted_text(
     before: &str,
     text: &str,
     cancel: &Cancel,
-) -> Result<(), String> {
+) -> Result<TextReadback, String> {
     let started_at = Instant::now();
     let deadline = started_at + Duration::from_millis(READBACK_DEADLINE_MS);
     let mut schedule = ReadbackSchedule::default();
@@ -3211,27 +3761,19 @@ pub(super) unsafe fn verify_pasted_text(
             allow_extra_line_breaks,
         );
         if classified.category == FillMismatch::Exact {
-            let readback =
-                original_exact_readback(pid, app, window, window_frame, focus, text);
+            let readback = original_exact_readback(pid, app, window, window_frame, focus, text);
             record_text_readback("success", &readback);
-            return Ok(());
+            return Ok(readback);
         }
-        let scan = schedule.decide_after_paste(classified.category, readback_elapsed_ms(started_at));
+        let scan =
+            schedule.decide_after_paste(classified.category, readback_elapsed_ms(started_at));
         if scan != ReadbackScan::None {
-            let readback = confirm_written_text(
-                pid,
-                app,
-                window,
-                window_frame,
-                focus,
-                node.0,
-                text,
-                cancel,
-            )?;
+            let readback =
+                confirm_written_text(pid, app, window, window_frame, focus, node.0, text, cancel)?;
             schedule.finish_scan(readback_elapsed_ms(started_at));
             if readback.confirmed {
                 record_text_readback("success", &readback);
-                return Ok(());
+                return Ok(readback);
             }
             last_readback = Some(readback);
         }
@@ -3250,7 +3792,7 @@ pub(super) unsafe fn verify_pasted_text(
                 schedule.finish_scan(READBACK_DEADLINE_MS);
                 if readback.confirmed {
                     record_text_readback("success", &readback);
-                    return Ok(());
+                    return Ok(readback);
                 }
                 last_readback = Some(readback);
             }
@@ -3262,23 +3804,27 @@ pub(super) unsafe fn verify_pasted_text(
                 format_fill_reason(classified, text)
             ));
         }
-        let pause = Duration::from_millis(40)
-            .min(deadline.saturating_duration_since(Instant::now()));
+        let pause =
+            Duration::from_millis(40).min(deadline.saturating_duration_since(Instant::now()));
         if !pause.is_zero() {
             std::thread::sleep(pause);
         }
     }
 }
 
-/// Re-check every precondition immediately before the one permitted paste.
-/// A full-window scan can take hundreds of milliseconds, during which the
-/// foreground app, window geometry, focus, or protection state may change.
-pub(super) unsafe fn strict_paste_target(
+/// Re-check every precondition immediately before the one permitted paste
+/// fallback after a direct AXValue write to an originally empty field. This
+/// path is only for `WritePlan::DirectWrite`; owned-draft replacement and
+/// read-only fields use the dedicated strict paste helpers instead.
+pub(super) unsafe fn strict_direct_paste_target(
     pid: i32,
     app: Obj,
     window: Option<&Owned>,
     window_frame: NSRect,
     focus: &Owned,
+    expected_frame: NSRect,
+    before: &str,
+    target: &str,
     cancel: &Cancel,
 ) -> Result<bool, String> {
     cancel.check()?;
@@ -3303,16 +3849,44 @@ pub(super) unsafe fn strict_paste_target(
     if !CFEqual(node.0, focus.0) {
         return Ok(false);
     }
-    Ok(ax_text_role(&string(node.0, "AXRole"))
-        && boolean(node.0, "AXEnabled") != Some(false)
-        && string(node.0, "AXSubrole") != "AXSecureTextField"
-        && boolean(node.0, "AXProtectedContent") != Some(true))
+    if pilot::frame_of(node.0) != Some(expected_frame) {
+        return Ok(false);
+    }
+    let role = string(node.0, "AXRole");
+    let value = string_value(node.0, "AXValue");
+    let direct_write = ax_value_directly_writable(node.0);
+    let enabled = boolean(node.0, "AXEnabled");
+    let protected = observe::protected(node.0);
+    let plan = write_plan_for_owner(
+        &role,
+        enabled,
+        protected,
+        direct_write,
+        Some(before),
+        target,
+        false,
+    );
+    Ok(value.as_deref() == Some(before)
+        && plan == WritePlan::DirectWrite
+        && strict_direct_paste_preconditions(
+            direct_write,
+            before,
+            target,
+            &role,
+            enabled,
+            protected,
+        ))
 }
 
 struct PasteCandidate {
     node: Owned,
     frame: NSRect,
     role: String,
+    value: String,
+    identity: Option<DraftFieldIdentity>,
+    direct_write: bool,
+    enabled: Option<bool>,
+    protected: bool,
 }
 
 pub(super) unsafe fn ax_value_directly_writable(node: Obj) -> bool {
@@ -3322,14 +3896,21 @@ pub(super) unsafe fn ax_value_directly_writable(node: Obj) -> bool {
         && settable != 0
 }
 
-/// Re-scan the target window and require exactly one empty, unprotected,
-/// read-only text node with the original role and frame. A same-shape
-/// replacement node is accepted, but a second field or a moved editor is not.
+/// Re-scan the target window and require exactly one unprotected text node
+/// with the expected role, frame and field identity. A same-shape replacement
+/// node is accepted, but a second field, a moved editor, a changed value or a
+/// stale ownership claim is not.
 unsafe fn unique_readonly_paste_candidate(
+    pid: i32,
     app: Obj,
     window: &Owned,
+    window_frame: NSRect,
+    expected_node: &Owned,
     expected_role: &str,
     expected_frame: NSRect,
+    target: &str,
+    before: &str,
+    owned_identity: Option<&DraftFieldIdentity>,
     cancel: &Cancel,
 ) -> Result<PasteCandidate, String> {
     cancel.check()?;
@@ -3337,14 +3918,21 @@ unsafe fn unique_readonly_paste_candidate(
         return Err("目标不是普通文本编辑区".into());
     }
     let current = current_window(app).ok().flatten();
-    let window_frame = pilot::frame_of(window.0).ok_or("无法读取目标窗口位置")?;
     if !current
         .as_ref()
         .is_some_and(|current| CFEqual(current.0, window.0))
+        || pilot::frame_of(window.0) != Some(window_frame)
     {
         return Err("目标窗口已变化".into());
     }
-    let scan = stable_window_inventory(app, window, cancel)?;
+    let expected_identity = draft_field_identity(
+        pid,
+        Some(window),
+        window_frame,
+        expected_node,
+        expected_frame,
+    );
+    let scan = stable_window_inventory(pid, app, window, cancel)?;
     if scan.protected {
         return Err("窗口中发现受保护字段，拒绝自动粘贴".into());
     }
@@ -3356,8 +3944,6 @@ unsafe fn unique_readonly_paste_candidate(
                 && candidate.frame == expected_frame
                 && candidate.enabled != Some(false)
                 && !candidate.protected
-                && candidate.value.is_empty()
-                && !candidate.direct_write
         })
         .collect();
     let current = current_window(app).ok().flatten();
@@ -3370,15 +3956,47 @@ unsafe fn unique_readonly_paste_candidate(
     }
     let [candidate] = candidates.as_slice() else {
         return Err(if candidates.is_empty() {
-            "粘贴目标已变化或不再为空".into()
+            "粘贴目标已变化或不再存在".into()
         } else {
             "发现多个同形状的安全文本目标，已停止粘贴".into()
         });
     };
+    let candidate = *candidate;
+    let ledger_matches = candidate.identity.as_ref().is_some_and(|identity| {
+        owned_identity.is_some_and(|owned| identity == owned)
+            && ledger_owner(identity, &candidate.value)
+    });
+    let proven_field = expected_identity
+        .as_ref()
+        .is_some_and(|identity| candidate.identity.as_ref() == Some(identity));
+    if !proven_field {
+        return Err("粘贴目标的字段身份与预期不一致".into());
+    }
+    if candidate.value != before {
+        return Err("粘贴目标内容已变化".into());
+    }
+    if !readonly_paste_preconditions(
+        candidate.direct_write,
+        &candidate.value,
+        target,
+        &candidate.role,
+        candidate.enabled,
+        candidate.protected,
+        candidate.identity.as_ref(),
+        owned_identity,
+        ledger_matches,
+    ) {
+        return Err("粘贴目标不满足草稿归属或输入安全条件".into());
+    }
     Ok(PasteCandidate {
         node: Owned(CFRetain(candidate.node.0)),
         frame: candidate.frame,
         role: candidate.role.clone(),
+        value: candidate.value.clone(),
+        identity: candidate.identity.clone(),
+        direct_write: candidate.direct_write,
+        enabled: candidate.enabled,
+        protected: candidate.protected,
     })
 }
 
@@ -3394,15 +4012,32 @@ pub(super) unsafe fn focus_readonly_paste_target(
     expected_frame: NSRect,
     expected_role: &str,
     before: &str,
+    target: &str,
+    owned_identity: Option<&DraftFieldIdentity>,
     cancel: &Cancel,
 ) -> Result<Owned, String> {
     cancel.check()?;
+    let identity = draft_field_identity(
+        pid,
+        Some(window),
+        window_frame,
+        expected_node,
+        expected_frame,
+    );
+    let ledger_matches = identity
+        .as_ref()
+        .zip(owned_identity)
+        .is_some_and(|(identity, owned)| identity == owned && ledger_owner(identity, before));
     if !readonly_paste_preconditions(
         ax_value_directly_writable(expected_node.0),
         before,
+        target,
         expected_role,
         boolean(expected_node.0, "AXEnabled"),
         observe::protected(expected_node.0),
+        identity.as_ref(),
+        owned_identity,
+        ledger_matches,
     ) {
         return Err("目标字段不满足安全粘贴条件".into());
     }
@@ -3419,14 +4054,20 @@ pub(super) unsafe fn focus_readonly_paste_target(
         return Err("目标窗口已变化，未执行聚焦".into());
     }
     let candidate = unique_readonly_paste_candidate(
+        pid,
         app,
         window,
+        window_frame,
+        expected_node,
         expected_role,
         expected_frame,
+        target,
+        before,
+        owned_identity,
         cancel,
     )?;
-    let already_focused = attr(app, "AXFocusedUIElement")
-        .is_some_and(|focus| CFEqual(focus.0, candidate.node.0));
+    let already_focused =
+        attr(app, "AXFocusedUIElement").is_some_and(|focus| CFEqual(focus.0, candidate.node.0));
     if !already_focused {
         let key = ns("AXFocused");
         let result = AXUIElementSetAttributeValue(
@@ -3435,7 +4076,9 @@ pub(super) unsafe fn focus_readonly_paste_target(
             kCFBooleanTrue,
         );
         if result != 0 {
-            return Err(format!("聚焦只读输入区失败（AX 错误 {result}），未执行粘贴"));
+            return Err(format!(
+                "聚焦只读输入区失败（AX 错误 {result}），未执行粘贴"
+            ));
         }
     }
     let deadline = Instant::now() + Duration::from_millis(900);
@@ -3454,14 +4097,33 @@ pub(super) unsafe fn focus_readonly_paste_target(
             return Err("聚焦后目标窗口已变化，未执行粘贴".into());
         }
         let focus = attr(app, "AXFocusedUIElement");
-        if focus.as_ref().is_some_and(|focus| CFEqual(focus.0, candidate.node.0)) {
+        if focus
+            .as_ref()
+            .is_some_and(|focus| CFEqual(focus.0, candidate.node.0))
+        {
             let value = string_value(candidate.node.0, "AXValue").ok_or("无法读取字段")?;
+            let current_identity = draft_field_identity(
+                pid,
+                Some(window),
+                window_frame,
+                &candidate.node,
+                candidate.frame,
+            );
+            let ledger_matches = candidate.identity.as_ref().is_some_and(|identity| {
+                current_identity.as_ref() == Some(identity)
+                    && owned_identity.is_some_and(|owned| identity == owned)
+                    && ledger_owner(identity, &value)
+            });
             if !readonly_paste_preconditions(
                 ax_value_directly_writable(candidate.node.0),
                 &value,
+                target,
                 &candidate.role,
                 boolean(candidate.node.0, "AXEnabled"),
                 observe::protected(candidate.node.0),
+                current_identity.as_ref(),
+                owned_identity,
+                ledger_matches,
             ) {
                 return Err("聚焦后输入区发生变化，未执行粘贴".into());
             }
@@ -3484,6 +4146,8 @@ pub(super) unsafe fn strict_readonly_paste_target(
     expected_frame: NSRect,
     expected_role: &str,
     before: &str,
+    target: &str,
+    owned_identity: Option<&DraftFieldIdentity>,
     cancel: &Cancel,
 ) -> Result<bool, String> {
     cancel.check()?;
@@ -3507,23 +4171,41 @@ pub(super) unsafe fn strict_readonly_paste_target(
         return Ok(false);
     }
     let candidate = unique_readonly_paste_candidate(
+        pid,
         app,
         window,
+        window_frame,
+        focused,
         expected_role,
         expected_frame,
+        target,
+        before,
+        owned_identity,
         cancel,
     )?;
     if !CFEqual(candidate.node.0, focused.0) {
         return Ok(false);
     }
     let value = string_value(focused.0, "AXValue").ok_or("无法读取字段")?;
+    let identity = draft_field_identity(pid, Some(window), window_frame, focused, expected_frame);
+    let ledger_matches = identity.as_ref().is_some_and(|identity| {
+        owned_identity.is_some_and(|owned| identity == owned) && ledger_owner(identity, &value)
+    });
     Ok(readonly_paste_preconditions(
         ax_value_directly_writable(focused.0),
         &value,
+        target,
         &candidate.role,
         boolean(focused.0, "AXEnabled"),
         observe::protected(focused.0),
-    ) && before.is_empty())
+        identity.as_ref(),
+        owned_identity,
+        ledger_matches,
+    ) && candidate.value == before
+        && candidate.identity == identity
+        && candidate.direct_write == ax_value_directly_writable(focused.0)
+        && candidate.enabled == boolean(focused.0, "AXEnabled")
+        && candidate.protected == observe::protected(focused.0))
 }
 
 pub(super) fn format_fill_reason(result: FillResult, expected: &str) -> String {
@@ -3538,7 +4220,11 @@ pub(super) fn format_fill_reason(result: FillResult, expected: &str) -> String {
         FillMismatch::Empty => format!(
             "读回空值，未达到完整预期值（预期 {} 行{}，实际 {} 行{}；首个差异位置 {:?}）",
             result.expected_lines,
-            if expected.contains('\r') { "，含 CR" } else { "" },
+            if expected.contains('\r') {
+                "，含 CR"
+            } else {
+                ""
+            },
             result.actual_lines,
             if expected.ends_with(['\n', '\r']) {
                 "，含尾部换行"
@@ -3547,9 +4233,7 @@ pub(super) fn format_fill_reason(result: FillResult, expected: &str) -> String {
             },
             result.first_diff
         ),
-        FillMismatch::StateChanged => {
-            "填写后目标窗口、焦点或应用状态已变化，结果不确定".into()
-        }
+        FillMismatch::StateChanged => "填写后目标窗口、焦点或应用状态已变化，结果不确定".into(),
     }
 }
 
@@ -3604,13 +4288,14 @@ mod tests {
         let mut budget = ScanBudget::new();
         assert_eq!(
             budget
-                .admit_at(1, AX_SCAN_TIME_LIMIT.saturating_sub(Duration::from_millis(1)))
+                .admit_at(
+                    1,
+                    AX_SCAN_TIME_LIMIT.saturating_sub(Duration::from_millis(1))
+                )
                 .unwrap(),
             ScanAdmission::Visit
         );
-        let error = budget
-            .admit_at(2, AX_SCAN_TIME_LIMIT)
-            .unwrap_err();
+        let error = budget.admit_at(2, AX_SCAN_TIME_LIMIT).unwrap_err();
         assert!(error.starts_with("[BLOCKED_OBSERVATION_INCOMPLETE]"));
         assert_eq!(budget.nodes, 1);
     }
@@ -3698,12 +4383,7 @@ mod tests {
     #[test]
     fn incomplete_wait_state_is_explicit_and_cleared_with_the_cache() {
         let (tx, _rx) = UiSender::channel();
-        let mut ax = Ax::new(
-            42,
-            tx,
-            1,
-            NSSize::new(1440., 900.),
-        );
+        let mut ax = Ax::new(42, tx, 1, NSSize::new(1440., 900.));
 
         ax.wait_incomplete = true;
         ax.clear_wait_cache();
@@ -3765,24 +4445,12 @@ mod tests {
 
     #[test]
     fn fill_classification_is_exact_and_lossless() {
-        let result = classify_fill(
-            "  alpha\r\nbeta\n",
-            "old",
-            "  alpha\r\nbeta\n",
-            false,
-            true,
-        );
+        let result = classify_fill("  alpha\r\nbeta\n", "old", "  alpha\r\nbeta\n", false, true);
         assert_eq!(result.category, FillMismatch::Exact);
         assert_eq!(result.expected_lines, 3);
         assert_eq!(result.actual_lines, 3);
 
-        let trimmed = classify_fill(
-            "  alpha\r\nbeta\n",
-            "old",
-            "alpha\r\nbeta",
-            false,
-            true,
-        );
+        let trimmed = classify_fill("  alpha\r\nbeta\n", "old", "alpha\r\nbeta", false, true);
         assert_eq!(trimmed.category, FillMismatch::UnknownNonEmpty);
         assert_eq!(trimmed.first_diff, Some(0));
     }
@@ -3905,25 +4573,11 @@ mod tests {
             WritePlan::NoOp
         );
         assert_eq!(
-            write_plan(
-                "AXTextArea",
-                Some(true),
-                false,
-                true,
-                Some(""),
-                "新内容"
-            ),
+            write_plan("AXTextArea", Some(true), false, true, Some(""), "新内容"),
             WritePlan::DirectWrite
         );
         assert_eq!(
-            write_plan(
-                "AXTextArea",
-                Some(true),
-                false,
-                false,
-                Some(""),
-                "新内容"
-            ),
+            write_plan("AXTextArea", Some(true), false, false, Some(""), "新内容"),
             WritePlan::ReadonlyPaste
         );
         assert_eq!(
@@ -3937,6 +4591,234 @@ mod tests {
             ),
             WritePlan::RejectExistingDraft
         );
+    }
+
+    fn draft_identity(pid: i32, frame: [u64; 4]) -> DraftFieldIdentity {
+        DraftFieldIdentity {
+            pid,
+            window_identity: "window-a".into(),
+            field_identity: "field-a".into(),
+            frame,
+        }
+    }
+
+    #[test]
+    fn draft_ledger_requires_exact_identity_and_dual_hash_match() {
+        let mut ledger = DraftLedger::new();
+        let identity = draft_identity(7, [1, 2, 3, 4]);
+        let other_identity = draft_identity(7, [1, 2, 3, 5]);
+        let original = DraftFingerprint::text("已确认草稿");
+        ledger.record(identity.clone(), original);
+        assert!(ledger.owner_direct(&identity, original));
+        assert!(!ledger.owner_direct(&other_identity, original));
+        assert!(!ledger.owner_direct(&identity, DraftFingerprint::text("已确认草稿（变更）")));
+        assert_eq!(
+            ledger.owner_direct(&identity, original),
+            true,
+            "matching ownership should be reusable"
+        );
+    }
+
+    #[test]
+    fn draft_ledger_records_only_confirmed_nonempty_actual_readback() {
+        let mut ledger = DraftLedger::new();
+        let identity = draft_identity(9, [2, 3, 4, 5]);
+        let requested = "请求文本";
+        let actual = "实际读回文本";
+        let mut readback = readback();
+        readback.confirmed = false;
+        readback.exact_value = Some(actual.into());
+        record_readback_for_identity(&mut ledger, Some(identity.clone()), &readback);
+        assert!(!ledger.owner_direct(&identity, DraftFingerprint::text(requested)));
+        assert!(!ledger.owner_direct(&identity, DraftFingerprint::text(actual)));
+
+        readback.confirmed = true;
+        readback.exact_proven = true;
+        record_readback_for_identity(&mut ledger, Some(identity.clone()), &readback);
+        assert!(ledger.owner_direct(&identity, DraftFingerprint::text(actual)));
+        assert!(!ledger.owner_direct(&identity, DraftFingerprint::text(requested)));
+
+        let empty = self::readback();
+        let mut empty = empty;
+        empty.confirmed = true;
+        empty.exact_value = Some(String::new());
+        let other = draft_identity(10, [2, 3, 4, 5]);
+        record_readback_for_identity(&mut ledger, Some(other.clone()), &empty);
+        assert!(!ledger.owner_direct(&other, DraftFingerprint::text("")));
+    }
+
+    #[test]
+    fn draft_ledger_normalizes_rich_editor_breaks_by_actual_value() {
+        let mut ledger = DraftLedger::new();
+        let identity = draft_identity(11, [3, 4, 5, 6]);
+        let requested = "第一行第二行";
+        let actual = "第一行\n第二行";
+        assert!(text_content_match(requested, actual, true).0);
+        let mut readback = readback();
+        readback.confirmed = true;
+        readback.exact_proven = true;
+        readback.exact_value = Some(actual.into());
+        record_readback_for_identity(&mut ledger, Some(identity.clone()), &readback);
+        assert!(ledger.owner_direct(&identity, DraftFingerprint::text(actual)));
+        assert!(!ledger.owner_direct(&identity, DraftFingerprint::text(requested)));
+    }
+
+    #[test]
+    fn draft_ledger_evicts_the_oldest_entry_at_capacity() {
+        let mut ledger = DraftLedger::new();
+        for index in 0..DRAFT_LEDGER_CAPACITY {
+            let identity = draft_identity(20 + index as i32, [index as u64 + 1, 0, 0, 0]);
+            ledger.record(identity, DraftFingerprint::text(&format!("draft-{index}")));
+        }
+        assert_eq!(ledger.entries.len(), DRAFT_LEDGER_CAPACITY);
+        let newest = draft_identity(20 + DRAFT_LEDGER_CAPACITY as i32, [999, 0, 0, 0]);
+        ledger.record(newest.clone(), DraftFingerprint::text("newest"));
+        assert_eq!(ledger.entries.len(), DRAFT_LEDGER_CAPACITY);
+        let oldest = draft_identity(20, [1, 0, 0, 0]);
+        assert!(!ledger.owner_direct(&oldest, DraftFingerprint::text("draft-0")));
+        assert!(ledger.owner_direct(&newest, DraftFingerprint::text("newest")));
+    }
+
+    #[test]
+    fn write_plan_for_owner_distinguishes_owned_replacement_routes() {
+        assert_eq!(
+            write_plan_for_owner(
+                "AXTextArea",
+                Some(true),
+                false,
+                true,
+                Some("旧草稿"),
+                "新草稿",
+                true
+            ),
+            WritePlan::ReplaceOwnedDirect
+        );
+        assert_eq!(
+            write_plan_for_owner(
+                "AXTextArea",
+                Some(true),
+                false,
+                false,
+                Some("旧草稿"),
+                "新草稿",
+                true
+            ),
+            WritePlan::ReplaceOwnedPaste
+        );
+        assert_eq!(
+            write_plan_for_owner(
+                "AXTextArea",
+                Some(true),
+                false,
+                true,
+                Some("旧草稿"),
+                "新草稿",
+                false
+            ),
+            WritePlan::RejectExistingDraft
+        );
+        assert_eq!(
+            write_plan_for_owner(
+                "AXTextArea",
+                Some(true),
+                false,
+                true,
+                Some(""),
+                "新草稿",
+                true
+            ),
+            WritePlan::DirectWrite
+        );
+        assert_eq!(
+            write_plan_for_owner("AXTextArea", Some(true), false, true, None, "新草稿", true),
+            WritePlan::RejectUnknownValue
+        );
+    }
+
+    #[test]
+    fn readonly_paste_preconditions_allow_empty_or_owned_only() {
+        let identity = draft_identity(30, [1, 2, 3, 4]);
+        assert!(readonly_paste_preconditions(
+            false,
+            "",
+            "新内容",
+            "AXTextArea",
+            Some(true),
+            false,
+            Some(&identity),
+            None,
+            false
+        ));
+        assert!(readonly_paste_preconditions(
+            false,
+            "旧草稿",
+            "新内容",
+            "AXTextArea",
+            Some(true),
+            false,
+            Some(&identity),
+            Some(&identity),
+            true
+        ));
+        assert!(!readonly_paste_preconditions(
+            false,
+            "旧草稿",
+            "新内容",
+            "AXTextArea",
+            Some(true),
+            false,
+            Some(&identity),
+            None,
+            false
+        ));
+        assert!(!readonly_paste_preconditions(
+            false,
+            "旧草稿",
+            "新内容",
+            "AXTextArea",
+            Some(true),
+            false,
+            Some(&identity),
+            Some(&identity),
+            false
+        ));
+        assert!(
+            readonly_paste_preconditions(
+                false,
+                "新内容",
+                "新内容",
+                "AXTextArea",
+                Some(true),
+                false,
+                Some(&identity),
+                None,
+                false
+            ) == false
+        );
+        assert!(!readonly_paste_preconditions(
+            true,
+            "",
+            "新内容",
+            "AXTextArea",
+            Some(true),
+            false,
+            None,
+            None,
+            false
+        ));
+    }
+
+    #[test]
+    fn readback_metrics_never_include_field_contents_or_refs() {
+        let mut evidence = readback();
+        evidence.confirmed = true;
+        evidence.exact_value = Some("敏感草稿正文".into());
+        let metrics = readback_metrics(&evidence);
+        let serialized = metrics.to_string();
+        assert!(!serialized.contains("敏感草稿正文"));
+        assert!(!serialized.contains("exact_value"));
+        assert!(!serialized.contains("exact_node"));
+        assert!(!serialized.contains("exact_frame"));
     }
 
     fn readback() -> TextReadback {
@@ -3956,6 +4838,10 @@ mod tests {
             exact_matches: 0,
             newline_adjusted: false,
             confirmed: false,
+            exact_value: None,
+            exact_node: None,
+            exact_frame: None,
+            exact_proven: false,
         }
     }
 
@@ -4141,11 +5027,15 @@ mod tests {
         value: Option<&str>,
     ) -> ScannedTextNode {
         ScannedTextNode {
+            node: None,
+            frame: None,
             role: role.into(),
             protected: false,
             enabled,
             available,
             value: value.map(str::to_owned),
+            #[cfg(test)]
+            test_node: None,
         }
     }
 
@@ -4172,7 +5062,13 @@ mod tests {
         );
         assert!(!window_text_confirms("完整资料", &duplicate));
 
-        for value in [None, Some(""), Some("完整"), Some("完整资料（部分）"), Some("不同内容")] {
+        for value in [
+            None,
+            Some(""),
+            Some("完整"),
+            Some("完整资料（部分）"),
+            Some("不同内容"),
+        ] {
             let partial = scan(
                 true,
                 true,
@@ -4245,15 +5141,7 @@ mod tests {
 
     #[test]
     fn window_scan_rejects_truncation_protection_and_context_changes() {
-        let exact = || {
-            vec![node(
-                "AXTextArea",
-                true,
-                true,
-                true,
-                Some("完整资料"),
-            )]
-        };
+        let exact = || vec![node("AXTextArea", true, true, true, Some("完整资料"))];
         assert!(!window_text_confirms(
             "完整资料",
             &scan(true, true, false, false, exact())
@@ -4272,4 +5160,103 @@ mod tests {
         ));
     }
 
+    fn provenance_node(value: Option<&str>, frame: NSRect, test_node: u64) -> ScannedTextNode {
+        let mut candidate = node("AXTextArea", true, true, true, value);
+        candidate.frame = Some(frame);
+        candidate.test_node = Some(test_node);
+        candidate
+    }
+
+    fn target_provenance<'a>(
+        original: NodeToken<'a>,
+        original_frame: NSRect,
+        focus: NodeToken<'a>,
+        current_focus: Option<NodeToken<'a>>,
+    ) -> WindowMatchProvenance<'a> {
+        WindowMatchProvenance {
+            original: Some(original),
+            original_frame: Some(original_frame),
+            original_role: "AXTextArea",
+            target_focus: Some(focus),
+            current_focus,
+        }
+    }
+
+    #[test]
+    fn exact_readback_requires_proven_target_not_a_same_value_field() {
+        let target_frame = NSRect::new(NSPoint::new(10., 20.), NSSize::new(120., 30.));
+        let other_frame = NSRect::new(NSPoint::new(300., 20.), NSSize::new(120., 30.));
+        let original = NodeToken::Test(1);
+        let focus = NodeToken::Test(2);
+
+        // The original field still exists without the value. A same-value
+        // field elsewhere in the completed window must not confirm the write.
+        let unchanged_with_other = scan(
+            true,
+            true,
+            true,
+            false,
+            vec![
+                provenance_node(Some(""), target_frame, 1),
+                provenance_node(Some("完整资料"), other_frame, 3),
+            ],
+        );
+        let mismatch = window_content_matches(
+            "完整资料",
+            &unchanged_with_other,
+            target_provenance(original, target_frame, focus, Some(focus)),
+        );
+        assert_eq!(mismatch.matches, 1);
+        assert!(!mismatch.target_confirmed);
+        assert!(mismatch.node.is_none());
+
+        // A rich editor may replace the AX node at the original geometry.
+        // That replacement is provenance and confirms the exact value.
+        let replaced = scan(
+            true,
+            true,
+            true,
+            false,
+            vec![provenance_node(Some("完整资料"), target_frame, 4)],
+        );
+        let confirmed = window_content_matches(
+            "完整资料",
+            &replaced,
+            target_provenance(original, target_frame, focus, Some(focus)),
+        );
+        assert_eq!(confirmed.matches, 1);
+        assert!(confirmed.target_confirmed);
+        assert_eq!(confirmed.frame, Some(target_frame));
+
+        // Once the original node is gone, a matching replacement at another
+        // geometry is still an unrelated field and cannot spoof success.
+        let different_frame = scan(
+            true,
+            true,
+            true,
+            false,
+            vec![provenance_node(Some("完整资料"), other_frame, 5)],
+        );
+        let unrelated = window_content_matches(
+            "完整资料",
+            &different_frame,
+            target_provenance(original, target_frame, focus, Some(focus)),
+        );
+        assert_eq!(unrelated.matches, 1);
+        assert!(!unrelated.target_confirmed);
+        assert!(unrelated.node.is_none());
+    }
+
+    #[test]
+    fn draft_ledger_rejects_confirmed_readback_without_exact_provenance() {
+        let mut ledger = DraftLedger::new();
+        let identity = draft_identity(12, [4, 5, 6, 7]);
+        let actual = "实际读回文本";
+        let mut readback = readback();
+        readback.confirmed = true;
+        readback.exact_value = Some(actual.into());
+        readback.exact_proven = false;
+        record_readback_for_identity(&mut ledger, Some(identity.clone()), &readback);
+        assert!(!ledger.owner_direct(&identity, DraftFingerprint::text(actual)));
+    }
 }

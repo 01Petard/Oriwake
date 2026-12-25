@@ -105,7 +105,9 @@ impl DecisionStats {
                 let function = &call["function"];
                 if call["id"].as_str().is_some_and(|s| !s.is_empty())
                     || function["name"].as_str().is_some_and(|s| !s.is_empty())
-                    || function["arguments"].as_str().is_some_and(|s| !s.is_empty())
+                    || function["arguments"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
                 {
                     tool_event = true;
                 }
@@ -125,14 +127,15 @@ impl DecisionStats {
                 self.first_delta_ms = Some(elapsed_ms);
             }
             if let Some(previous) = self.last_nonempty_ms {
-                self.max_gap_ms = self
-                    .max_gap_ms
-                    .max(elapsed_ms.saturating_sub(previous));
+                self.max_gap_ms = self.max_gap_ms.max(elapsed_ms.saturating_sub(previous));
             }
             self.last_nonempty_ms = Some(elapsed_ms);
             self.last_delta_ms = Some(elapsed_ms);
         }
-        if choice["finish_reason"].as_str().is_some_and(|s| !s.is_empty()) {
+        if choice["finish_reason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+        {
             self.finish_reason_ms = Some(elapsed_ms);
         }
     }
