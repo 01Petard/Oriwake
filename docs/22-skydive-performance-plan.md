@@ -380,3 +380,27 @@ P0 是后续排期依据，不预设每阶段天数。首先处理普通任务�
 - 真机脚本 `scripts/check-calculator.py`、`scripts/check-conversation.py`、`scripts/check-browser-dialogue.py` 和 `scripts/check-screen-read.py` 尚未执行：最终复核桌面仍为 `locked=true`，无法进行真实界面交互。上述自动化与签名构建不能替代解锁后的浏览器写入、草稿保护、语音续接和看屏回归。
 
 这轮修复提高了“写入已核实”和“不能写入时立即停止”的确定性，但没有补齐 OpenAI Skydive 的整体体验差距。仍缺少连续桌面视频与双向音频模型输入、执行期间实时打断与改口、统一观察快照和单写者动作代次、长时间真实麦克风会话、动态画布和陌生纯视觉应用的同机证据；也仍没有官方 Skydive 与 WaLi 在同题、同条件下双方均完成的成功率、误操作率与 P50/P95 对照。桌面解锁后应先补跑四套真机脚本，再以固定任务集继续验收，不能仅凭本轮单测和签名构建宣称已经达到 Skydive 级别。
+
+## 23. 第二十三轮：统一动作票据、捕获代次与单写者提交边界
+
+本轮按“一个问题一项实现、验证后再进入下一项”的顺序，只完成第 1 项：把外层任务、`screen_task`、导航、窗口切换和工作簿动作收口到同一套动作身份、观察快照、派发与提交边界。目标是先消除重复提交、迟到动作、旧画面驱动新动作和用户采集被任务采集误停等可靠性问题，再继续处理后续体验差距。
+
+- 新增 `src/coordinator.rs`，定义 `SessionId`、`TaskId`、`IntentId`、`SnapshotId`、`ActionId`、`ObservationSnapshot`、`ActionTicket`、`ActionLease` 与终态 `ActionOutcome::{Unsubmitted, Succeeded, Failed, Unknown}`。写动作必须先从当前观察快照申请唯一动作槽位，经过一次派发，并回传唯一的终态回执；不同会话、任务、意图、观察代次或修订号的票据不能相互替代。
+- `CommitGate` 将停止、改口、完成和新动作申请放在同一条线性化边界上。动作未派发时被停止或改口，会形成一次 `Failed` 并阻止迟到派发；动作已派发后失去执行所有权，会转为粘性 `Unknown`，禁止重放写动作。`Unknown` 状态下只读观察仍可继续，但新的写动作必须先被拒绝。回执只接受一次，迟到或乱序回执不能改变已完成的动作状态；外层任务和内层 `screen_task` 也不能各自持有互相冲突的写槽位。
+- 捕获路径引入 `CaptureToken`、`CaptureStamp` 与 `FrameMark`，区分用户采集和任务采集的所有权。旧启动回调、旧帧回调和旧停止回调不能清除或替换新代次的采集；任务只能复用或停止自己拥有的流，不能误停用户发起的采集。预取、OCR、AX 读取和滚动读回都绑定捕获代次与帧水位。
+- 动作完成后旧观察快照立即失效；滚动核验必须使用同一捕获代次且晚于动作的新帧。指针移动和滚轮事件都经过受审计的原始投递入口，每次最终投递前重新检查前台 PID 与窗口遮挡目标，避免派发后前台切换时把输入落到错误应用。
+- 文件写入增加独占边界：`copy_file_exclusive` 使用 `create_new(true)`，`rename_exclusive` 在 macOS 上使用 `renamex_np(RENAME_EXCL)`，新建目录使用原子创建，工作簿创建前校验动作票据。目标已经存在时拒绝覆盖或移动，不能把原子失败伪装成成功。原生直接写入失败后不再退化为键盘二次粘贴，避免一次失败尝试变成两次提交。
+- 回归覆盖动作槽位竞争、停止/改口/完成竞态、迟到与乱序回执、粘性 `Unknown`、只读放行、嵌套写入隔离、旧捕获代次隔离、任务与用户采集所有权、动作后快照失效、滚动批处理校验、独占复制/移动/目录创建，以及工作簿动作票据约束。
+
+验证与构建结果：
+
+- `cargo fmt` 已执行；`cargo test --locked --no-fail-fast` 共 379 项，376 项通过、0 项失败、3 项按既有网络配置跳过。
+- `cargo clippy --locked --tests -- -D clippy::correctness` 门禁通过，保留 68 条非门禁的死代码、参数数量和风格类警告。
+- `git diff --check` 通过。
+- `bash scripts/build.sh` 完成签名构建；`codesign --verify --deep --strict --verbose=2 dist/WaLi-Skydive.app` 通过。签名身份为 `Developer ID Application: zhengwei fu (JSDS36J48S)`，Bundle Identifier 为 `cn.xiaofuge.ai`，Team ID 为 `JSDS36J48S`。
+- `target/release/wali-skydive` 的 SHA-256 为 `dc381c11d0998a7b20b7848892b6568fc01299d870168e25bcd86e58cfd7eecd`；`dist/WaLi-Skydive.app/Contents/Resources/build-source.sha256` 的内容记录同一源码构建哈希，该记录文件自身的 SHA-256 为 `e514c0c3d8dede63a172a893928f644bc0caf8c14e20fa4e74fdc3d48b23821b`；签名 Bundle 内 Mach-O `dist/WaLi-Skydive.app/Contents/MacOS/wali-skydive` 的 SHA-256 为 `da4a0f13b6a7575a907b6c8adf8a7d0daed481c9071b2ecdf1f73fc41c2d9708`。
+- 本轮修改范围包括新增 `src/coordinator.rs`，以及任务取消、工作流桥接、原生控制、捕获/反馈、导航、会话、工作簿和外围适配文件，合计 18 个文件、约 4096 行新增和 949 行删除。
+
+本轮验证只覆盖自动化测试、静态检查、签名构建和产物完整性，尚未执行本轮的签名真机桌面回归；因此不能把单元测试通过等同于真实应用中的连续操作已经验收。它修复的是动作重复、旧状态提交和捕获所有权这三类确定性可靠性缺口，仍不能宣称达到 OpenAI Skydive。当前仍需继续补齐的重点包括：连续桌面视频与双向音频输入、执行期间的自然打断与并行决策、跨应用统一前后置条件证明、真实麦克风长时连续会话、动态画布和陌生纯视觉应用的可用性，以及与本机官方 Skydive 在双方均成功条件下按固定任务集统计的成功率、误操作率与 P50/P95。
+
+本轮只完成第 1 项，尚未开始第 2 项。待用户确认本轮验收后，再进入下一项实现与验证。

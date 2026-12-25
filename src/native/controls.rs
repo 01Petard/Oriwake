@@ -790,9 +790,11 @@ fn window_content_matches(
     let mut target_value = None;
     let mut target_node = None;
     let mut target_frame = None;
-    let original_present = target
-        .original
-        .is_some_and(|original| scan.candidates.iter().any(|node| scanned_node_is(node, original)));
+    let original_present = target.original.is_some_and(|original| {
+        scan.candidates
+            .iter()
+            .any(|node| scanned_node_is(node, original))
+    });
     for node in &scan.candidates {
         let Some(value) = node.value.as_deref() else {
             continue;
@@ -1792,7 +1794,7 @@ pub struct Ax {
     tx: UiSender,
     id: u64,
     screen: NSSize,
-    after: u64,
+    after: Option<video::FrameMark>,
     wait_baseline: Option<observe::View>,
     wait_refreshed_at: Option<Instant>,
     wait_rechecked: bool,
@@ -2240,7 +2242,7 @@ impl Ax {
             tx,
             id,
             screen,
-            after: 0,
+            after: None,
             wait_baseline: None,
             wait_refreshed_at: None,
             wait_rechecked: false,
@@ -2795,10 +2797,11 @@ impl Ax {
         launch: bool,
         baidu_query: Option<String>,
         cancel: &Cancel,
+        lease: crate::coordinator::ActionLease,
     ) -> Result<(), String> {
         self.clear_wait_cache();
         let (tx, rx) = mpsc::channel();
-        let before = video::FRAMES.load(Ordering::Relaxed);
+        let before = video::current_frame();
         cancel.check()?;
         self.tx
             .send(Event::Switch(
@@ -2807,13 +2810,14 @@ impl Ax {
                 name.into(),
                 launch,
                 baidu_query,
+                lease,
                 tx,
             ))
             .map_err(|_| "界面已退出")?;
         // Main thread enforces the activation deadline and drops the reply on takeover.
         let pid = rx.recv().map_err(|_| "已取消切换")??;
         if pid != self.pid {
-            self.after = before
+            self.after = Some(before)
         }
         self.pid = pid;
         self.clear_wait_cache();
@@ -3084,7 +3088,12 @@ impl Desktop for Ax {
             }
         }
     }
-    fn scroll(&mut self, lines: i32, cancel: &Cancel) -> Result<(), String> {
+    fn scroll(
+        &mut self,
+        lines: i32,
+        cancel: &Cancel,
+        lease: crate::coordinator::ActionLease,
+    ) -> Result<(), String> {
         self.clear_wait_cache();
         // 本地直达滚动是用户明说的无破坏动作，pilot 层的确认自动批准；
         // 否则 15 秒无人应答失败后会升级到慢速看屏路径。
@@ -3093,15 +3102,41 @@ impl Desktop for Ax {
                 let _ = tx.send(());
             }
         };
-        pilot::scroll_step(self.pid, self.screen, lines, cancel, None, &mut notify).map(|_| ())
+        pilot::scroll_step(
+            self.pid,
+            self.screen,
+            lines,
+            cancel,
+            lease,
+            None,
+            &mut notify,
+        )
+        .map(|_| ())
     }
-    fn switch(&mut self, name: &str, launch: bool, cancel: &Cancel) -> Result<(), String> {
-        self.activate(name, launch, None, cancel)
+    fn switch(
+        &mut self,
+        name: &str,
+        launch: bool,
+        cancel: &Cancel,
+        lease: crate::coordinator::ActionLease,
+    ) -> Result<(), String> {
+        self.activate(name, launch, None, cancel, lease)
     }
-    fn baidu(&mut self, browser: &str, query: &str, cancel: &Cancel) -> Result<(), String> {
-        self.activate(browser, true, Some(query.into()), cancel)
+    fn baidu(
+        &mut self,
+        browser: &str,
+        query: &str,
+        cancel: &Cancel,
+        lease: crate::coordinator::ActionLease,
+    ) -> Result<(), String> {
+        self.activate(browser, true, Some(query.into()), cancel, lease)
     }
-    fn resource(&mut self, step: &Step, cancel: &Cancel) -> Result<String, String> {
+    fn resource(
+        &mut self,
+        step: &Step,
+        cancel: &Cancel,
+        lease: crate::coordinator::ActionLease,
+    ) -> Result<String, String> {
         self.clear_wait_cache();
         use navigation::Resource;
         let home = std::env::var_os("HOME")
@@ -3121,6 +3156,7 @@ impl Desktop for Ax {
                     home.join("Desktop")
                 };
                 cancel.check()?;
+                cancel.mark_dispatched(lease)?;
                 let file = draft.create(&root)?;
                 let name = file.file_name().unwrap().to_string_lossy().into_owned();
                 (
@@ -3153,7 +3189,13 @@ impl Desktop for Ax {
         let (tx, rx) = mpsc::channel();
         cancel.check()?;
         self.tx
-            .send(Event::Resource(self.id, cancel.clone(), resource, tx))
+            .send(Event::Resource(
+                self.id,
+                cancel.clone(),
+                resource,
+                lease,
+                tx,
+            ))
             .map_err(|_| "界面已退出")?;
         let result = rx.recv().map_err(|_| "已取消打开")?;
         self.pid = result.map_err(|e| {
@@ -3174,7 +3216,7 @@ impl Desktop for Ax {
     fn mark(&mut self, label: &str, cancel: &Cancel) -> Result<Bounds, String> {
         self.clear_wait_cache();
         let start = Instant::now();
-        let mut after = self.after;
+        let mut after = self.after.unwrap_or_default();
         while start.elapsed() < Duration::from_secs(3) {
             cancel.check()?;
             if let Some(b) = video::resolve_latest(label, &mut after)? {
@@ -3196,7 +3238,13 @@ impl Desktop for Ax {
     fn checked(&self, target: &Target) -> Option<bool> {
         target.value
     }
-    fn press(&mut self, step: &Step, target: Target, cancel: &Cancel) -> Result<(), String> {
+    fn press(
+        &mut self,
+        step: &Step,
+        target: Target,
+        cancel: &Cancel,
+        lease: crate::coordinator::ActionLease,
+    ) -> Result<(), String> {
         self.clear_wait_cache();
         let (now, _) = self.find(step, cancel)?.ok_or("原目标已消失")?;
         unsafe {
@@ -3215,7 +3263,7 @@ impl Desktop for Ax {
                 return Err("目标应用已离开前台，取消点击".into());
             }
             cancel.check()?;
-            self.after = video::FRAMES.load(Ordering::Relaxed);
+            self.after = Some(video::current_frame());
             let mut node = now.node.0;
             // Chromium web content ignores AXPress (reports success, fires no
             // event) and silently drops AXValue writes on checkboxes — a real
@@ -3229,7 +3277,7 @@ impl Desktop for Ax {
                 )
             };
             if web && matches!(role.as_str(), "AXButton" | "AXLink" | "AXRadioButton") {
-                return pilot::cg_click(self.pid, at(now.frame), cancel);
+                return pilot::cg_click(self.pid, at(now.frame), cancel, lease);
             }
             // Chromium web checkboxes keep AXValue unreadable but writable —
             // set the wanted state directly. A blind AXPress toggle could
@@ -3237,7 +3285,7 @@ impl Desktop for Ax {
             if let Some(wanted) = now.set {
                 let key = ns("AXValue");
                 cancel.check()?;
-                cancel.mark_dispatched();
+                cancel.mark_dispatched(lease)?;
                 if AXUIElementSetAttributeValue(
                     node,
                     Retained::as_ptr(&key) as Obj,
@@ -3264,7 +3312,11 @@ impl Desktop for Ax {
                             "应用已接受复选框设置但无法读回，请核对状态，避免重复点击".into()
                         );
                     }
-                    None => return Ok(()),
+                    None => {
+                        return Err(
+                            "应用已接受复选框设置但无法读回，请核对状态，避免重复点击".into()
+                        );
+                    }
                 }
             }
             // Never toggle a checkbox that is neither readable nor writable.
@@ -3286,7 +3338,7 @@ impl Desktop for Ax {
                     f.origin.x + f.size.width / 2.,
                     f.origin.y + f.size.height / 2.,
                 );
-                return pilot::cg_click(self.pid, at, cancel);
+                return pilot::cg_click(self.pid, at, cancel, lease);
             }
             // Keep the replacement element alive for the whole press below.
             let inner = if string(node, "AXRole") != "AXMenuButton" {
@@ -3298,16 +3350,9 @@ impl Desktop for Ax {
                 node = i.0;
             }
             cancel.check()?;
-            cancel.mark_dispatched();
-            let press_ok =
-                AXUIElementPerformAction(node, Retained::as_ptr(&ns("AXPress")) as Obj) == 0;
-            cancel.check()?;
-            if !press_ok
-                && AXUIElementPerformAction(node, Retained::as_ptr(&ns("AXShowMenu")) as Obj) == 0
-            {
-                return Ok(());
-            }
-            if press_ok {
+            cancel.mark_dispatched(lease)?;
+            if AXUIElementPerformAction(node, Retained::as_ptr(&ns("AXPress")) as Obj) == 0 {
+                cancel.check()?;
                 Ok(())
             } else {
                 Err("未收到执行成功回执，不会自动重试".into())
@@ -3320,6 +3365,7 @@ impl Desktop for Ax {
         text: &str,
         target: Target,
         cancel: &Cancel,
+        lease: crate::coordinator::ActionLease,
     ) -> Result<(), String> {
         self.clear_wait_cache();
         objc2::rc::autoreleasepool(|_| unsafe {
@@ -3428,7 +3474,7 @@ impl Desktop for Ax {
                 )? {
                     return Err("粘贴前目标字段状态已变化，已取消填写".into());
                 }
-                pilot::replace_paste(self.pid, text, cancel)?;
+                pilot::replace_paste(self.pid, text, cancel, lease)?;
                 let readback = verify_pasted_text(
                     self.pid,
                     field.app.0,
@@ -3444,7 +3490,7 @@ impl Desktop for Ax {
                 record_owned_readback(self.pid, Some(&now.window), window_frame, &readback);
                 return Ok(());
             }
-            cancel.mark_dispatched();
+            cancel.mark_dispatched(lease)?;
             let result = AXUIElementSetAttributeValue(
                 now.node.0,
                 Retained::as_ptr(&key) as Obj,
@@ -3482,28 +3528,6 @@ impl Desktop for Ax {
                         Err(_) => false,
                     };
                     last_identity_check = Instant::now();
-                }
-                // Re-check identity at the deadline before deciding whether
-                // the one permitted paste fallback is still safe.
-                if Instant::now() >= deadline {
-                    let current = match self.lookup(step, cancel) {
-                        Ok(Some((current, _))) => {
-                            CFEqual(now.node.0, current.node.0)
-                                && CFEqual(now.window.0, current.window.0)
-                                && current.frame == now.frame
-                                && current.field.as_ref().is_some_and(|current| {
-                                    current.frame == field.frame
-                                        && same_element(
-                                            field.focus.as_ref(),
-                                            current.focus.as_ref(),
-                                        )
-                                })
-                        }
-                        Ok(None) => false,
-                        Err(error) if error == "已取消" => return Err(error),
-                        Err(_) => false,
-                    };
-                    same_target &= current;
                 }
                 let state_changed = !same_target
                     || fill_state_changed(
@@ -3565,44 +3589,6 @@ impl Desktop for Ax {
                         record_text_readback("success", &readback);
                         return cancel.check();
                     }
-                    let strict_now = plan == WritePlan::DirectWrite
-                        && scan == ReadbackScan::PrePaste
-                        && may_paste_after_strict_scan(
-                            classified,
-                            &before.value,
-                            !state_changed,
-                            &readback,
-                        );
-                    if strict_now
-                        && strict_direct_paste_target(
-                            self.pid,
-                            field.app.0,
-                            Some(&now.window),
-                            window_frame,
-                            &now.node,
-                            now.frame,
-                            &before.value,
-                            text,
-                            cancel,
-                        )?
-                    {
-                        record_text_readback("strict", &readback);
-                        pilot::replace_paste(self.pid, text, cancel)?;
-                        let readback = verify_pasted_text(
-                            self.pid,
-                            field.app.0,
-                            Some(&now.window),
-                            window_frame,
-                            &now.node,
-                            &now.node,
-                            now.frame,
-                            &before.value,
-                            text,
-                            cancel,
-                        )?;
-                        record_owned_readback(self.pid, Some(&now.window), window_frame, &readback);
-                        return cancel.check();
-                    }
                     last_readback = Some(readback);
                 }
                 if Instant::now() >= deadline {
@@ -3630,56 +3616,9 @@ impl Desktop for Ax {
                         }
                         last_readback = Some(readback);
                     }
-                    // A setter that returned success with a partial, foreign
-                    // or state-changed result is terminal. Never paste a
-                    // second copy over an outcome we cannot trust.
-                    if classified.category != FillMismatch::Unchanged || !before.value.is_empty() {
-                        if let Some(readback) = &last_readback {
-                            record_text_readback("final", readback);
-                        }
-                        return Err(format_fill_error(classified, text));
-                    }
-                    let strict_readback = plan == WritePlan::DirectWrite
-                        && last_readback.as_ref().is_some_and(|readback| {
-                            may_paste_after_strict_scan(
-                                classified,
-                                &before.value,
-                                !state_changed,
-                                readback,
-                            )
-                        });
-                    if strict_readback
-                        && strict_direct_paste_target(
-                            self.pid,
-                            field.app.0,
-                            Some(&now.window),
-                            window_frame,
-                            &now.node,
-                            now.frame,
-                            &before.value,
-                            text,
-                            cancel,
-                        )?
-                    {
-                        if let Some(readback) = &last_readback {
-                            record_text_readback("strict", readback);
-                        }
-                        pilot::replace_paste(self.pid, text, cancel)?;
-                        let readback = verify_pasted_text(
-                            self.pid,
-                            field.app.0,
-                            Some(&now.window),
-                            window_frame,
-                            &now.node,
-                            &now.node,
-                            now.frame,
-                            &before.value,
-                            text,
-                            cancel,
-                        )?;
-                        record_owned_readback(self.pid, Some(&now.window), window_frame, &readback);
-                        return cancel.check();
-                    }
+                    // A setter that returned success without exact readback
+                    // is terminal. Never paste a second copy over an outcome
+                    // whose state cannot be trusted.
                     if let Some(readback) = &last_readback {
                         record_text_readback("final", readback);
                     }
@@ -3812,71 +3751,10 @@ pub(super) unsafe fn verify_pasted_text(
     }
 }
 
-/// Re-check every precondition immediately before the one permitted paste
-/// fallback after a direct AXValue write to an originally empty field. This
-/// path is only for `WritePlan::DirectWrite`; owned-draft replacement and
-/// read-only fields use the dedicated strict paste helpers instead.
-pub(super) unsafe fn strict_direct_paste_target(
-    pid: i32,
-    app: Obj,
-    window: Option<&Owned>,
-    window_frame: NSRect,
-    focus: &Owned,
-    expected_frame: NSRect,
-    before: &str,
-    target: &str,
-    cancel: &Cancel,
-) -> Result<bool, String> {
-    cancel.check()?;
-    let front = active();
-    if front != pid && front != std::process::id() as i32 {
-        return Ok(false);
-    }
-    let current = current_window(app).ok().flatten();
-    let window_ok = window.is_some_and(|window| {
-        current
-            .as_ref()
-            .is_some_and(|current| CFEqual(current.0, window.0))
-            && pilot::frame_of(window.0) == Some(window_frame)
-    });
-    if !window_ok {
-        return Ok(false);
-    }
-    let actual = attr(app, "AXFocusedUIElement");
-    let Some(node) = actual else {
-        return Ok(false);
-    };
-    if !CFEqual(node.0, focus.0) {
-        return Ok(false);
-    }
-    if pilot::frame_of(node.0) != Some(expected_frame) {
-        return Ok(false);
-    }
-    let role = string(node.0, "AXRole");
-    let value = string_value(node.0, "AXValue");
-    let direct_write = ax_value_directly_writable(node.0);
-    let enabled = boolean(node.0, "AXEnabled");
-    let protected = observe::protected(node.0);
-    let plan = write_plan_for_owner(
-        &role,
-        enabled,
-        protected,
-        direct_write,
-        Some(before),
-        target,
-        false,
-    );
-    Ok(value.as_deref() == Some(before)
-        && plan == WritePlan::DirectWrite
-        && strict_direct_paste_preconditions(
-            direct_write,
-            before,
-            target,
-            &role,
-            enabled,
-            protected,
-        ))
-}
+// `may_paste_after_strict_scan` remains as a decision predicate covered by
+// unit tests. The live direct-write path intentionally has no second paste
+// actuator: once AXValue submission has crossed the boundary, an uncertain
+// readback stays terminal instead of replaying the write through the keyboard.
 
 struct PasteCandidate {
     node: Owned,

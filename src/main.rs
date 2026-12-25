@@ -2,6 +2,7 @@ mod agent;
 mod attention;
 mod calculator;
 mod connection;
+mod coordinator;
 mod dialogue;
 mod document;
 mod harness;

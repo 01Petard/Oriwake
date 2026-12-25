@@ -1,5 +1,6 @@
 // Practice shares the task state machine, but can only touch these three in-app controls.
 use super::*;
+use crate::coordinator::ActionLease;
 use crate::task::{Bounds, Cancel, Desktop, Op, Step};
 use std::time::Duration;
 
@@ -54,7 +55,13 @@ impl Desktop for Demo {
     fn checked(&self, target: &Snapshot) -> Option<bool> {
         Some(target.checked)
     }
-    fn press(&mut self, step: &Step, target: Snapshot, cancel: &Cancel) -> Result<(), String> {
+    fn press(
+        &mut self,
+        step: &Step,
+        target: Snapshot,
+        cancel: &Cancel,
+        _lease: ActionLease,
+    ) -> Result<(), String> {
         self.query(step, Some(target), cancel)?
             .ok_or("练习目标已变化")?;
         Ok(())

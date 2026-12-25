@@ -305,6 +305,8 @@ pub unsafe fn build() -> App {
         result,
         active: false,
     };
+    let session = Session::default();
+    let conversation = conversation::Channel::with_session_id(session.session_id());
     let mut app = App {
         headless: false,
         archive: archive::Archive::build(chat, d),
@@ -327,13 +329,14 @@ pub unsafe fn build() -> App {
         settings,
         access: permissions::Access::build(chat, d),
         overlay,
-        session: Session::default(),
+        session,
         profile,
         tx,
         rx,
         pid: active(),
         video: None,
         vid: 0,
+        capture: video::CaptureOwnership::default(),
         voice: None,
         mic: 0,
         utterance: None,
@@ -356,8 +359,6 @@ pub unsafe fn build() -> App {
         unmatched_app: None,
         mic_on: false,
         last_input: Instant::now(),
-        video_pending: false,
-        task_video: false,
         agent_capture: None,
         marker: None,
         esc: None,
@@ -366,7 +367,7 @@ pub unsafe fn build() -> App {
         agent_steps: 0,
         run_prompt: 0,
         run_completion: 0,
-        conversation: conversation::Channel::default(),
+        conversation,
         task_activity: String::new(),
         attention: crate::attention::Attention::default(),
         attention_clock: Instant::now(),

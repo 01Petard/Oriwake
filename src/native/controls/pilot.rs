@@ -1,6 +1,7 @@
 // The planner never receives a keyboard device, shell, or raw AX handle.
 // Only a reviewed action against the same foreground window can be dispatched.
 use super::*;
+use crate::coordinator::ActionLease;
 use crate::task::{self, Notice};
 use serde::Deserialize;
 use std::sync::mpsc;
@@ -224,11 +225,12 @@ pub(in crate::native) fn key_step(
     size: NSSize,
     key: &str,
     cancel: &Cancel,
+    lease: ActionLease,
     mut notify: impl FnMut(Notice),
 ) -> Result<String, String> {
     let action = Decision::Key { key: key.into() };
     let _ = objc2::rc::autoreleasepool(|_| unsafe {
-        step(pid, size, &action, cancel, &mut notify, None, None)
+        step(pid, size, &action, cancel, lease, &mut notify, None, None)
     })?;
     let result = format!("已向目标应用提交按键 {key}");
     notify(Notice::Progress(result.clone()));
@@ -251,20 +253,22 @@ pub(in crate::native) fn scroll_step(
     size: NSSize,
     lines: i32,
     cancel: &Cancel,
+    lease: ActionLease,
     expected: Option<&WindowRead>,
     mut notify: impl FnMut(Notice),
-) -> Result<(String, u64), String> {
+) -> Result<(String, video::FrameMark), String> {
     if !(1..=12).contains(&lines.unsigned_abs()) {
         return Err("滚动行数必须在 -12 到 -1 或 1 到 12 之间".into());
     }
     let resolved = unsafe { resolved_target(pid)? };
     let Some(window) = resolved.ax_window.as_ref() else {
-        return frame_scroll_step(pid, size, lines, cancel, expected, notify);
+        return frame_scroll_step(pid, size, lines, cancel, lease, expected, notify);
     };
     let frame = resolved.frame;
     if expected.is_some_and(|read| {
         !read.matches_window(Some(window), resolved.cg, frame)
-            || read.generation != video::generation()
+            || read.capture != video::current_capture()
+            || !video::capture_is_current(read.capture)
     }) {
         return Err("窗口或屏幕感知已变化，滚动未提交，请重新读取目标窗口".into());
     }
@@ -283,6 +287,7 @@ pub(in crate::native) fn scroll_step(
             size,
             &action,
             cancel,
+            lease,
             &mut notify,
             None,
             Some(&identity),
@@ -302,9 +307,10 @@ fn frame_scroll_step(
     size: NSSize,
     lines: i32,
     cancel: &Cancel,
+    lease: ActionLease,
     expected: Option<&WindowRead>,
     mut notify: impl FnMut(Notice),
-) -> Result<(String, u64), String> {
+) -> Result<(String, video::FrameMark), String> {
     require_event_permission()?;
     let verify = |expected: Option<&WindowRead>| -> Result<(ResolvedWindow, NSPoint), String> {
         cancel.check()?;
@@ -316,7 +322,8 @@ fn frame_scroll_step(
             return Err("目标应用已离开前台，滚动未提交".into());
         }
         if let Some(read) = expected {
-            if read.generation != video::generation()
+            if read.capture != video::current_capture()
+                || !video::capture_is_current(read.capture)
                 || !read.matches_window(None, resolved.cg, resolved.frame)
             {
                 return Err("窗口或屏幕感知已变化，滚动未提交，请重新读取目标窗口".into());
@@ -360,7 +367,6 @@ fn frame_scroll_step(
         CGEventSetLocation(wheel.0, at);
         CGEventSetFlags(wheel.0, 0);
         CGEventSetIntegerValueField(wheel.0, 42, EVENT_TAG);
-        mouse_session(5, at, cancel, pid, false)?;
     }
     let (_, at_after) = verify(expected)?;
     if at_after != at || !unsafe { frontmost(pid) } || unsafe { visible_owner(at) } != Some(pid) {
@@ -374,9 +380,18 @@ fn frame_scroll_step(
     if !unsafe { frontmost(pid) } || unsafe { visible_owner(at) } != Some(pid) {
         return Err("滚动目标在提交前变化，未提交滚轮事件".into());
     }
-    let watermark = video::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-    cancel.mark_dispatched();
-    unsafe { CGEventPost(1, wheel.0) };
+    let watermark = video::current_frame();
+    let pointer = unsafe { CGEventCreateMouseEvent(NIL, 5, at, 0) };
+    if pointer.is_null() {
+        return Err("无法生成鼠标移动事件".into());
+    }
+    let pointer = Owned(pointer);
+    unsafe { CGEventSetIntegerValueField(pointer.0, 42, EVENT_TAG) };
+    cancel.mark_dispatched(lease)?;
+    unsafe {
+        CGEventPost(1, pointer.0);
+        CGEventPost(1, wheel.0);
+    }
     let result = format!(
         "已向{}滚动 {} 行",
         if lines > 0 { "上" } else { "下" },
@@ -391,11 +406,12 @@ pub(in crate::native) fn type_step(
     size: NSSize,
     text: &str,
     cancel: &Cancel,
+    lease: ActionLease,
     mut notify: impl FnMut(Notice),
 ) -> Result<(String, bool), String> {
     let action = Decision::Type { text: text.into() };
     let (_, verified, _) = objc2::rc::autoreleasepool(|_| unsafe {
-        step(pid, size, &action, cancel, &mut notify, None, None)
+        step(pid, size, &action, cancel, lease, &mut notify, None, None)
     })?;
     if !verified {
         return Err("输入未完成精确 AXValue 读回，已停止且不再使用模糊成功".into());
@@ -516,6 +532,7 @@ pub(in crate::native) fn calculate(
     expression: &str,
     expected_previous: Option<&str>,
     cancel: &Cancel,
+    lease: ActionLease,
     mut notify: impl FnMut(Notice),
 ) -> Result<String, String> {
     let expression = crate::calculator::expression(expression)?;
@@ -557,8 +574,9 @@ pub(in crate::native) fn calculate(
                 CGEventCreateKeyboardEvent(NIL, code, true),
                 flags,
                 cancel,
+                lease,
             )?;
-            post(
+            post_raw(
                 pid,
                 CGEventCreateKeyboardEvent(NIL, code, false),
                 flags,
@@ -1107,7 +1125,13 @@ pub(in crate::native) unsafe fn hit_resolved(
     }
     Ok(Owned(CFRetain(resolved.app.0)))
 }
-unsafe fn post(pid: i32, ev: Obj, flags: u64, cancel: &Cancel) -> Result<(), String> {
+unsafe fn post(
+    pid: i32,
+    ev: Obj,
+    flags: u64,
+    cancel: &Cancel,
+    lease: ActionLease,
+) -> Result<(), String> {
     if ev.is_null() {
         return Err("无法生成输入事件".into());
     }
@@ -1118,7 +1142,24 @@ unsafe fn post(pid: i32, ev: Obj, flags: u64, cancel: &Cancel) -> Result<(), Str
     if !frontmost(pid) {
         return Err("输入目标已离开前台，事件未提交".into());
     }
-    cancel.mark_dispatched();
+    cancel.mark_dispatched(lease)?;
+    CGEventPost(1, ev.0);
+    Ok(())
+}
+
+// Cleanup and pointer-motion events are part of an already-started native
+// action. They must be posted even after cancellation so keys/buttons do not
+// remain down, but they never advance the commit ticket a second time.
+unsafe fn post_raw(pid: i32, ev: Obj, flags: u64, _cancel: &Cancel) -> Result<(), String> {
+    if ev.is_null() {
+        return Err("无法生成输入事件".into());
+    }
+    let ev = Owned(ev);
+    CGEventSetFlags(ev.0, flags);
+    CGEventSetIntegerValueField(ev.0, 42, EVENT_TAG);
+    if !frontmost(pid) {
+        return Err("输入目标已离开前台，事件未提交".into());
+    }
     CGEventPost(1, ev.0);
     Ok(())
 }
@@ -1136,49 +1177,47 @@ pub(in crate::native) unsafe fn cg_click(
     pid: i32,
     at: NSPoint,
     cancel: &Cancel,
+    lease: ActionLease,
 ) -> Result<(), String> {
     cancel.check()?;
-    if active() != pid {
+    if active() != pid || visible_owner(at) != Some(pid) {
         return Err("目标应用已离开前台，点击未提交".into());
     }
     let move_ev = CGEventCreateMouseEvent(NIL, 5, at, 0);
-    if move_ev.is_null() {
+    let down_ev = CGEventCreateMouseEvent(NIL, 1, at, 0);
+    let up_ev = CGEventCreateMouseEvent(NIL, 2, at, 0);
+    if move_ev.is_null() || down_ev.is_null() || up_ev.is_null() {
         return Err("无法生成鼠标移动事件".into());
     }
     let move_ev = Owned(move_ev);
+    let down_ev = Owned(down_ev);
+    let up_ev = Owned(up_ev);
     CGEventSetIntegerValueField(move_ev.0, 42, EVENT_TAG);
-    cancel.mark_dispatched();
-    CGEventPost(1, move_ev.0);
-    cancel.check()?;
-    mouse_session(1, at, cancel, pid, true)?;
-    // Release a button already pressed even if a stop arrives between events.
-    mouse_session(2, at, cancel, pid, true)
+    CGEventSetIntegerValueField(down_ev.0, 1, 1);
+    CGEventSetIntegerValueField(down_ev.0, 42, EVENT_TAG);
+    CGEventSetIntegerValueField(up_ev.0, 1, 1);
+    CGEventSetIntegerValueField(up_ev.0, 42, EVENT_TAG);
+    // One irreversible boundary covers the complete gesture. No native event
+    // reaches the session until this exact ticket has been accepted.
+    cancel.mark_dispatched(lease)?;
+    let moved = post_raw(pid, move_ev.0, 0, cancel);
+    let downed = if moved.is_ok() {
+        post_raw(pid, down_ev.0, 0, cancel)
+    } else {
+        Ok(())
+    };
+    // Always attempt the paired release even if cancellation or a foreground
+    // race interrupted the preceding step.
+    let released = post_raw(pid, up_ev.0, 0, cancel);
+    moved.and(downed).and(released)
 }
-unsafe fn mouse_session(
-    kind: u32,
-    at: NSPoint,
-    cancel: &Cancel,
+unsafe fn scroll_session(
     pid: i32,
-    report_dispatch: bool,
+    at: NSPoint,
+    lines: i32,
+    cancel: &Cancel,
+    lease: ActionLease,
 ) -> Result<(), String> {
-    cancel.check()?;
-    if !unsafe { frontmost(pid) } || unsafe { visible_owner(at) } != Some(pid) {
-        return Err("鼠标目标被遮挡或已离开前台，事件未提交".into());
-    }
-    let ev = CGEventCreateMouseEvent(NIL, kind, at, 0);
-    if ev.is_null() {
-        return Err("无法生成输入事件".into());
-    }
-    let ev = Owned(ev);
-    CGEventSetIntegerValueField(ev.0, 1, 1);
-    CGEventSetIntegerValueField(ev.0, 42, EVENT_TAG);
-    if report_dispatch {
-        cancel.mark_dispatched();
-    }
-    CGEventPost(1, ev.0);
-    Ok(())
-}
-unsafe fn scroll_session(pid: i32, at: NSPoint, lines: i32, cancel: &Cancel) -> Result<(), String> {
     let verify = || -> Result<(), String> {
         cancel.check()?;
         if !frontmost(pid) || visible_owner(at) != Some(pid) {
@@ -1197,13 +1236,38 @@ unsafe fn scroll_session(pid: i32, at: NSPoint, lines: i32, cancel: &Cancel) -> 
     CGEventSetIntegerValueField(wheel.0, 42, EVENT_TAG);
     // Chrome may ignore process-directed wheel events until the pointer is
     // inside the window. Move visibly using our tagged synthetic event.
-    mouse_session(5, at, cancel, pid, false)?;
-    verify()?;
-    cancel.mark_dispatched();
-    CGEventPost(1, wheel.0);
-    Ok(())
+    let pointer = CGEventCreateMouseEvent(NIL, 5, at, 0);
+    if pointer.is_null() {
+        return Err("无法生成鼠标移动事件".into());
+    }
+    let pointer = Owned(pointer);
+    CGEventSetIntegerValueField(pointer.0, 42, EVENT_TAG);
+    cancel.mark_dispatched(lease)?;
+    let moved = post_raw(pid, pointer.0, 0, cancel);
+    if moved.is_ok() {
+        post_raw(pid, wheel.0, 0, cancel)
+    } else {
+        moved
+    }
 }
 unsafe fn mouse(
+    pid: i32,
+    kind: u32,
+    at: NSPoint,
+    button: u32,
+    count: i64,
+    cancel: &Cancel,
+    lease: ActionLease,
+) -> Result<(), String> {
+    let ev = CGEventCreateMouseEvent(NIL, kind, at, button);
+    if !ev.is_null() {
+        CGEventSetIntegerValueField(ev, 1, count)
+    }
+    post(pid, ev, 0, cancel, lease)?;
+    Ok(())
+}
+
+unsafe fn mouse_raw(
     pid: i32,
     kind: u32,
     at: NSPoint,
@@ -1215,8 +1279,7 @@ unsafe fn mouse(
     if !ev.is_null() {
         CGEventSetIntegerValueField(ev, 1, count)
     }
-    post(pid, ev, 0, cancel)?;
-    Ok(())
+    post_raw(pid, ev, 0, cancel)
 }
 
 struct TypeTarget {
@@ -1341,6 +1404,7 @@ unsafe fn send(
     window: Option<&Owned>,
     window_frame: NSRect,
     cancel: &Cancel,
+    lease: ActionLease,
 ) -> Result<bool, String> {
     use Decision::*;
     cancel.check()?;
@@ -1353,8 +1417,9 @@ unsafe fn send(
                 CGEventCreateKeyboardEvent(NIL, code, true),
                 flags,
                 cancel,
+                lease,
             )?;
-            post(
+            post_raw(
                 pid,
                 CGEventCreateKeyboardEvent(NIL, code, false),
                 flags,
@@ -1413,7 +1478,7 @@ unsafe fn send(
                     )? {
                         return Err("粘贴前目标字段状态已变化，未提交输入".into());
                     }
-                    replace_paste(pid, text, cancel)?;
+                    replace_paste(pid, text, cancel, lease)?;
                     let readback = controls::verify_pasted_text(
                         pid,
                         app,
@@ -1430,7 +1495,7 @@ unsafe fn send(
                     return Ok(true);
                 }
                 controls::WritePlan::DirectWrite | controls::WritePlan::ReplaceOwnedDirect => {
-                    cancel.mark_dispatched();
+                    cancel.mark_dispatched(lease)?;
                     let result = AXUIElementSetAttributeValue(
                         node,
                         Retained::as_ptr(&key) as Obj,
@@ -1519,49 +1584,6 @@ unsafe fn send(
                                 controls::record_text_readback("success", &readback);
                                 return Ok(true);
                             }
-                            let strict_now = scan == controls::ReadbackScan::PrePaste
-                                && current.plan == controls::WritePlan::DirectWrite
-                                && controls::may_paste_after_strict_scan(
-                                    classified,
-                                    &before,
-                                    !state_changed,
-                                    &readback,
-                                );
-                            if strict_now
-                                && controls::strict_direct_paste_target(
-                                    pid,
-                                    app,
-                                    current.window.as_ref(),
-                                    window_frame,
-                                    &current.node,
-                                    node_frame,
-                                    &before,
-                                    text,
-                                    cancel,
-                                )?
-                            {
-                                controls::record_text_readback("strict", &readback);
-                                replace_paste(pid, text, cancel)?;
-                                let readback = controls::verify_pasted_text(
-                                    pid,
-                                    app,
-                                    current.window.as_ref(),
-                                    window_frame,
-                                    &current.node,
-                                    &current.node,
-                                    node_frame,
-                                    &before,
-                                    text,
-                                    cancel,
-                                )?;
-                                controls::record_owned_readback(
-                                    pid,
-                                    current.window.as_ref(),
-                                    window_frame,
-                                    &readback,
-                                );
-                                return Ok(true);
-                            }
                             last_readback = Some(readback);
                         }
                         if Instant::now() >= deadline {
@@ -1589,52 +1611,6 @@ unsafe fn send(
                                 }
                                 last_readback = Some(readback);
                             }
-                            let strict_readback = last_readback.as_ref().is_some_and(|readback| {
-                                controls::may_paste_after_strict_scan(
-                                    classified,
-                                    &before,
-                                    !state_changed,
-                                    readback,
-                                )
-                            });
-                            if strict_readback
-                                && current.plan == controls::WritePlan::DirectWrite
-                                && controls::strict_direct_paste_target(
-                                    pid,
-                                    app,
-                                    current.window.as_ref(),
-                                    window_frame,
-                                    &current.node,
-                                    node_frame,
-                                    &before,
-                                    text,
-                                    cancel,
-                                )?
-                            {
-                                if let Some(readback) = &last_readback {
-                                    controls::record_text_readback("strict", readback);
-                                }
-                                replace_paste(pid, text, cancel)?;
-                                let readback = controls::verify_pasted_text(
-                                    pid,
-                                    app,
-                                    current.window.as_ref(),
-                                    window_frame,
-                                    &current.node,
-                                    &current.node,
-                                    node_frame,
-                                    &before,
-                                    text,
-                                    cancel,
-                                )?;
-                                controls::record_owned_readback(
-                                    pid,
-                                    current.window.as_ref(),
-                                    window_frame,
-                                    &readback,
-                                );
-                                return Ok(true);
-                            }
                             if let Some(readback) = &last_readback {
                                 controls::record_text_readback("final", readback);
                             }
@@ -1654,10 +1630,12 @@ unsafe fn send(
             require_event_permission()?;
             let at = step.target(size)?.ok_or("缺少操作位置")?;
             match step {
-                Scroll { lines, .. } => scroll_session(pid, at, *lines, cancel).map(|()| false),
+                Scroll { lines, .. } => {
+                    scroll_session(pid, at, *lines, cancel, lease).map(|()| false)
+                }
                 Drag { to_x, to_y, .. } => {
                     let end = point(size, *to_x, *to_y)?;
-                    mouse(pid, 1, at, 0, 1, cancel)?;
+                    mouse(pid, 1, at, 0, 1, cancel, lease)?;
                     let mut last = at;
                     let moved = (|| {
                         for i in 1..=18 {
@@ -1665,20 +1643,20 @@ unsafe fn send(
                             let t = i as f64 / 18.;
                             last =
                                 NSPoint::new(at.x + (end.x - at.x) * t, at.y + (end.y - at.y) * t);
-                            mouse(pid, 6, last, 0, 1, cancel)?;
+                            mouse_raw(pid, 6, last, 0, 1, cancel)?;
                             std::thread::sleep(Duration::from_millis(12));
                         }
                         Ok(())
                     })();
-                    let released = mouse(pid, 2, last, 0, 1, cancel);
+                    let released = mouse_raw(pid, 2, last, 0, 1, cancel);
                     moved.and(released).map(|()| false)
                 }
                 Click { .. } | Double { .. } | Right { .. } => {
                     let right = matches!(step, Right { .. }) as u32;
                     for count in 1..=if matches!(step, Double { .. }) { 2 } else { 1 } {
                         cancel.check()?;
-                        mouse(pid, 1 + right * 2, at, right, count, cancel)?;
-                        mouse(pid, 2 + right * 2, at, right, count, cancel)?;
+                        mouse(pid, 1 + right * 2, at, right, count, cancel, lease)?;
+                        mouse_raw(pid, 2 + right * 2, at, right, count, cancel)?;
                     }
                     Ok(false)
                 }
@@ -1700,7 +1678,12 @@ fn require_event_permission() -> Result<(), String> {
 // put the literal text on the general pasteboard, send Cmd+A then Cmd+V, and
 // restore the clipboard. Event permission is checked before the clipboard is
 // touched so a denied fallback cannot disturb user data.
-pub(super) unsafe fn replace_paste(pid: i32, text: &str, cancel: &Cancel) -> Result<(), String> {
+pub(super) unsafe fn replace_paste(
+    pid: i32,
+    text: &str,
+    cancel: &Cancel,
+    lease: ActionLease,
+) -> Result<(), String> {
     if !CGPreflightPostEventAccess() {
         return Err("[BLOCKED_PERMISSION_AX] 请在电脑权限中允许辅助功能控制，未改动剪贴板".into());
     }
@@ -1710,15 +1693,25 @@ pub(super) unsafe fn replace_paste(pid: i32, text: &str, cancel: &Cancel) -> Res
     clipboard.put(text)?;
     let command = 1 << 20;
     let result = (|| {
-        for code in REPLACE_PASTE_KEYS {
+        for (index, code) in REPLACE_PASTE_KEYS.into_iter().enumerate() {
             cancel.check()?;
-            post(
-                pid,
-                CGEventCreateKeyboardEvent(NIL, code, true),
-                command,
-                cancel,
-            )?;
-            post(
+            if index == 0 {
+                post(
+                    pid,
+                    CGEventCreateKeyboardEvent(NIL, code, true),
+                    command,
+                    cancel,
+                    lease,
+                )?;
+            } else {
+                post_raw(
+                    pid,
+                    CGEventCreateKeyboardEvent(NIL, code, true),
+                    command,
+                    cancel,
+                )?;
+            }
+            post_raw(
                 pid,
                 CGEventCreateKeyboardEvent(NIL, code, false),
                 command,
@@ -1886,10 +1879,11 @@ unsafe fn step(
     size: NSSize,
     decision: &Decision,
     cancel: &Cancel,
+    lease: ActionLease,
     notify: &mut impl FnMut(Notice),
     reference: Option<&video::Reference>,
     expected_target: Option<&TargetIdentity>,
-) -> Result<(u64, bool, video::ActionReceipt), String> {
+) -> Result<(video::FrameMark, bool, video::ActionReceipt), String> {
     let resolved = resolved_target(pid)?;
     let app = resolved.app.0;
     let window = resolved
@@ -2049,7 +2043,7 @@ unsafe fn step(
     let focus_before = attr(now.app.0, "AXFocusedUIElement");
     // The confirmation and target revalidation can take time. A frame
     // captured during them cannot prove the effect of the upcoming action.
-    let (watermark, result) = dispatch_watermark(&video::FRAMES, || {
+    let (watermark, result) = dispatch_watermark(&video::current_frame, || {
         send(
             pid,
             decision,
@@ -2059,6 +2053,7 @@ unsafe fn step(
             now.ax_window.as_ref(),
             now.frame,
             cancel,
+            lease,
         )
     });
     let verified = result?;
@@ -2081,7 +2076,7 @@ unsafe fn verify_action_receipt(
     before: ResolvedWindow,
     decision: &Decision,
     exact_readback: bool,
-    watermark: u64,
+    watermark: video::FrameMark,
     size: NSSize,
     pixels_before: Option<&video::WindowPixels>,
     focus_before: Option<&Owned>,
@@ -2157,10 +2152,10 @@ fn check_mode(action: &Decision, read_only: bool) -> Result<(), String> {
     }
 }
 fn dispatch_watermark(
-    counter: &std::sync::atomic::AtomicU64,
+    current: &impl Fn() -> video::FrameMark,
     send: impl FnOnce() -> Result<bool, String>,
-) -> (u64, Result<bool, String>) {
-    let before = counter.load(std::sync::atomic::Ordering::Relaxed);
+) -> (video::FrameMark, Result<bool, String>) {
+    let before = current();
     (before, send())
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2207,21 +2202,51 @@ pub(in crate::native) struct WindowRead {
     region: NSRect,
     requested_content_only: bool,
     actual_content_only: bool,
-    generation: u64,
+    snapshot: crate::coordinator::ObservationSnapshot,
+    capture: video::CaptureStamp,
     sequence: u64,
     pixels: Option<std::sync::Arc<video::WindowPixels>>,
     pub(in crate::native) text: String,
     pub(in crate::native) ax_text: bool,
 }
 pub(in crate::native) struct PrefetchedWindow {
+    snapshot: crate::coordinator::ObservationSnapshot,
+    capture: video::CaptureStamp,
+    pid: i32,
+    cg: CgWindow,
+    frame: NSRect,
+    web_area: Option<Owned>,
+    region: NSRect,
+    requested_content_only: bool,
+    sequence: u64,
     pixels: video::WindowPixels,
     text: String,
 }
+
+// Pure data owned by the OCR worker. AX/NSWindow handles never cross the
+// thread boundary; the main-thread WindowPrefetch keeps the target identity.
+#[derive(Debug)]
+struct PrefetchedOcr {
+    capture: video::CaptureStamp,
+    region: NSRect,
+    sequence: u64,
+    pixels: video::WindowPixels,
+    text: String,
+}
+
 pub(in crate::native) struct WindowPrefetch {
     cancel: Cancel,
-    result: mpsc::Receiver<Option<PrefetchedWindow>>,
+    result: mpsc::Receiver<Option<PrefetchedOcr>>,
     worker: std::thread::JoinHandle<()>,
     discarded: bool,
+    snapshot: crate::coordinator::ObservationSnapshot,
+    capture: video::CaptureStamp,
+    pid: i32,
+    cg: CgWindow,
+    frame: NSRect,
+    web_area: Option<Owned>,
+    region: NSRect,
+    requested_content_only: bool,
 }
 impl WindowPrefetch {
     pub(in crate::native) fn stop(&self) {
@@ -2230,11 +2255,34 @@ impl WindowPrefetch {
     pub(in crate::native) fn finished(&self) -> bool {
         self.worker.is_finished()
     }
-    pub(in crate::native) fn take_ready(&self) -> Option<PrefetchedWindow> {
+    pub(in crate::native) fn take_ready(&mut self) -> Option<PrefetchedWindow> {
         if self.discarded {
             return None;
         }
-        self.result.try_recv().ok().flatten()
+        let ocr = self.result.try_recv().ok().flatten()?;
+        if ocr.capture != self.capture
+            || ocr.region != self.region
+            || !video::capture_is_current(self.capture)
+        {
+            return None;
+        }
+        self.discarded = true;
+        Some(PrefetchedWindow {
+            snapshot: self.snapshot,
+            capture: ocr.capture,
+            pid: self.pid,
+            cg: self.cg,
+            frame: self.frame,
+            web_area: self
+                .web_area
+                .as_ref()
+                .map(|area| Owned(unsafe { CFRetain(area.0) })),
+            region: ocr.region,
+            requested_content_only: self.requested_content_only,
+            sequence: ocr.sequence,
+            pixels: ocr.pixels,
+            text: ocr.text,
+        })
     }
     pub(in crate::native) fn discard(&mut self) {
         self.stop();
@@ -2256,26 +2304,43 @@ impl WindowRead {
         if !self.requested_content_only || self.actual_content_only || self.ax_text {
             return None;
         }
+        if !video::capture_is_current(self.capture)
+            || !self.snapshot.is_valid()
+            || !scope.snapshot_is_current(self.snapshot).ok()?
+        {
+            return None;
+        }
         let prior = self.pixels.clone()?;
-        let generation = self.generation;
+        let snapshot = self.snapshot;
+        let capture = self.capture;
+        let pid = self.pid;
+        let cg = self.cg;
+        let frame = self.frame;
+        let web_area = self.web_area.as_ref().map(|area| area.clone());
+        let requested_content_only = self.requested_content_only;
         let sequence = self.sequence;
         let region = self.region;
-        let cancel = scope.scoped();
+        let cancel = scope.worker_scope();
         let token = cancel.clone();
         let (tx, result) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let timing = crate::performance::Span::new("ocr_prefetch");
             let prefetched = video::Reference::prefetch_window(
-                generation, sequence, region, screen, &prior, &token,
+                capture, sequence, region, screen, &prior, &token,
             )
             .ok()
             .flatten()
             .and_then(|(pixels, text)| {
-                format_screen_text(&text)
-                    .ok()
-                    .map(|text| PrefetchedWindow { pixels, text })
+                format_screen_text(&text).ok().map(|text| PrefetchedOcr {
+                    capture,
+                    region,
+                    sequence: pixels.sequence(),
+                    pixels,
+                    text,
+                })
             });
-            let ready = prefetched.is_some() && token.check().is_ok();
+            let ready =
+                prefetched.is_some() && token.check().is_ok() && video::capture_is_current(capture);
             timing.record("complete", serde_json::json!({"ready":ready}));
             let _ = tx.send(if ready { prefetched } else { None });
         });
@@ -2284,6 +2349,14 @@ impl WindowRead {
             result,
             worker,
             discarded: false,
+            snapshot,
+            capture,
+            pid,
+            cg,
+            frame,
+            web_area,
+            region,
+            requested_content_only,
         })
     }
     fn matches_window(&self, ax_window: Option<&Owned>, cg: CgWindow, frame: NSRect) -> bool {
@@ -2293,7 +2366,7 @@ impl WindowRead {
     }
     pub(in crate::native) fn same_target(&self, other: &Self) -> bool {
         self.pid == other.pid
-            && self.generation == other.generation
+            && self.capture == other.capture
             && self.cg == other.cg
             && self.matches_window(other.ax_window.as_ref(), other.cg, other.frame)
             && self.ax_window.is_some() == other.ax_window.is_some()
@@ -2313,11 +2386,16 @@ impl WindowRead {
         pid: i32,
         cancel: &Cancel,
     ) -> Result<bool, String> {
+        cancel.check()?;
+        if !cancel.snapshot_is_current(self.snapshot)? {
+            return Ok(false);
+        }
         if self.pid != pid {
             return Ok(false);
         }
         let resolved = unsafe { resolved_target(pid)? };
-        if self.generation != video::generation()
+        if self.capture != video::current_capture()
+            || !video::capture_is_current(self.capture)
             || !self.matches_window(resolved.ax_window.as_ref(), resolved.cg, resolved.frame)
         {
             return Ok(false);
@@ -2548,7 +2626,7 @@ fn visible_web_region(window: NSRect, area: NSRect) -> Option<NSRect> {
 pub(in crate::native) fn read_screen(
     pid: i32,
     size: NSSize,
-    after: Option<u64>,
+    after: Option<video::FrameMark>,
     prior: Option<&WindowRead>,
     content_only: bool,
     prefetched: Option<&PrefetchedWindow>,
@@ -2561,11 +2639,25 @@ pub(in crate::native) fn read_screen(
         Some(window) => read_region(&resolved.app, window, frame, content_only, cancel)?,
         None => (None, frame),
     };
-    let prior = prior.filter(|old| {
+    let target_matches = |old: &WindowRead| {
         old.matches_window(resolved.ax_window.as_ref(), resolved.cg, frame)
             && old.matches_region(web_area.as_ref(), region)
-            && old.generation == video::generation()
             && old.requested_content_only == content_only
+            && old.capture == video::current_capture()
+            && video::capture_is_current(old.capture)
+    };
+    // A write deliberately retires the snapshot it was based on. Physical
+    // readback after that write is still allowed, but it cannot reuse the
+    // old cache or speculative prefetch result.
+    let prior_is_current = |old: &WindowRead| {
+        target_matches(old) && cancel.snapshot_is_current(old.snapshot).unwrap_or(false)
+    };
+    let prior = prior.filter(|old| {
+        if after.is_some() {
+            target_matches(old)
+        } else {
+            prior_is_current(old)
+        }
     });
     if after.is_some() && prior.is_none() {
         return Err("滚动后目标窗口或屏幕感知已变化，无法核实原窗口结果".into());
@@ -2577,17 +2669,34 @@ pub(in crate::native) fn read_screen(
         prior.and_then(|old| old.pixels.as_deref()),
         cancel,
     )?;
-    if after.is_some() && prior.is_some_and(|old| old.generation != reference.generation()) {
+    if after.is_some() && prior.is_some_and(|old| old.capture != reference.capture()) {
         return Err("滚动后屏幕感知已变化，无法核实原窗口结果".into());
     }
     timing.record("frame", serde_json::json!({"after_action":after.is_some()}));
     let cached = prior.filter(|old| {
-        old.generation == reference.generation()
+        after.is_none()
+            && prior_is_current(old)
+            && old.capture == reference.capture()
             && pixels.is_some()
             && old.pixels.as_deref() == pixels.as_ref()
     });
     let prefetch = prefetched.filter(|candidate| {
-        after.is_none() && prior.is_some() && pixels.as_ref() == Some(&candidate.pixels)
+        after.is_none()
+            && prior.is_some()
+            && candidate.snapshot.is_valid()
+            && cancel
+                .snapshot_is_current(candidate.snapshot)
+                .unwrap_or(false)
+            && candidate.capture == video::current_capture()
+            && video::capture_is_current(candidate.capture)
+            && candidate.pid == pid
+            && candidate.capture == reference.capture()
+            && candidate.cg == resolved.cg
+            && candidate.frame == frame
+            && candidate.region == region
+            && candidate.requested_content_only == content_only
+            && unsafe { same_element(candidate.web_area.as_ref(), web_area.as_ref()) }
+            && pixels.as_ref() == Some(&candidate.pixels)
     });
     let mut accessible = web_area
         .as_ref()
@@ -2666,6 +2775,13 @@ pub(in crate::native) fn read_screen(
     reference.check()?;
     cancel.check()?;
     let actual_content_only = web_area.is_some();
+    let snapshot = crate::coordinator::ObservationSnapshot::new(
+        cancel.session_id(),
+        cancel.task_id(),
+        cancel.intent_id(),
+        cancel.revision(),
+    );
+    cancel.record_snapshot(snapshot)?;
     Ok(WindowRead {
         pid,
         ax_window: resolved.ax_window,
@@ -2675,7 +2791,8 @@ pub(in crate::native) fn read_screen(
         region,
         requested_content_only: content_only,
         actual_content_only,
-        generation: reference.generation(),
+        snapshot,
+        capture: reference.capture(),
         sequence: reference.sequence(),
         pixels: pixels.map(std::sync::Arc::new),
         text: output,
@@ -2712,9 +2829,10 @@ pub(in crate::native) fn run(
     goal: &str,
     mode: Mode,
     cancel: &Cancel,
+    lease: ActionLease,
     notify: impl FnMut(Notice),
 ) -> Result<String, String> {
-    run_with_receipt(pid, size, profile, goal, mode, cancel, notify).map(|run| run.message)
+    run_with_receipt(pid, size, profile, goal, mode, cancel, lease, notify).map(|run| run.message)
 }
 
 pub(in crate::native) fn run_with_receipt(
@@ -2724,6 +2842,7 @@ pub(in crate::native) fn run_with_receipt(
     goal: &str,
     mode: Mode,
     cancel: &Cancel,
+    lease: ActionLease,
     mut notify: impl FnMut(Notice),
 ) -> Result<ScreenRun, String> {
     let image = mode.image;
@@ -2733,6 +2852,7 @@ pub(in crate::native) fn run_with_receipt(
         pid,
         size,
         cancel,
+        lease,
         mode,
         &mut notify,
         |history, after, tell, committed| {
@@ -2817,11 +2937,12 @@ fn drive(
     pid: i32,
     size: NSSize,
     cancel: &Cancel,
+    lease: ActionLease,
     mode: Mode,
     notify: &mut impl FnMut(Notice),
     mut decide: impl FnMut(
         &[String],
-        Option<u64>,
+        Option<video::FrameMark>,
         &mut dyn FnMut(Notice),
         Option<&Decision>,
     ) -> Result<(Decision, Option<video::Reference>), String>,
@@ -2939,18 +3060,20 @@ fn drive(
         {
             return Err("模型重复了上一步操作，已停止，请核对屏幕".into());
         }
+        let dispatch_checkpoint = cancel.dispatch_checkpoint();
         let outcome = objc2::rc::autoreleasepool(|_| unsafe {
             step(
                 pid,
                 size,
                 &action,
                 cancel,
+                lease,
                 notify,
                 reference.as_ref(),
                 Some(&expected_target),
             )
         });
-        let dispatched = cancel.was_dispatched();
+        let dispatched = cancel.dispatched_since(dispatch_checkpoint);
         let (before_dispatch, action_receipt) = match outcome {
             Ok((watermark, _, receipt)) => (watermark, receipt),
             Err(e) => {
@@ -3054,6 +3177,7 @@ pub(in crate::native) unsafe fn verify_editor(pid: i32, file: &std::path::Path) 
                 pid,
                 screen_frame().size,
                 &Cancel::default(),
+                Cancel::default().begin_action().unwrap(),
                 Mode::default(),
                 &mut |n| {
                     if let Notice::Confirm(_, _, tx, _) = n {
@@ -3062,7 +3186,10 @@ pub(in crate::native) unsafe fn verify_editor(pid: i32, file: &std::path::Path) 
                         tx.send(()).unwrap();
                     }
                 },
-                |history, after, _tell, _committed| {
+                |history: &[String],
+                 after: Option<video::FrameMark>,
+                 _tell: &mut dyn FnMut(Notice),
+                 _committed: Option<&Decision>| {
                     if history.is_empty() {
                         assert!(after.is_none());
                         return Ok((
@@ -3172,7 +3299,11 @@ mod tests {
             region: frame(10., 20., 900., 700.),
             requested_content_only: true,
             actual_content_only: false,
-            generation: 3,
+            snapshot: crate::coordinator::ObservationSnapshot::default(),
+            capture: video::CaptureStamp {
+                generation: 3,
+                token: video::CaptureToken::default(),
+            },
             sequence: 11,
             pixels: None,
             text: "ocr".into(),
@@ -3199,7 +3330,7 @@ mod tests {
         assert!(!read.same_target(&changed));
 
         let mut changed = window_read();
-        changed.generation = 4;
+        changed.capture.generation = 4;
         assert!(!read.same_target(&changed));
 
         let mut changed = window_read();
@@ -3246,12 +3377,16 @@ mod tests {
     fn result_frames_arriving_during_dispatch_remain_eligible() {
         use std::sync::atomic::{AtomicU64, Ordering};
         let frames = AtomicU64::new(7);
-        let (watermark, result) = dispatch_watermark(&frames, || {
+        let current = || video::FrameMark {
+            sequence: frames.load(Ordering::Relaxed),
+            ..video::FrameMark::default()
+        };
+        let (watermark, result) = dispatch_watermark(&current, || {
             frames.store(8, Ordering::Relaxed);
             Ok(false)
         });
         result.unwrap();
-        assert!(frames.load(Ordering::Relaxed) > watermark);
+        assert!(frames.load(Ordering::Relaxed) > watermark.sequence);
     }
     #[test]
     fn readonly_verification_cannot_dispatch_a_mutation() {

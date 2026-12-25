@@ -166,7 +166,7 @@ struct Series {
     values: Vec<f64>,
 }
 
-pub fn create(args: &Value, root: &Path, cancel: &crate::task::Cancel) -> Result<PathBuf, String> {
+fn render_bytes(args: &Value, cancel: &crate::task::Cancel) -> Result<(String, Vec<u8>), String> {
     cancel.check()?;
     let spec: Spec =
         serde_json::from_value(args.clone()).map_err(|e| format!("图表参数无效 · {e}"))?;
@@ -208,7 +208,24 @@ pub fn create(args: &Value, root: &Path, cancel: &crate::task::Cancel) -> Result
     let bytes = spec
         .render(&title, kind)
         .map_err(|e| format!("无法生成工作簿 · {e}"))?;
+    Ok((title, bytes))
+}
+
+pub fn create(args: &Value, root: &Path, cancel: &crate::task::Cancel) -> Result<PathBuf, String> {
+    let (title, bytes) = render_bytes(args, cancel)?;
     cancel.check()?;
+    crate::document::create_verified(root, &title, "xlsx", &bytes)
+}
+
+pub fn create_for_action(
+    args: &Value,
+    root: &Path,
+    cancel: &crate::task::Cancel,
+    lease: crate::coordinator::ActionLease,
+) -> Result<PathBuf, String> {
+    let (title, bytes) = render_bytes(args, cancel)?;
+    cancel.check()?;
+    cancel.mark_dispatched(lease)?;
     crate::document::create_verified(root, &title, "xlsx", &bytes)
 }
 
@@ -315,9 +332,26 @@ impl Spec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coordinator::ActionOutcome;
     use crate::task::Cancel;
-    use std::{fs, io::Read};
+    use std::{
+        fs,
+        io::Read,
+        sync::atomic::{AtomicU64, Ordering},
+    };
     const GOAL: &str = "打开 excel 做个漂亮的图表，任意数据";
+    static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+    fn test_dir(label: &str) -> PathBuf {
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "wali-workbook-{label}-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        root
+    }
+
     #[test]
     fn scoped_new_chart() {
         assert!(requested(GOAL));
@@ -344,8 +378,7 @@ mod tests {
     }
     #[test]
     fn chart_parts_reference_worksheet_and_never_overwrite() {
-        let root = std::env::temp_dir().join(format!("chart-test-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
+        let root = test_dir("parts");
         let c = Cancel::default();
         for (kind, tag) in [
             ("图表", "barChart"),
@@ -381,6 +414,36 @@ mod tests {
         c.stop();
         assert!(create(&example(GOAL).unwrap(), &root, &c).is_err());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 4);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn create_for_action_requires_a_live_lease_and_creates_verified_file() {
+        let root = test_dir("action");
+        let args = example(GOAL).unwrap();
+
+        let cancel = Cancel::default();
+        cancel.begin_tool_plan().unwrap();
+        let lease = cancel.begin_action().unwrap();
+        let path = create_for_action(&args, &root, &cancel, lease).unwrap();
+        cancel
+            .finish_action(lease, ActionOutcome::Succeeded)
+            .unwrap();
+        assert!(path.is_file());
+        assert!(fs::metadata(&path).unwrap().len() > 0);
+        assert_eq!(cancel.outcome(), ActionOutcome::Succeeded);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+        let foreign_cancel = Cancel::default();
+        foreign_cancel.begin_tool_plan().unwrap();
+        let foreign_lease = foreign_cancel.begin_action().unwrap();
+        let target_cancel = Cancel::default();
+        let error = create_for_action(&args, &root, &target_cancel, foreign_lease).unwrap_err();
+        assert!(error.contains("动作已失效"), "{error}");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(target_cancel.outcome(), ActionOutcome::Unsubmitted);
+        foreign_cancel.release_action(foreign_lease).unwrap();
+
         fs::remove_dir_all(root).unwrap();
     }
 }

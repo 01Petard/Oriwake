@@ -3,7 +3,6 @@
 use super::*;
 use serde_json::json;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const VIEW_SCAN_NODE_LIMIT: usize = 2600;
 const VIEW_SCAN_TIME_LIMIT: Duration = Duration::from_millis(850);
@@ -15,7 +14,6 @@ const VIEW_WINDOW_RETRY_BUDGET: Duration = Duration::from_millis(1800);
 // only of empty AXGroup containers is not evidence that the AX bridge has
 // produced actionable semantics. Require at least one visible, unprotected
 // semantic node (a real control, text, image, heading, etc.) instead.
-static NEXT_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 
@@ -34,20 +32,14 @@ pub(in crate::native) struct View {
     // True when the scan barely visited anything — the lazy-AX signature of
     // a Chromium/Electron app that has not built its accessibility tree yet.
     pub(in crate::native) sparse: bool,
-    // Only a complete, settled, non-sparse observation receives a nonzero ID.
-    snapshot_id: u64,
+    // Only a complete, settled, non-sparse observation receives a formal
+    // snapshot. The snapshot binds the global session/task/intent/revision
+    // identity, so a stale coordinate cannot be reused by another task.
+    snapshot: Option<crate::coordinator::ObservationSnapshot>,
     // Structural digest over the complete traversal (including controls and
     // tree nodes beyond the response display cap). It never includes editable
     // values, document text, protected contents, or AX handles.
     fingerprint: u64,
-}
-
-fn next_snapshot_id(partial: bool, stable: bool, sparse: bool) -> u64 {
-    if partial || !stable || sparse {
-        0
-    } else {
-        NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed)
-    }
 }
 
 impl View {
@@ -73,7 +65,7 @@ impl View {
             stable: self.stable,
             ready: self.ready,
             sparse: self.sparse,
-            snapshot_id: 0,
+            snapshot: None,
             fingerprint: self.fingerprint,
         }
     }
@@ -83,7 +75,7 @@ impl View {
         // baseline must retain its action-ready snapshot identity. Otherwise
         // `structure_matches` rejects every retained baseline and `ui_wait`
         // either loops to its deadline or hands out coordinates unchecked.
-        cloned.snapshot_id = self.snapshot_id;
+        cloned.snapshot = self.snapshot;
         cloned
     }
     fn is_stable_match(&self, other: &View) -> bool {
@@ -111,25 +103,44 @@ impl View {
                 && same_element(self.focus.as_ref(), other.focus.as_ref())
         }
     }
-    fn mark_settled(&mut self) {
+    fn mark_settled(&mut self, cancel: &Cancel) -> Result<(), String> {
         self.stable = !self.partial && !self.sparse;
         self.ready = self.stable;
-        self.snapshot_id = next_snapshot_id(self.partial, self.stable, self.sparse);
+        if self.stable {
+            let snapshot = crate::coordinator::ObservationSnapshot::new(
+                cancel.session_id(),
+                cancel.task_id(),
+                cancel.intent_id(),
+                cancel.revision(),
+            );
+            cancel.record_snapshot(snapshot)?;
+            self.snapshot = Some(snapshot);
+        } else {
+            self.snapshot = None;
+        }
         if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&self.summary) {
             value["稳定"] = json!(self.stable);
             value["可决策"] = json!(self.ready);
-            value["观察标识"] = json!(self.snapshot_id);
+            value["观察标识"] = json!(self.snapshot.map_or(0, |snapshot| snapshot.id.get()));
             self.summary = value.to_string();
         }
+        Ok(())
     }
     pub(in crate::native) fn snapshot_id(&self) -> u64 {
-        self.snapshot_id
+        self.snapshot.map_or(0, |snapshot| snapshot.id.get())
+    }
+    pub(in crate::native) fn snapshot(&self) -> Option<crate::coordinator::ObservationSnapshot> {
+        self.snapshot
     }
     pub(in crate::native) fn fingerprint(&self) -> u64 {
         self.fingerprint
     }
     pub(in crate::native) fn is_action_ready(&self) -> bool {
-        self.stable && self.ready && !self.partial && !self.sparse && self.snapshot_id != 0
+        self.stable
+            && self.ready
+            && !self.partial
+            && !self.sparse
+            && self.snapshot.is_some_and(|snapshot| snapshot.is_valid())
     }
     pub(in crate::native) fn focus_role(&self) -> Option<String> {
         self.focus
@@ -146,7 +157,14 @@ impl View {
         &self,
         pid: i32,
         keyboard: bool,
+        cancel: &Cancel,
     ) -> Result<bool, String> {
+        cancel.check()?;
+        if let Some(snapshot) = self.snapshot
+            && !cancel.snapshot_is_current(snapshot)?
+        {
+            return Ok(false);
+        }
         if self.pid != pid {
             return Ok(false);
         }
@@ -185,8 +203,7 @@ impl View {
         if !self.is_action_ready() || self.pid != pid {
             return Ok(false);
         }
-        cancel.check()?;
-        if !self.still_current(pid, keyboard)? {
+        if !self.still_current(pid, keyboard, cancel)? {
             return Ok(false);
         }
         let current = objc2::rc::autoreleasepool(|_| unsafe { scan(pid, cancel) })?;
@@ -582,10 +599,10 @@ unsafe fn scan(pid: i32, cancel: &Cancel) -> Result<View, String> {
         stable: false,
         ready: false,
         sparse,
-        snapshot_id: 0,
+        snapshot: None,
         fingerprint: hasher.0,
     };
-    if !view.still_current(pid, true)? {
+    if !view.still_current(pid, true, cancel)? {
         return Err("[BLOCKED_WINDOW_NOT_READY] 观察期间窗口或焦点改变，请重新观察".into());
     }
     Ok(view)
@@ -634,7 +651,7 @@ pub(in crate::native) fn read(pid: i32, cancel: &Cancel, wait: bool) -> Result<V
                 // complete identical snapshots agree.
                 if !candidate.sparse && !candidate.partial && previous.is_stable_match(&candidate) {
                     view = candidate;
-                    view.mark_settled();
+                    view.mark_settled(cancel)?;
                     break;
                 }
                 previous = candidate.clone_for_settle();
@@ -645,7 +662,7 @@ pub(in crate::native) fn read(pid: i32, cancel: &Cancel, wait: bool) -> Result<V
             view.stable = false;
             view.ready = false;
         }
-        if !view.still_current(pid, true)? {
+        if !view.still_current(pid, true, cancel)? {
             if wait && start.elapsed() < VIEW_WINDOW_RETRY_BUDGET {
                 std::thread::sleep(Duration::from_millis(70));
                 continue;
@@ -1301,6 +1318,7 @@ pub(in crate::native) fn activate_window(
     pid: i32,
     title_query: &str,
     cancel: &Cancel,
+    lease: crate::coordinator::ActionLease,
 ) -> Result<String, String> {
     if title_query.trim().is_empty() || title_query.chars().count() > 120 {
         return Err("窗口标题不能为空且不能超过 120 个字符".into());
@@ -1365,6 +1383,8 @@ pub(in crate::native) fn activate_window(
             ));
         }
         let (window, title) = matches.pop().unwrap();
+        cancel.check()?;
+        cancel.mark_dispatched(lease)?;
         if AXUIElementPerformAction(window, Retained::as_ptr(&ns("AXRaise")) as Obj) != 0 {
             return Err("系统拒绝提升该窗口".into());
         }

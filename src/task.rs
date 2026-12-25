@@ -1,9 +1,13 @@
 // A plan carries labels and intent only. Native handles never leave the AX worker.
+use crate::coordinator::{
+    ActionId, ActionLease, ActionOutcome, ActionReceipt, ActionTicket, CommitGate, IntentId,
+    SessionId, TaskId,
+};
 use serde::Deserialize;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     time::{Duration, Instant},
@@ -117,6 +121,14 @@ enum TextRule {
     EditArea,
 }
 impl Plan {
+    // Read-only plans may continue after an uncertain write; anything that
+    // crosses into another app or can mutate user state needs the single
+    // write slot. `Op::Mark` only locates text in the existing frame.
+    pub fn requires_action_slot(&self) -> bool {
+        self.0
+            .iter()
+            .any(|step| !matches!(step.op, Op::Find | Op::Wait | Op::Mark))
+    }
     pub(crate) fn guarded_steps(value: serde_json::Value) -> Result<Vec<Step>, String> {
         let steps: Vec<Step> = serde_json::from_value(value).map_err(|_| "短流程步骤格式无效")?;
         if !(2..=6).contains(&steps.len()) {
@@ -616,140 +628,262 @@ impl Plan {
             .join(" → ")
     }
 }
-// One atomic word linearizes takeover with reservation of an action.
-// Only a fully settled prefix may be omitted from a resumed plan.
 const CLOSED: usize = 1 << 9;
 const IN_FLIGHT: usize = 1 << 8;
-const FINISHED_INTENT: usize = 1 << (usize::BITS - 1);
 #[derive(Default)]
 struct CancelState {
+    // Plan position only. Lifecycle, intent generation, reservations and
+    // terminal receipts all live in the single linearized CommitGate.
     state: AtomicUsize,
-    revision: Arc<AtomicUsize>,
-    scope: Option<(Arc<CancelState>, usize)>,
-    // Set only at the native boundary that actually writes an AX attribute or
-    // posts an input event. This is intentionally separate from IN_FLIGHT:
-    // reserving a plan happens before target/permission checks and must not be
-    // reported as a committed desktop mutation.
-    dispatched: std::sync::atomic::AtomicBool,
+    gate: CommitGate,
+    local_closed: AtomicBool,
+    scope: Option<(CommitGate, u64, bool)>,
 }
 #[derive(Default, Clone)]
 pub struct Cancel(Arc<CancelState>);
 impl Cancel {
+    pub fn identified(session: SessionId, task: TaskId, intent: IntentId) -> Self {
+        Self(Arc::new(CancelState {
+            gate: CommitGate::identified(session, task, intent),
+            ..CancelState::default()
+        }))
+    }
+    pub fn session_id(&self) -> SessionId {
+        self.gate().session_id()
+    }
+    pub fn task_id(&self) -> TaskId {
+        self.gate().task_id()
+    }
+    pub fn intent_id(&self) -> IntentId {
+        self.gate().intent_id()
+    }
+    pub fn revision(&self) -> u64 {
+        self.gate().revision()
+    }
+    pub fn record_snapshot(
+        &self,
+        snapshot: crate::coordinator::ObservationSnapshot,
+    ) -> Result<(), String> {
+        self.gate().record_snapshot(snapshot)
+    }
+    pub fn current_snapshot(&self) -> Option<crate::coordinator::ObservationSnapshot> {
+        self.gate().current_snapshot()
+    }
+    pub fn snapshot_is_current(
+        &self,
+        snapshot: crate::coordinator::ObservationSnapshot,
+    ) -> Result<bool, String> {
+        self.gate().snapshot_is_current(snapshot)
+    }
+    pub fn action_ticket(&self) -> Option<ActionTicket> {
+        self.gate().current_ticket()
+    }
+    pub fn current_ticket(&self) -> Option<ActionTicket> {
+        self.action_ticket()
+    }
+    pub fn last_action(&self) -> Option<ActionId> {
+        self.gate().last_action()
+    }
+    pub fn last_receipt(&self) -> Option<ActionReceipt> {
+        self.gate().last_receipt()
+    }
+    pub fn outcome(&self) -> ActionOutcome {
+        self.gate().outcome()
+    }
+    pub fn is_unknown(&self) -> bool {
+        self.gate().is_unknown()
+    }
+    pub fn is_in_flight(&self) -> bool {
+        self.gate().is_in_flight()
+    }
     pub fn stop(&self) {
-        self.0.state.fetch_or(CLOSED, Ordering::AcqRel);
+        self.0.local_closed.store(true, Ordering::Release);
+        if self.0.scope.is_none() {
+            self.0.gate.stop();
+        }
     }
     // A task stays alive across corrections. Each planning round and its
     // tools share one snapshot; an older snapshot can never become current.
     pub fn revise(&self) -> bool {
-        self.0
-            .revision
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                (value & FINISHED_INTENT == 0).then(|| value + 1)
-            })
-            .is_ok()
+        self.gate().revise()
     }
     pub fn scoped(&self) -> Self {
-        let (root, expected) = self.0.scope.as_ref().map_or_else(
-            || (self.0.clone(), self.0.revision.load(Ordering::Acquire)),
-            |(root, expected)| (root.clone(), *expected),
+        let (gate, expected) = self.0.scope.as_ref().map_or_else(
+            || (self.gate().clone(), self.gate().revision()),
+            |(gate, expected, _)| (gate.clone(), *expected),
         );
         Self(Arc::new(CancelState {
             state: AtomicUsize::default(),
-            revision: self.0.revision.clone(),
-            scope: Some((root, expected)),
-            dispatched: std::sync::atomic::AtomicBool::default(),
+            gate,
+            local_closed: AtomicBool::default(),
+            scope: Some((self.gate().clone(), expected, false)),
         }))
     }
-    // A tool may use a different Cancel handle (for example a scope created
-    // before dispatch) than the caller that inspects the result. Keep the
-    // report at the root so both observe the same sticky mutation fact.
-    fn dispatch_state(&self) -> &CancelState {
+
+    // A detached worker observes the root lifecycle and intent generation but
+    // is cancelled independently when its own handle is stopped. This is what
+    // OCR, prefetch and model workers need: stopping a stale worker must never
+    // cancel the user's foreground task.
+    pub fn worker_scope(&self) -> Self {
+        let (gate, expected) = self.0.scope.as_ref().map_or_else(
+            || (self.gate().clone(), self.gate().revision()),
+            |(gate, expected, _)| (gate.clone(), *expected),
+        );
+        Self(Arc::new(CancelState {
+            state: AtomicUsize::default(),
+            gate,
+            local_closed: AtomicBool::default(),
+            scope: Some((self.gate().clone(), expected, true)),
+        }))
+    }
+    fn gate(&self) -> &CommitGate {
         self.0
             .scope
             .as_ref()
-            .map_or(&self.0, |(root, _)| root.as_ref())
+            .map_or(&self.0.gate, |(gate, _, _)| gate)
+    }
+    fn is_detached_worker(&self) -> bool {
+        self.0
+            .scope
+            .as_ref()
+            .is_some_and(|(_, _, detached)| *detached)
+    }
+    fn scope_revision(&self) -> Option<u64> {
+        self.0.scope.as_ref().map(|(_, revision, _)| *revision)
+    }
+    fn local_cancelled(&self) -> bool {
+        self.0.local_closed.load(Ordering::Acquire)
+            || self.0.state.load(Ordering::Acquire) & CLOSED != 0
+    }
+    fn ensure_local_open(&self) -> Result<(), String> {
+        (!self.local_cancelled())
+            .then_some(())
+            .ok_or_else(|| "已取消".into())
     }
     pub fn reset_dispatch_report(&self) {
-        let root = self.dispatch_state();
-        root.dispatched.store(false, Ordering::Release);
-        self.0.dispatched.store(false, Ordering::Release);
+        // Dispatch reports are bounded by an action ticket and cleared by the
+        // next `begin_tool_plan`; there is intentionally no standalone reset.
     }
-    pub fn mark_dispatched(&self) {
-        let root = self.dispatch_state();
-        root.dispatched.store(true, Ordering::Release);
-        self.0.dispatched.store(true, Ordering::Release);
+    pub fn mark_dispatched(&self, lease: ActionLease) -> Result<(), String> {
+        self.gate().mark_dispatched(lease)
+    }
+    pub fn lease_is_current(&self, lease: ActionLease) -> Result<bool, String> {
+        self.gate().lease_is_current(lease)
     }
     pub fn was_dispatched(&self) -> bool {
-        self.dispatch_state().dispatched.load(Ordering::Acquire)
-            || self.0.dispatched.load(Ordering::Acquire)
+        self.gate().was_dispatched()
+    }
+    pub fn dispatch_checkpoint(&self) -> u64 {
+        self.gate().dispatch_checkpoint()
+    }
+    pub fn dispatched_since(&self, checkpoint: u64) -> bool {
+        self.gate().dispatched_since(checkpoint)
+    }
+    pub fn current_dispatched(&self) -> bool {
+        self.gate().current_dispatched()
     }
     pub fn superseded(&self) -> bool {
-        self.0.scope.as_ref().is_some_and(|(_, epoch)| {
-            self.0.revision.load(Ordering::Acquire) & !FINISHED_INTENT != *epoch
-        })
+        self.0
+            .scope
+            .as_ref()
+            .is_some_and(|(gate, epoch, _)| gate.revision() != *epoch)
     }
     // Linearize completing an agent request with publishing a correction.
     // A correction arriving after this claim is routed as a new turn by UI.
     pub fn try_finish(&self) -> bool {
-        let Some((_, epoch)) = self.0.scope.as_ref() else {
+        let Some((gate, epoch, detached)) = self.0.scope.as_ref() else {
             return false;
         };
-        self.check().is_ok()
-            && self
-                .0
-                .revision
-                .compare_exchange(
-                    *epoch,
-                    *epoch | FINISHED_INTENT,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
+        if *detached || self.local_cancelled() {
+            return false;
+        }
+        gate.try_finish_scoped_at(*epoch)
     }
     pub fn check(&self) -> Result<(), String> {
-        if self.0.state.load(Ordering::Acquire) & CLOSED != 0
-            || self
-                .0
-                .scope
-                .as_ref()
-                .is_some_and(|(root, _)| root.state.load(Ordering::Acquire) & CLOSED != 0)
-        {
-            Err("已取消".into())
-        } else if self.superseded() {
-            Err("意图已更新".into())
+        self.ensure_local_open()?;
+        if let Some((gate, epoch, _)) = &self.0.scope {
+            gate.check_scope(*epoch)
         } else {
-            Ok(())
+            self.gate().check_lifecycle()
         }
+    }
+    // Read-only observation stays open after UNKNOWN. Starting any new write
+    // must use this stricter check and is rejected until a fresh task/session.
+    pub fn check_write(&self) -> Result<(), String> {
+        self.ensure_local_open()?;
+        if let Some((gate, epoch, _)) = &self.0.scope {
+            gate.check_scoped_open(Some(*epoch))
+        } else {
+            self.gate().check_open()
+        }
+    }
+    fn reset_plan_cursor(&self, in_flight_error: &str) -> Result<(), String> {
+        self.ensure_local_open()?;
+        self.0
+            .state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                (value & (CLOSED | IN_FLIGHT) == 0).then_some(0)
+            })
+            .map(|_| ())
+            .map_err(|value| {
+                if value & CLOSED != 0 {
+                    "已取消".to_owned()
+                } else {
+                    in_flight_error.to_owned()
+                }
+            })
     }
     // Sequential agent tools each run a new zero-based plan. Never clear a
     // concurrent stop or reuse a reservation with an uncertain outcome.
     pub fn begin_tool_plan(&self) -> Result<(), String> {
-        self.check()?;
-        self.0
-            .state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                (v & (CLOSED | IN_FLIGHT) == 0).then_some(0)
+        self.gate()
+            .begin_plan_scoped_with(self.scope_revision(), || {
+                self.reset_plan_cursor("上次操作结果待核对，已停止")
             })
-            .map(|_| ())
-            .map_err(|v| {
-                if v & CLOSED != 0 {
-                    "已取消".to_owned()
-                } else {
-                    "上次操作结果待核对，已停止".to_owned()
-                }
-            })?;
-        self.reset_dispatch_report();
-        Ok(())
     }
-    fn change(&self, from: usize, to: usize) -> Result<(), String> {
-        self.check()?;
-        self.0
-            .state
-            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| ())
-            .map_err(|_| "动作已失效".into())
+    pub fn begin_readonly_plan(&self) -> Result<(), String> {
+        self.gate()
+            .begin_readonly_plan_scoped_with(self.scope_revision(), || {
+                self.reset_plan_cursor("动作已失效")
+            })
+    }
+    pub fn begin_shared_plan(&self) -> Result<(), String> {
+        self.gate()
+            .begin_shared_plan_scoped_with(self.scope_revision(), || {
+                self.reset_plan_cursor("动作已失效")
+            })
+    }
+    pub fn begin_shared_readonly_plan(&self) -> Result<(), String> {
+        self.gate()
+            .begin_shared_readonly_plan_scoped_with(self.scope_revision(), || {
+                self.reset_plan_cursor("动作已失效")
+            })
+    }
+    pub fn begin_action(&self) -> Result<ActionLease, String> {
+        self.gate()
+            .acquire_scoped_with(self.scope_revision(), || self.ensure_local_open())
+    }
+    fn change(&self, from: usize, to: usize) -> Result<Option<ActionLease>, String> {
+        let transition = || {
+            self.ensure_local_open()?;
+            self.0
+                .state
+                .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+                .map(|_| ())
+                .map_err(|_| "动作已失效".to_owned())
+        };
+        if from & IN_FLIGHT == 0 && to & IN_FLIGHT != 0 {
+            let lease = self
+                .gate()
+                .acquire_scoped_with(self.scope_revision(), transition)?;
+            return Ok(Some(lease));
+        }
+        self.gate()
+            .confirm_scoped_with(self.scope_revision(), transition)?;
+        Ok(None)
     }
     pub fn interrupt(&self, plan: &Plan) -> Result<Option<Plan>, String> {
+        self.stop();
         let prior = self.0.state.fetch_or(CLOSED, Ordering::AcqRel);
         if plan.pilot() || plan.last().op == Op::Shortcut {
             return Err("已让出控制，已提交的操作不会重放。请说明下一步".into());
@@ -757,10 +891,30 @@ impl Cancel {
         if prior & IN_FLIGHT != 0 {
             return Err("操作结果待核对，已停止，不会重放".into());
         }
+        if self.gate().is_unknown() {
+            return Err("操作结果待核对，已停止，不会重放".into());
+        }
         if prior & CLOSED != 0 {
             return Err("该任务已结束".into());
         }
         Ok((prior < plan.0.len()).then(|| Plan(plan.0[prior..].to_vec())))
+    }
+
+    pub fn action_id(&self) -> Option<ActionId> {
+        self.action_ticket().map(|ticket| ticket.action)
+    }
+    pub fn finish_action(&self, lease: ActionLease, outcome: ActionOutcome) -> Result<(), String> {
+        self.gate().complete(lease, outcome)
+    }
+    pub fn release_action(&self, lease: ActionLease) -> Result<(), String> {
+        self.gate().release_unsubmitted(lease)
+    }
+    // Close an action that failed after its reservation. An unsubmitted
+    // failure releases the slot so a deterministic retry is possible; a
+    // failure after the native boundary becomes sticky UNKNOWN and is never
+    // replayed.
+    pub fn abort_lease(&self, lease: ActionLease) -> Result<(), String> {
+        self.gate().abort(lease)
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -784,19 +938,36 @@ pub enum WaitProbe<T> {
 
 pub trait Desktop {
     type Target;
-    fn switch(&mut self, _name: &str, _launch: bool, _cancel: &Cancel) -> Result<(), String> {
+    fn switch(
+        &mut self,
+        _name: &str,
+        _launch: bool,
+        _cancel: &Cancel,
+        _lease: ActionLease,
+    ) -> Result<(), String> {
         Err("练习中不能切换应用".into())
     }
-    fn baidu(&mut self, _browser: &str, _query: &str, _cancel: &Cancel) -> Result<(), String> {
+    fn baidu(
+        &mut self,
+        _browser: &str,
+        _query: &str,
+        _cancel: &Cancel,
+        _lease: ActionLease,
+    ) -> Result<(), String> {
         Err("练习中不能打开网页".into())
     }
-    fn resource(&mut self, _step: &Step, _cancel: &Cancel) -> Result<String, String> {
+    fn resource(
+        &mut self,
+        _step: &Step,
+        _cancel: &Cancel,
+        _lease: ActionLease,
+    ) -> Result<String, String> {
         Err("练习中不能打开文件或网页".into())
     }
     fn mark(&mut self, _label: &str, _cancel: &Cancel) -> Result<Bounds, String> {
         Err("练习中不能标注屏幕".into())
     }
-    fn scroll(&mut self, _lines: i32, _cancel: &Cancel) -> Result<(), String> {
+    fn scroll(&mut self, _lines: i32, _cancel: &Cancel, _lease: ActionLease) -> Result<(), String> {
         Err("练习中不能滚动窗口".into())
     }
     fn find(
@@ -822,13 +993,20 @@ pub trait Desktop {
         Ok(false)
     }
     fn checked(&self, target: &Self::Target) -> Option<bool>;
-    fn press(&mut self, step: &Step, target: Self::Target, cancel: &Cancel) -> Result<(), String>;
+    fn press(
+        &mut self,
+        step: &Step,
+        target: Self::Target,
+        cancel: &Cancel,
+        lease: ActionLease,
+    ) -> Result<(), String>;
     fn fill(
         &mut self,
         _step: &Step,
         _text: &str,
         _target: Self::Target,
         _cancel: &Cancel,
+        _lease: ActionLease,
     ) -> Result<(), String> {
         Err("当前环境不支持填写字段".into())
     }
@@ -902,6 +1080,239 @@ pub fn run<D: Desktop>(
     desktop: &mut D,
     plan: Plan,
     cancel: &Cancel,
+    tell: impl FnMut(Notice),
+) -> Result<String, String> {
+    run_inner(desktop, plan, cancel, tell)
+}
+
+struct ActionCleanup<'a> {
+    cancel: &'a Cancel,
+    lease: Option<ActionLease>,
+    opened: usize,
+}
+
+impl<'a> ActionCleanup<'a> {
+    fn new(cancel: &'a Cancel, lease: ActionLease, opened: usize) -> Self {
+        Self {
+            cancel,
+            lease: Some(lease),
+            opened,
+        }
+    }
+
+    fn rollback(&self) -> Result<(), String> {
+        let rolled_back = self.opened & !IN_FLIGHT;
+        self.cancel
+            .0
+            .state
+            .compare_exchange(
+                self.opened,
+                rolled_back,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(|_| ())
+            .map_err(|_| "动作已失效".to_owned())
+    }
+
+    fn finish(mut self, outcome: ActionOutcome) -> Result<(), String> {
+        let Some(lease) = self.lease else {
+            return Ok(());
+        };
+        let next = self.opened & !IN_FLIGHT;
+        let confirm = || {
+            self.cancel
+                .0
+                .state
+                .compare_exchange(self.opened, next + 1, Ordering::AcqRel, Ordering::Acquire)
+                .map(|_| ())
+                .map_err(|_| "动作已失效".to_owned())
+        };
+        let result = match lease {
+            ActionLease::Owned(_) => self.cancel.gate().complete_with(lease, outcome, confirm),
+            ActionLease::Borrowed(_) => self.cancel.gate().confirm_shared_with(lease, confirm),
+        };
+        // Keep the lease until the terminal receipt was actually accepted.
+        // If confirmation fails, Drop must still close the reserved slot and
+        // turn a dispatched action into sticky UNKNOWN.
+        result?;
+        self.lease = None;
+        Ok(())
+    }
+}
+
+impl Drop for ActionCleanup<'_> {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            let confirm = || self.rollback();
+            match lease {
+                ActionLease::Owned(_) => {
+                    let _ = self.cancel.gate().abort_with(lease, confirm);
+                }
+                ActionLease::Borrowed(_) => {
+                    let _ = self.cancel.gate().confirm_shared_with(lease, confirm);
+                }
+            }
+        }
+    }
+}
+
+/// Owns one outer write slot across a complete tool/task operation. The slot
+/// is only retired once a terminal receipt is accepted, so every early return
+/// and unwind has exactly one cleanup path. A dispatched but unsettled action
+/// is converted to sticky UNKNOWN by `abort_with`; it is never replayed.
+pub struct ActionGuard {
+    cancel: Cancel,
+    lease: Option<ActionLease>,
+}
+
+impl ActionGuard {
+    pub fn new(cancel: &Cancel, lease: ActionLease) -> Result<Self, String> {
+        if !lease.is_owned() {
+            return Err("外层工具必须拥有独立动作票据".into());
+        }
+        if !cancel.lease_is_current(lease)? {
+            return Err("动作票据已失效".into());
+        }
+        Ok(Self {
+            cancel: cancel.clone(),
+            lease: Some(lease),
+        })
+    }
+
+    pub fn ticket(&self) -> Option<ActionTicket> {
+        self.lease.map(ActionLease::ticket)
+    }
+
+    pub fn lease(&self) -> Result<ActionLease, String> {
+        self.lease.ok_or_else(|| "动作票据已提交".to_owned())
+    }
+
+    fn settle_inner(
+        &mut self,
+        outcome: ActionOutcome,
+        preserve_existing_terminal: bool,
+    ) -> Result<(), String> {
+        let lease = self.lease.ok_or_else(|| "动作票据已提交".to_owned())?;
+        if self
+            .cancel
+            .gate()
+            .terminal_receipt(lease.ticket())
+            .is_some()
+        {
+            self.lease = None;
+            return if preserve_existing_terminal {
+                Ok(())
+            } else {
+                Err("动作已形成终态，不能重复提交结果".into())
+            };
+        }
+        let result = match outcome {
+            ActionOutcome::Succeeded => self.cancel.finish_action(lease, outcome),
+            ActionOutcome::Failed => {
+                let permit = match self.cancel.lease_is_current(lease) {
+                    Ok(permit) => permit,
+                    Err(error) => {
+                        if self
+                            .cancel
+                            .gate()
+                            .terminal_receipt(lease.ticket())
+                            .is_some()
+                        {
+                            self.lease = None;
+                            return if preserve_existing_terminal {
+                                Ok(())
+                            } else {
+                                Err("动作已形成终态，不能提交失败结果".into())
+                            };
+                        }
+                        return Err(error);
+                    }
+                };
+                if !permit {
+                    if self
+                        .cancel
+                        .gate()
+                        .terminal_receipt(lease.ticket())
+                        .is_some()
+                    {
+                        self.lease = None;
+                        return if preserve_existing_terminal {
+                            Ok(())
+                        } else {
+                            Err("动作已形成终态，不能提交失败结果".into())
+                        };
+                    }
+                    return Err("动作票据已失效".into());
+                }
+                self.cancel.abort_lease(lease)
+            }
+            ActionOutcome::Unknown => self.cancel.finish_action(lease, outcome),
+            ActionOutcome::Unsubmitted => {
+                return Err("动作结果不能保持未提交".into());
+            }
+        };
+        if let Err(error) = result {
+            if self
+                .cancel
+                .gate()
+                .terminal_receipt(lease.ticket())
+                .is_some()
+            {
+                self.lease = None;
+                return if preserve_existing_terminal {
+                    Ok(())
+                } else {
+                    Err(error)
+                };
+            }
+            return Err(error);
+        }
+        self.lease = None;
+        Ok(())
+    }
+
+    fn settle(&mut self, outcome: ActionOutcome) -> Result<(), String> {
+        self.settle_inner(outcome, false)
+    }
+
+    pub fn succeed(&mut self) -> Result<(), String> {
+        self.settle(ActionOutcome::Succeeded)
+    }
+
+    pub fn fail(&mut self) -> Result<(), String> {
+        self.settle(ActionOutcome::Failed)
+    }
+
+    pub fn unknown(&mut self) -> Result<(), String> {
+        self.settle(ActionOutcome::Unknown)
+    }
+
+    pub fn finish(&mut self, outcome: ActionOutcome) -> Result<(), String> {
+        self.settle(outcome)
+    }
+
+    // Workflows settle only after all their error paths have converged. Stop,
+    // correction or an unresolved native dispatch may already have produced
+    // the one allowed terminal receipt; that receipt is authoritative and
+    // must be preserved instead of overwritten by the workflow's summary.
+    pub fn finish_preserving_terminal(&mut self, outcome: ActionOutcome) -> Result<(), String> {
+        self.settle_inner(outcome, true)
+    }
+}
+
+impl Drop for ActionGuard {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            let _ = self.cancel.abort_lease(lease);
+        }
+    }
+}
+
+fn run_inner<D: Desktop>(
+    desktop: &mut D,
+    plan: Plan,
+    cancel: &Cancel,
     mut tell: impl FnMut(Notice),
 ) -> Result<String, String> {
     let total = plan.0.len();
@@ -918,9 +1329,12 @@ pub fn run<D: Desktop>(
             Op::Assist | Op::Shortcut => return Err("请通过交互式执行器运行此操作".into()),
             Op::Digest => return Err("请通过交互式执行器运行此操作".into()),
             Op::Document | Op::Folder | Op::Web => {
-                cancel.change(i, i | IN_FLIGHT)?;
-                let result = desktop.resource(step, cancel)?;
-                cancel.change(i | IN_FLIGHT, i + 1)?;
+                let lease = cancel
+                    .change(i, i | IN_FLIGHT)?
+                    .expect("entering an action slot returns a lease");
+                let cleanup = ActionCleanup::new(cancel, lease, i | IN_FLIGHT);
+                let result = desktop.resource(step, cancel, lease)?;
+                cleanup.finish(ActionOutcome::Succeeded)?;
                 if step.op == Op::Document {
                     verified_steps += 1;
                     tell(Notice::Verified(result.clone()));
@@ -934,10 +1348,13 @@ pub fn run<D: Desktop>(
                 continue;
             }
             Op::Baidu => {
-                cancel.change(i, i | IN_FLIGHT)?;
+                let lease = cancel
+                    .change(i, i | IN_FLIGHT)?
+                    .expect("entering an action slot returns a lease");
+                let cleanup = ActionCleanup::new(cancel, lease, i | IN_FLIGHT);
                 let query = step.text.as_deref().expect("validated Baidu request");
-                desktop.baidu(&step.label, query, cancel)?;
-                cancel.change(i | IN_FLIGHT, i + 1)?;
+                desktop.baidu(&step.label, query, cancel, lease)?;
+                cleanup.finish(ActionOutcome::Succeeded)?;
                 tell(Notice::Progress("浏览器已接收百度页面请求".into()));
                 return Ok(if query.is_empty() {
                     "已向浏览器发送百度首页请求 · 可以继续说「百度搜索」和关键词".into()
@@ -946,21 +1363,27 @@ pub fn run<D: Desktop>(
                 });
             }
             Op::Scroll => {
-                cancel.change(i, i | IN_FLIGHT)?;
+                let lease = cancel
+                    .change(i, i | IN_FLIGHT)?
+                    .expect("entering an action slot returns a lease");
+                let cleanup = ActionCleanup::new(cancel, lease, i | IN_FLIGHT);
                 let lines = step
                     .label
                     .parse::<i32>()
                     .map_err(|_| "滚动行数无效".to_string())?;
-                desktop.scroll(lines, cancel)?;
-                cancel.change(i | IN_FLIGHT, i + 1)?;
+                desktop.scroll(lines, cancel, lease)?;
+                cleanup.finish(ActionOutcome::Succeeded)?;
                 submitted += 1;
                 tell(Notice::Progress(format!("{caption} · 已提交滚动")));
                 continue;
             }
             Op::Switch | Op::Open => {
-                cancel.change(i, i | IN_FLIGHT)?;
-                desktop.switch(&step.label, step.op == Op::Open, cancel)?;
-                cancel.change(i | IN_FLIGHT, i + 1)?;
+                let lease = cancel
+                    .change(i, i | IN_FLIGHT)?
+                    .expect("entering an action slot returns a lease");
+                let cleanup = ActionCleanup::new(cancel, lease, i | IN_FLIGHT);
+                desktop.switch(&step.label, step.op == Op::Open, cancel, lease)?;
+                cleanup.finish(ActionOutcome::Succeeded)?;
                 submitted += 1;
                 tell(Notice::Progress(format!("{caption} · 已切换前台应用")));
                 continue;
@@ -1008,12 +1431,15 @@ pub fn run<D: Desktop>(
         let observed_ms = started.elapsed().as_millis();
         tell(Notice::Confirm(frame, preview, tx, deadline));
         await_permission(rx, deadline, cancel)?;
-        cancel.change(i, i | IN_FLIGHT)?;
+        let lease = cancel
+            .change(i, i | IN_FLIGHT)?
+            .expect("entering an action slot returns a lease");
+        let cleanup = ActionCleanup::new(cancel, lease, i | IN_FLIGHT);
         if let Some(text) = &step.text {
             let approved = Instant::now();
-            desktop.fill(step, text, target, cancel)?;
+            desktop.fill(step, text, target, cancel, lease)?;
             let filled_ms = approved.elapsed().as_millis();
-            cancel.change(i | IN_FLIGHT, i + 1)?;
+            cleanup.finish(ActionOutcome::Succeeded)?;
             verified_steps += 1;
             filled = Some((step.label.clone(), text.chars().count()));
             tell(Notice::Verified(format!(
@@ -1022,10 +1448,10 @@ pub fn run<D: Desktop>(
             )));
         } else if step.wanted().is_some() {
             let was_known = desktop.checked(&target).is_some();
-            desktop.press(step, target, cancel)?;
+            desktop.press(step, target, cancel, lease)?;
             match observe(desktop, step, cancel, Duration::from_secs(2), true) {
                 Ok(_) => {
-                    cancel.change(i | IN_FLIGHT, i + 1)?;
+                    cleanup.finish(ActionOutcome::Succeeded)?;
                     verified_steps += 1;
                     tell(Notice::Verified(format!("{caption} · 状态已核实")));
                 }
@@ -1036,7 +1462,7 @@ pub fn run<D: Desktop>(
                     // The app never exposed the checkbox state, so the
                     // post-write lookup can never confirm it. The action was
                     // committed once — report honestly instead of looping.
-                    cancel.change(i | IN_FLIGHT, i + 1)?;
+                    cleanup.finish(ActionOutcome::Unknown)?;
                     submitted += 1;
                     tell(Notice::Progress(format!(
                         "{caption} · 已提交（应用未暴露复选框状态，无法核实）"
@@ -1045,9 +1471,9 @@ pub fn run<D: Desktop>(
             }
         } else {
             let pressed = Instant::now();
-            desktop.press(step, target, cancel)?;
+            desktop.press(step, target, cancel, lease)?;
             let press_ms = pressed.elapsed().as_millis();
-            cancel.change(i | IN_FLIGHT, i + 1)?;
+            cleanup.finish(ActionOutcome::Succeeded)?;
             presses += 1;
             submitted += 1;
             tell(Notice::Progress(format!(
@@ -1151,7 +1577,13 @@ mod tests {
             fn checked(&self, _: &()) -> Option<bool> {
                 None
             }
-            fn press(&mut self, step: &Step, _: (), cancel: &Cancel) -> Result<(), String> {
+            fn press(
+                &mut self,
+                step: &Step,
+                _: (),
+                cancel: &Cancel,
+                _lease: ActionLease,
+            ) -> Result<(), String> {
                 cancel.check()?;
                 self.clicks.push(step.label.clone());
                 Ok(())
@@ -1188,13 +1620,25 @@ mod tests {
     }
     impl Desktop for Fake {
         type Target = Option<bool>;
-        fn baidu(&mut self, browser: &str, query: &str, c: &Cancel) -> Result<(), String> {
+        fn baidu(
+            &mut self,
+            browser: &str,
+            query: &str,
+            c: &Cancel,
+            _lease: ActionLease,
+        ) -> Result<(), String> {
             c.check()?;
             self.trace.push(browser.into());
             self.trace.push(query.into());
             Ok(())
         }
-        fn switch(&mut self, name: &str, launch: bool, c: &Cancel) -> Result<(), String> {
+        fn switch(
+            &mut self,
+            name: &str,
+            launch: bool,
+            c: &Cancel,
+            _lease: ActionLease,
+        ) -> Result<(), String> {
             c.check()?;
             if name == "不存在" {
                 return Err("missing".into());
@@ -1219,7 +1663,13 @@ mod tests {
         fn checked(&self, t: &Self::Target) -> Option<bool> {
             *t
         }
-        fn press(&mut self, step: &Step, _: Self::Target, cancel: &Cancel) -> Result<(), String> {
+        fn press(
+            &mut self,
+            step: &Step,
+            _: Self::Target,
+            cancel: &Cancel,
+            _lease: ActionLease,
+        ) -> Result<(), String> {
             cancel.check()?;
             if self.changed {
                 return Err("changed".into());
@@ -1234,9 +1684,11 @@ mod tests {
             text: &str,
             _: Self::Target,
             cancel: &Cancel,
+            lease: ActionLease,
         ) -> Result<(), String> {
             cancel.check()?;
             self.fills.push(text.into());
+            cancel.mark_dispatched(lease)?;
             if self.fill_unverified {
                 return Err("读回失败".into());
             }
@@ -1672,7 +2124,13 @@ mod tests {
         fn checked(&self, target: &Self::Target) -> Option<bool> {
             *target
         }
-        fn press(&mut self, _: &Step, _: Self::Target, _: &Cancel) -> Result<(), String> {
+        fn press(
+            &mut self,
+            _: &Step,
+            _: Self::Target,
+            _: &Cancel,
+            _lease: ActionLease,
+        ) -> Result<(), String> {
             self.presses += 1;
             Ok(())
         }
@@ -1826,13 +2284,17 @@ mod tests {
         assert!(!root.was_dispatched());
         assert!(!scope.was_dispatched());
 
-        scope.mark_dispatched();
+        let lease = scope.begin_action().unwrap();
+        scope.mark_dispatched(lease).unwrap();
         assert!(scope.was_dispatched());
         assert!(root.was_dispatched());
 
         // State transitions do not erase the fact that native dispatch crossed
         // its mutation boundary.
         scope.change(0, IN_FLIGHT).unwrap();
+        scope
+            .finish_action(lease, ActionOutcome::Succeeded)
+            .unwrap();
         scope.change(IN_FLIGHT, 1).unwrap();
         assert!(scope.was_dispatched());
         assert!(root.was_dispatched());
@@ -1841,14 +2303,17 @@ mod tests {
         assert!(!scope.was_dispatched());
         assert!(!root.was_dispatched());
 
-        root.mark_dispatched();
+        let lease = root.begin_action().unwrap();
+        root.mark_dispatched(lease).unwrap();
+        root.finish_action(lease, ActionOutcome::Succeeded).unwrap();
         assert!(scope.was_dispatched());
         scope.begin_tool_plan().unwrap();
         assert!(!root.was_dispatched());
 
         // A failed new-plan reservation preserves the prior uncertain action
         // and does not clear the dispatch report.
-        scope.mark_dispatched();
+        let lease = scope.begin_action().unwrap();
+        scope.mark_dispatched(lease).unwrap();
         scope.change(0, IN_FLIGHT).unwrap();
         assert!(scope.begin_tool_plan().is_err());
         assert!(scope.was_dispatched());

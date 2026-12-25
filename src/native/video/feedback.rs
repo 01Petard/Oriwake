@@ -32,12 +32,12 @@ pub(in crate::native) fn tooltip() -> Option<String> {
     let mut s = STATE.lock().unwrap();
     let pixel = s.pixel.as_ref()?.0;
     let received = s.received?;
+    let count = s.frames;
     let m = s.meter.as_mut()?;
     if m.start.elapsed() < Duration::from_secs(1) {
         return None;
     }
     let now = Instant::now();
-    let count = FRAMES.load(Ordering::Relaxed);
     let rate = (count - m.count) as f64 / now.duration_since(m.start).as_secs_f64().max(0.001);
     m.start = now;
     m.count = count;
@@ -56,14 +56,14 @@ fn dimensions(pixel: Obj) -> (usize, usize) {
 // Wait for a fresh callback and a short quiet period. Animated desktops
 // must still make progress. A quiet desktop with no new frame fails closed.
 fn wait_for(
-    after: Option<u64>,
+    after: Option<FrameMark>,
     count: u64,
     age: Option<Duration>,
     elapsed: Duration,
 ) -> Result<Option<Duration>, String> {
     let cap = Duration::from_secs(2);
     if let Some(age) = age
-        && after.is_none_or(|n| count > n)
+        && after.is_none_or(|mark| count > mark.sequence)
     {
         let quiet = Duration::from_millis(80).saturating_sub(age);
         let budget = Duration::from_millis(320).saturating_sub(elapsed);
@@ -85,30 +85,33 @@ fn wait_for(
 
 pub(in crate::native) struct Reference {
     pixel: Pixel,
-    generation: u64,
+    capture: CaptureStamp,
     sequence: u64,
     received: Instant,
     prep: Duration,
 }
 impl Reference {
     pub(in crate::native) fn acquire(
-        after: Option<u64>,
+        after: Option<FrameMark>,
         cancel: &crate::task::Cancel,
     ) -> Result<Self, String> {
         let start = Instant::now();
         let mut s = STATE.lock().unwrap();
-        let generation = GENERATION.load(Ordering::Acquire);
+        let capture = s.capture;
         loop {
             cancel.check()?;
-            if generation == 0 || generation != GENERATION.load(Ordering::Acquire) {
+            if !capture.is_valid() || s.capture != capture || s.active == 0 {
                 return Err("屏幕感知已变化".into());
             }
-            let count = FRAMES.load(Ordering::Relaxed);
+            if after.is_some_and(|mark| mark.capture != capture) {
+                return Err("屏幕感知已变化".into());
+            }
+            let count = s.frames;
             if start.elapsed() >= Duration::from_millis(320)
-                && (s.received.is_none() || after.is_some_and(|n| count <= n))
+                && (s.received.is_none() || after.is_some_and(|mark| count <= mark.sequence))
             {
                 drop(s);
-                return Self::snapshot(generation, cancel);
+                return Self::snapshot(capture, cancel);
             }
             let Some(delay) = wait_for(
                 after,
@@ -130,14 +133,20 @@ impl Reference {
             .ok_or("[BLOCKED_PERMISSION_SCREEN] 没有可用的屏幕画面")?;
         Ok(Self {
             pixel: Pixel(unsafe { CFRetain(pixel.0) }),
-            generation,
-            sequence: FRAMES.load(Ordering::Relaxed),
+            capture,
+            sequence: s.frames,
             received: s.received.unwrap(),
             prep: Duration::ZERO,
         })
     }
-    pub(in crate::native) fn generation(&self) -> u64 {
-        self.generation
+    pub(in crate::native) fn capture(&self) -> CaptureStamp {
+        self.capture
+    }
+    pub(in crate::native) fn frame(&self) -> FrameMark {
+        FrameMark {
+            capture: self.capture,
+            sequence: self.sequence,
+        }
     }
     pub(in crate::native) fn sequence(&self) -> u64 {
         self.sequence
@@ -146,7 +155,7 @@ impl Reference {
     // most one changed region. A caller must compare the returned pixels
     // against its current frame before it can use the text.
     pub(in crate::native) fn prefetch_window(
-        generation: u64,
+        capture: CaptureStamp,
         mut after: u64,
         region: NSRect,
         screen: NSSize,
@@ -155,7 +164,7 @@ impl Reference {
     ) -> Result<Option<(WindowPixels, String)>, String> {
         let deadline = Instant::now() + Duration::from_millis(1600);
         while Instant::now() < deadline {
-            let Some(mut reference) = Self::next_window_frame(generation, after, deadline, cancel)?
+            let Some(mut reference) = Self::next_window_frame(capture, after, deadline, cancel)?
             else {
                 break;
             };
@@ -168,7 +177,7 @@ impl Reference {
             let settle = deadline.min(Instant::now() + Duration::from_millis(180));
             while Instant::now() < settle {
                 let Some(next) =
-                    Self::next_window_frame(generation, reference.sequence, settle, cancel)?
+                    Self::next_window_frame(capture, reference.sequence, settle, cancel)?
                 else {
                     break;
                 };
@@ -190,7 +199,7 @@ impl Reference {
     // Wait for the newest eligible frame. The capture callback only retains
     // one frame; neither waiting nor inspecting pixels holds the producer lock.
     fn next_window_frame(
-        generation: u64,
+        capture: CaptureStamp,
         after: u64,
         deadline: Instant,
         cancel: &crate::task::Cancel,
@@ -198,16 +207,16 @@ impl Reference {
         let mut s = STATE.lock().unwrap();
         loop {
             cancel.check()?;
-            if generation == 0 || generation != GENERATION.load(Ordering::Acquire) {
+            if !capture.is_valid() || s.capture != capture || s.active == 0 {
                 return Err("屏幕感知已变化".into());
             }
-            let sequence = FRAMES.load(Ordering::Relaxed);
+            let sequence = s.frames;
             if sequence > after
                 && let (Some(pixel), Some(received)) = (&s.pixel, s.received)
             {
                 return Ok(Some(Self {
                     pixel: Pixel(unsafe { CFRetain(pixel.0) }),
-                    generation,
+                    capture,
                     sequence,
                     received,
                     prep: Duration::ZERO,
@@ -224,24 +233,21 @@ impl Reference {
         }
     }
     pub(in crate::native) fn snapshot(
-        generation: u64,
+        capture: CaptureStamp,
         cancel: &crate::task::Cancel,
     ) -> Result<Self, String> {
         cancel.check()?;
         let timing = crate::performance::Span::new("screen_snapshot");
         let (source, before) = {
             let state = STATE.lock().unwrap();
-            if generation == 0
-                || generation != GENERATION.load(Ordering::Acquire)
-                || ACTIVE.load(Ordering::Acquire) == 0
-            {
+            if !capture.is_valid() || capture != state.capture || state.active == 0 {
                 return Err("屏幕感知已变化".into());
             }
             let source = state
                 .snapshot
                 .as_ref()
                 .ok_or("[BLOCKED_PERMISSION_SCREEN] 没有可用的屏幕采集配置")?;
-            (source.clone(), FRAMES.load(Ordering::Relaxed))
+            (source.clone(), state.frames)
         };
         let (tx, rx) = std::sync::mpsc::channel();
         objc2::rc::autoreleasepool(|_| unsafe {
@@ -263,7 +269,7 @@ impl Reference {
         let deadline = Instant::now() + Duration::from_secs(2);
         let pixel = loop {
             cancel.check()?;
-            if generation != GENERATION.load(Ordering::Acquire) {
+            if !capture_is_current(capture) {
                 return Err("屏幕感知已变化".into());
             }
             match rx.recv_timeout(Duration::from_millis(20)) {
@@ -278,15 +284,15 @@ impl Reference {
         };
         cancel.check()?;
         let mut state = STATE.lock().unwrap();
-        if generation != GENERATION.load(Ordering::Acquire) || ACTIVE.load(Ordering::Acquire) == 0 {
+        if state.capture != capture || state.active == 0 {
             return Err("屏幕感知已变化".into());
         }
         // A resumed stream can supply a newer observation while the snapshot
         // is in flight. Do not overwrite its frame with a delayed callback.
-        if FRAMES.load(Ordering::Relaxed) == before {
+        if state.frames == before {
             state.pixel = Some(pixel);
             state.received = Some(Instant::now());
-            FRAMES.fetch_add(1, Ordering::Relaxed);
+            state.frames = state.frames.saturating_add(1);
             if state.query.is_some() {
                 state.pending = true;
             }
@@ -298,8 +304,8 @@ impl Reference {
             .ok_or("[BLOCKED_PERMISSION_SCREEN] 没有可用的屏幕画面")?;
         let result = Self {
             pixel: Pixel(unsafe { CFRetain(pixel.0) }),
-            generation,
-            sequence: FRAMES.load(Ordering::Relaxed),
+            capture,
+            sequence: state.frames,
             received: state
                 .received
                 .ok_or("[BLOCKED_PERMISSION_SCREEN] 没有可用的屏幕画面")?,
@@ -309,30 +315,33 @@ impl Reference {
         Ok(result)
     }
     pub(in crate::native) fn acquire_window(
-        after: Option<u64>,
+        after: Option<FrameMark>,
         frame: NSRect,
         screen: NSSize,
         prior: Option<&WindowPixels>,
         cancel: &crate::task::Cancel,
     ) -> Result<(Self, Option<WindowPixels>), String> {
-        let Some(after) = after else {
+        let Some(after_mark) = after else {
             let reference = Self::acquire(None, cancel)?;
             let pixels = reference.copy_window(frame, screen).ok();
             return Ok((reference, pixels));
         };
         let start = Instant::now();
-        let generation = GENERATION.load(Ordering::Acquire);
+        let capture = STATE.lock().unwrap().capture;
+        if after_mark.capture.is_valid() && after_mark.capture != capture {
+            return Err("屏幕感知已变化".into());
+        }
         let mut reference = match Self::next_window_frame(
-            generation,
-            after,
+            capture,
+            after_mark.sequence,
             start + Duration::from_millis(320),
             cancel,
         )? {
             Some(frame) => frame,
-            None => Self::snapshot(generation, cancel)?,
+            None => Self::snapshot(capture, cancel)?,
         };
         let Ok(mut pixels) = reference.copy_window(frame, screen) else {
-            let reference = Self::acquire(Some(after), cancel)?;
+            let reference = Self::acquire(Some(after_mark), cancel)?;
             return Ok((reference, None));
         };
         // An unchanged target receives the full settle budget to allow delayed
@@ -350,7 +359,7 @@ impl Reference {
                 break;
             }
             let Some(next) =
-                Self::next_window_frame(generation, reference.sequence, deadline, cancel)?
+                Self::next_window_frame(capture, reference.sequence, deadline, cancel)?
             else {
                 break;
             };
@@ -376,7 +385,8 @@ impl Reference {
             true
         })?;
         Ok(WindowPixels {
-            generation: self.generation,
+            capture: self.capture,
+            sequence: self.sequence,
             region,
             bytes,
         })
@@ -414,7 +424,7 @@ impl Reference {
         Ok((data, self))
     }
     pub(in crate::native) fn check(&self) -> Result<(), String> {
-        if GENERATION.load(Ordering::Acquire) != self.generation {
+        if !capture_is_current(self.capture) {
             return Err("屏幕感知已变化".into());
         }
         Ok(())
@@ -566,18 +576,23 @@ impl PixelRegion {
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::native) struct WindowPixels {
-    generation: u64,
+    capture: CaptureStamp,
+    sequence: u64,
     region: PixelRegion,
     bytes: Vec<u8>,
 }
 impl WindowPixels {
+    pub(in crate::native) fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
     pub(in crate::native) fn matches(
         &self,
         reference: &Reference,
         frame: NSRect,
         screen: NSSize,
     ) -> Result<bool, String> {
-        if reference.generation != self.generation
+        if reference.capture != self.capture
             || PixelRegion::window(&reference.pixel, frame, screen)? != self.region
         {
             return Ok(false);
@@ -707,7 +722,10 @@ mod tests {
             );
             let reference = Reference {
                 pixel: Pixel(buf),
-                generation: 1,
+                capture: CaptureStamp {
+                    generation: 1,
+                    token: CaptureToken(1),
+                },
                 sequence: 1,
                 received: Instant::now(),
                 prep: Duration::ZERO,
@@ -734,7 +752,7 @@ mod tests {
             assert!(!cached.matches(&reference, frame, screen).unwrap());
             assert_ne!(cached, reference.copy_window(frame, screen).unwrap());
             let mut current = reference.copy_window(frame, screen).unwrap();
-            current.generation = 2;
+            current.capture.token = CaptureToken(2);
             assert!(!current.matches(&reference, frame, screen).unwrap());
         }
     }
@@ -800,13 +818,17 @@ mod tests {
     }
     #[test]
     fn first_frame_and_quiet_frame_are_ready() {
+        let mark = |sequence| FrameMark {
+            sequence,
+            ..FrameMark::default()
+        };
         assert_eq!(
             wait_for(None, 1, Some(Duration::ZERO), Duration::ZERO),
             Ok(None)
         );
         assert_eq!(
             wait_for(
-                Some(1),
+                Some(mark(1)),
                 2,
                 Some(Duration::from_millis(80)),
                 Duration::from_millis(90)
@@ -818,7 +840,10 @@ mod tests {
     fn animation_is_bounded_but_stale_frames_never_pass() {
         let check = |count, ms| {
             wait_for(
-                Some(4),
+                Some(FrameMark {
+                    sequence: 4,
+                    ..FrameMark::default()
+                }),
                 count,
                 Some(Duration::ZERO),
                 Duration::from_millis(ms),

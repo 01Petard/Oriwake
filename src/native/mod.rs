@@ -65,6 +65,7 @@ enum Event {
         u64,
         crate::task::Cancel,
         navigation::Resource,
+        crate::coordinator::ActionLease,
         navigation::Reply,
     ),
     Switch(
@@ -73,12 +74,13 @@ enum Event {
         String,
         bool,
         Option<String>,
+        crate::coordinator::ActionLease,
         navigation::Reply,
     ),
     Practice(practice::Request),
     Test(u64, Result<String, String>),
     Models(u64, Result<Vec<String>, String>),
-    Video(u64, Result<usize, &'static str>),
+    Video(u64, video::CaptureToken, Result<usize, &'static str>),
     Speech(u64, Vec<String>, bool),
     StoppedDraft(u64, Vec<String>),
     Auth(u64, bool),
@@ -149,6 +151,7 @@ struct App {
     pid: i32,
     video: Option<video::Stream>,
     vid: u64,
+    capture: video::CaptureOwnership,
     voice: Option<voice::Listener>,
     mic: u64,
     utterance: Option<voice::Draft>,
@@ -181,8 +184,6 @@ struct App {
     unmatched_app: Option<String>,
     mic_on: bool,
     last_input: Instant,
-    video_pending: bool,
-    task_video: bool,
     agent_capture: Option<(crate::task::Cancel, navigation::Reply)>,
     marker: Option<Instant>,
     esc: Option<Instant>,
@@ -386,11 +387,57 @@ impl App {
         self.pause();
         self.session.clear_queue();
         self.last_label = None;
-        self.vid += 1;
-        self.video_pending = false;
-        video::stop();
-        self.video = None;
+        self.stop_all_capture();
         set(self.status, "已停止 · 保留本次对话");
+    }
+    unsafe fn begin_capture(&mut self, owner: video::CaptureOwner) -> video::CaptureToken {
+        self.vid = self.vid.saturating_add(1);
+        let token = video::CaptureToken::next();
+        let previous = self.capture.begin(owner, token);
+        if let Some(previous) = previous {
+            video::stop_token(previous);
+        }
+        // Dropping an old stream stops only the native object represented by
+        // its own token. It cannot retire the newly selected capture.
+        self.video = None;
+        video::start(self.tx.clone(), self.vid, token);
+        token
+    }
+    fn video_request(&self, owner: video::CaptureOwner) -> video::CaptureRequest {
+        self.capture.request(owner)
+    }
+    unsafe fn stop_all_capture(&mut self) {
+        if let Some((_, reply)) = self.agent_capture.take() {
+            let _ = reply.send(Err("已取消".into()));
+        }
+        if let Some(token) = self.capture.stop_all() {
+            video::stop_token(token);
+        }
+        self.video = None;
+    }
+    unsafe fn stop_task_capture(&mut self) {
+        if let Some((_, reply)) = self.agent_capture.take() {
+            let _ = reply.send(Err("已取消".into()));
+        }
+        let Some(token) = self.capture.stop_task() else {
+            return;
+        };
+        video::stop_token(token);
+        if self
+            .video
+            .as_ref()
+            .is_some_and(|stream| stream.token() == token)
+        {
+            self.video = None;
+        }
+    }
+    fn release_agent_capture(&mut self, result: Result<i32, String>) {
+        if let Some((token, reply)) = self.agent_capture.take() {
+            let _ = reply.send(match token.check() {
+                Ok(_) => result,
+                Err(error) => Err(error),
+            });
+        }
     }
     unsafe fn stop_task(&mut self) {
         // The stop square and spoken stop control the current task. Mic-off
@@ -871,13 +918,13 @@ impl App {
         if !self.demo.active {
             match goal.trim_end_matches(['。', '！']) {
                 "开启屏幕感知" | "打开屏幕感知" => {
-                    if self.video.is_some() || self.video_pending {
+                    if self.capture.is_requested() {
                         return set(self.status, "屏幕感知已开启或正在启动");
                     }
                     return self.handle(5);
                 }
                 "关闭屏幕感知" | "停止屏幕感知" => {
-                    if self.video.is_none() && !self.video_pending {
+                    if !self.capture.is_requested() {
                         return set(self.status, "屏幕感知已关闭");
                     }
                     return self.handle(5);
@@ -1143,7 +1190,7 @@ impl App {
                 }
             }
             5 => {
-                if self.video.is_none() && !self.video_pending && !video::allowed() {
+                if !self.capture.is_requested() && !video::allowed() {
                     return self.show_access(Some(permissions::Pending::Video));
                 }
                 if self.demo.active {
@@ -1152,20 +1199,17 @@ impl App {
                 if self.restart_after_read {
                     self.resume_mic();
                 }
-                if self.task_video {
+                if self.capture.owner() == Some(video::CaptureOwner::Task) {
                     self.cancel_request();
                     return set(self.status, "已停止看屏协作");
                 }
-                self.vid += 1;
-                self.cancel_request();
-                video::stop();
-                if self.video.take().is_none() && !self.video_pending {
-                    self.video_pending = true;
-                    set(self.status, "准备主屏视频流…");
-                    video::start(self.tx.clone(), self.vid)
-                } else {
-                    self.video_pending = false;
+                if self.capture.is_requested() {
+                    self.stop_all_capture();
                     set(self.status, "已停止感知")
+                } else {
+                    self.cancel_request();
+                    set(self.status, "准备主屏视频流…");
+                    self.begin_capture(video::CaptureOwner::User);
                 }
             }
             6..=8 | 18..=25 | 40 | 41 | 44 | 45 | 100..=103 => self.configure(tag),
@@ -1224,10 +1268,11 @@ impl App {
         }
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                Event::Resource(id, token, resource, reply)
+                Event::Resource(id, token, resource, lease, reply)
                     if id == self.session.revision
                         && self.job.is_some()
-                        && token.check().is_ok() =>
+                        && token.check().is_ok()
+                        && token.lease_is_current(lease).unwrap_or(false) =>
                 {
                     if let navigation::Resource::Document(path)
                     | navigation::Resource::Workbook(path) = &resource
@@ -1235,23 +1280,25 @@ impl App {
                     {
                         self.remember_item(Item::File(path.clone()));
                     }
-                    if let Err(e) = self.open_resource(resource, reply.clone()) {
+                    if let Err(e) = self.open_resource(resource, token, lease, reply.clone()) {
                         let _ = reply.send(Err(e.into()));
-                    } else if let Some(switch) = self.switching.as_mut() {
-                        switch.scope = Some(token);
                     }
                 }
-                Event::Switch(id, token, name, launch, baidu_query, reply)
+                Event::Switch(id, token, name, launch, baidu_query, lease, reply)
                     if id == self.session.revision
                         && self.job.is_some()
-                        && token.check().is_ok() =>
+                        && token.check().is_ok()
+                        && token.lease_is_current(lease).unwrap_or(false) =>
                 {
-                    if let Err(e) =
-                        self.switch(&name, launch, baidu_query.as_deref(), reply.clone())
-                    {
+                    if let Err(e) = self.switch(
+                        &name,
+                        launch,
+                        baidu_query.as_deref(),
+                        token,
+                        lease,
+                        reply.clone(),
+                    ) {
                         let _ = reply.send(Err(e.into()));
-                    } else if let Some(switch) = self.switching.as_mut() {
-                        switch.scope = Some(token);
                     }
                 }
                 Event::Practice(r) => self.demo.respond(r),
@@ -1292,8 +1339,8 @@ impl App {
                 {
                     self.agent_capture(token, reply)
                 }
-                Event::Resource(_, _, _, reply)
-                | Event::Switch(_, _, _, _, _, reply)
+                Event::Resource(_, _, _, _, reply)
+                | Event::Switch(_, _, _, _, _, _, reply)
                 | Event::AgentCapture(_, _, reply) => {
                     let _ = reply.send(Err("已取消或意图已更新".into()));
                 }
@@ -1334,30 +1381,44 @@ impl App {
                     let app: Obj = msg_send![class!(NSApplication), sharedApplication];
                     let _: () = msg_send![app,activateIgnoringOtherApps:Bool::YES];
                 }
-                Event::Video(id, result) => match result {
-                    Ok(handle) if id == self.vid => {
-                        self.video_pending = false;
-                        self.video = Some(video::accept(handle));
-                        set(self.status, "感知已开启 · 看屏任务会发送至所选模型");
-                        if let Some((token, reply)) = self.agent_capture.take() {
-                            let _ = reply.send(token.check().map(|_| std::process::id() as i32));
+                Event::Video(_id, token, result) => {
+                    let current = self.capture.finish(token, result.is_ok());
+                    match result {
+                        Ok(handle) if current.is_some() => {
+                            self.video = video::accept(handle, token);
+                            if self.video.is_some() {
+                                set(self.status, "感知已开启 · 看屏任务会发送至所选模型");
+                                self.release_agent_capture(Ok(std::process::id() as i32));
+                                if self.access.waiting_video {
+                                    self.access.waiting_video = false;
+                                    self.continue_access()
+                                }
+                            } else {
+                                self.capture.stop_token(token);
+                                let error = "屏幕采集已失效，请重新开启".to_owned();
+                                self.release_agent_capture(Err(error.clone()));
+                                set(self.status, &error);
+                            }
                         }
-                        if self.access.waiting_video {
-                            self.access.waiting_video = false;
-                            self.continue_access()
+                        // Stale successes still own a retained SCStream. accept
+                        // stops and releases it without touching the new capture.
+                        Ok(handle) => {
+                            let _ = video::accept(handle, token);
                         }
+                        Err(error) if current.is_some() => {
+                            video::stop_token(token);
+                            self.release_agent_capture(Err(error.into()));
+                            if self.access.waiting_video {
+                                self.access.waiting_video = false;
+                            }
+                            set(self.status, error)
+                        }
+                        // A stale failure cannot clear or replace the newer
+                        // capture selected on the main thread. stop_token is
+                        // generation-scoped, so it is safe to acknowledge.
+                        Err(_) => video::stop_token(token),
                     }
-                    Ok(handle) => drop(video::Stream(Retained::from_raw(handle as Obj).unwrap())),
-                    Err(e) if id == self.vid => {
-                        self.video_pending = false;
-                        video::stop();
-                        if let Some((_, reply)) = self.agent_capture.take() {
-                            let _ = reply.send(Err(e.into()));
-                        }
-                        set(self.status, e)
-                    }
-                    _ => {}
-                },
+                }
                 Event::Auth(id, true) if id == self.mic && self.mic_on && self.voice.is_none() => {
                     match voice::listen(self.tx.clone(), id, self.duplex_requested()) {
                         Ok(v) => {

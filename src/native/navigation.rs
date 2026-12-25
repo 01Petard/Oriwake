@@ -14,7 +14,9 @@ pub(super) enum Resource {
 }
 pub(super) struct Switch {
     pub pid: i32,
-    pub(super) scope: Option<crate::task::Cancel>,
+    cancel: crate::task::Cancel,
+    lease: crate::coordinator::ActionLease,
+    committed: bool,
     pending: Option<Receiver<i32>>,
     launch: bool,
     name: String,
@@ -45,6 +47,24 @@ unsafe fn activate(app: Obj) {
             completionHandler: NIL
         ];
     }
+}
+
+fn commit_switch(
+    cancel: &crate::task::Cancel,
+    lease: crate::coordinator::ActionLease,
+    committed: &mut bool,
+) -> Result<(), String> {
+    cancel.check()?;
+    if *committed {
+        return cancel.lease_is_current(lease).and_then(|current| {
+            current
+                .then_some(())
+                .ok_or_else(|| "动作票据已失效".to_owned())
+        });
+    }
+    cancel.mark_dispatched(lease)?;
+    *committed = true;
+    Ok(())
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -363,6 +383,8 @@ impl App {
         &mut self,
         name: &str,
         baidu_query: Option<&str>,
+        cancel: crate::task::Cancel,
+        lease: crate::coordinator::ActionLease,
         reply: Reply,
     ) -> Result<(), &'static str> {
         if screen_locked() {
@@ -410,11 +432,13 @@ impl App {
             };
             browser_path(browser)?
         };
-        self.launch_url(path, page, reply)
+        self.launch_url(path, page, cancel, lease, reply)
     }
     pub(super) unsafe fn open_resource(
         &mut self,
         resource: Resource,
+        cancel: crate::task::Cancel,
+        lease: crate::coordinator::ActionLease,
         reply: Reply,
     ) -> Result<(), &'static str> {
         let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
@@ -447,12 +471,14 @@ impl App {
         if page.is_null() {
             return Err("无法创建资源地址");
         }
-        self.launch_url(path, page, reply)
+        self.launch_url(path, page, cancel, lease, reply)
     }
     unsafe fn launch_url(
         &mut self,
         path: PathBuf,
         page: Obj,
+        cancel: crate::task::Cancel,
+        lease: crate::coordinator::ActionLease,
         reply: Reply,
     ) -> Result<(), &'static str> {
         if screen_locked() {
@@ -488,9 +514,13 @@ impl App {
         });
         self.last_label = None;
         set(self.status, &format!("正在打开 {label}…"));
+        let mut committed = false;
+        commit_switch(&cancel, lease, &mut committed).map_err(|_| "动作已失效")?;
         self.switching = Some(Switch {
             pid: 0,
-            scope: None,
+            cancel,
+            lease,
+            committed,
             launch: true,
             pending: Some(rx),
             name: label,
@@ -512,6 +542,8 @@ impl App {
         name: &str,
         launch: bool,
         baidu_query: Option<&str>,
+        cancel: crate::task::Cancel,
+        lease: crate::coordinator::ActionLease,
         reply: Reply,
     ) -> Result<(), &'static str> {
         if screen_locked() {
@@ -521,7 +553,7 @@ impl App {
             return Err("请输入正在运行的应用全名");
         }
         if launch {
-            return self.open_app(name, baidu_query, reply);
+            return self.open_app(name, baidu_query, cancel, lease, reply);
         }
         let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
         let key = app_query(name).ok_or("请输入正在运行的应用名称")?;
@@ -598,16 +630,20 @@ impl App {
             None => {
                 // Not running: a human would just open it —「切换到备忘录」
                 // with Notes closed means launch Notes, not an error.
-                return self.open_app(name, baidu_query, reply);
+                return self.open_app(name, baidu_query, cancel, lease, reply);
             }
         };
+        let mut committed = false;
         if active() != pid {
+            commit_switch(&cancel, lease, &mut committed).map_err(|_| "动作已失效")?;
             activate(app);
         }
         self.last_label = None;
         self.switching = Some(Switch {
             launch: false,
-            scope: None,
+            cancel,
+            lease,
+            committed,
             pending: None,
             pid,
             name: name.into(),
@@ -628,10 +664,12 @@ impl App {
             let _ = target.reply.send(Err(locked_error().into()));
             return;
         }
-        if target
-            .scope
-            .as_ref()
-            .is_some_and(|scope| scope.check().is_err())
+        if target.cancel.check().is_err()
+            || target
+                .cancel
+                .lease_is_current(target.lease)
+                .unwrap_or(false)
+                == false
         {
             let target = self.switching.take().unwrap();
             let _ = target.reply.send(Err(
@@ -671,6 +709,13 @@ impl App {
                 runningApplicationWithProcessIdentifier:target.pid
             ];
             if !app.is_null() {
+                let mut committed = target.committed;
+                if commit_switch(&target.cancel, target.lease, &mut committed).is_err() {
+                    let target = self.switching.take().unwrap();
+                    let _ = target.reply.send(Err("动作票据已失效".into()));
+                    return;
+                }
+                target.committed = committed;
                 activate(app);
                 target.last_activation = Some(Instant::now());
             }

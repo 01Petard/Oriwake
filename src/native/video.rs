@@ -17,12 +17,169 @@ unsafe extern "C" {
     fn CGRequestScreenCaptureAccess() -> bool;
     fn CGMainDisplayID() -> u32;
 }
-pub static FRAMES: AtomicU64 = AtomicU64::new(0);
-static GENERATION: AtomicU64 = AtomicU64::new(0);
-pub(super) fn generation() -> u64 {
-    GENERATION.load(Ordering::Acquire)
+static NEXT_CAPTURE_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CaptureToken(u64);
+
+impl CaptureToken {
+    pub(super) fn next() -> Self {
+        let value = NEXT_CAPTURE_TOKEN.fetch_add(1, Ordering::Relaxed);
+        Self(if value == 0 || value == u64::MAX {
+            1
+        } else {
+            value
+        })
+    }
+
+    fn is_valid(self) -> bool {
+        self.0 != 0
+    }
 }
-static ACTIVE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureStamp {
+    pub generation: u64,
+    pub token: CaptureToken,
+}
+
+impl CaptureStamp {
+    pub fn is_valid(self) -> bool {
+        self.generation != 0 && self.token.is_valid()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameMark {
+    pub capture: CaptureStamp,
+    pub sequence: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureOwner {
+    User,
+    Task,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureLease {
+    owner: CaptureOwner,
+    token: CaptureToken,
+}
+
+impl CaptureLease {
+    pub fn owner(self) -> CaptureOwner {
+        self.owner
+    }
+
+    pub fn token(self) -> CaptureToken {
+        self.token
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureRequest {
+    Start,
+    Reuse,
+    Wait,
+}
+
+// The stream itself lives in App. This state machine records who owns the
+// current capture so an agent finish can never stop a user-started stream and
+// a late callback can never revive or retire a newer capture.
+#[derive(Debug, Default)]
+pub struct CaptureOwnership {
+    starting: Option<CaptureLease>,
+    active: Option<CaptureLease>,
+}
+
+impl CaptureOwnership {
+    pub fn request(&self, owner: CaptureOwner) -> CaptureRequest {
+        if self.starting.is_some() {
+            CaptureRequest::Wait
+        } else {
+            match self.active.map(CaptureLease::owner) {
+                None => CaptureRequest::Start,
+                Some(CaptureOwner::User) => CaptureRequest::Reuse,
+                Some(CaptureOwner::Task) if owner == CaptureOwner::Task => CaptureRequest::Reuse,
+                Some(CaptureOwner::Task) => CaptureRequest::Wait,
+            }
+        }
+    }
+
+    pub fn begin(&mut self, owner: CaptureOwner, token: CaptureToken) -> Option<CaptureToken> {
+        let starting = self.starting.take().map(CaptureLease::token);
+        let active = self.active.take().map(CaptureLease::token);
+        let previous = starting.or(active);
+        self.starting = Some(CaptureLease { owner, token });
+        previous
+    }
+
+    pub fn finish(&mut self, token: CaptureToken, success: bool) -> Option<CaptureOwner> {
+        if self.starting.is_none_or(|lease| lease.token != token) {
+            return None;
+        }
+        let lease = self.starting.take().expect("checked above");
+        if success {
+            self.active = Some(lease);
+        }
+        Some(lease.owner)
+    }
+
+    pub fn stop_token(&mut self, token: CaptureToken) -> bool {
+        if self.starting.is_some_and(|lease| lease.token == token) {
+            self.starting = None;
+            return true;
+        }
+        if self.active.is_some_and(|lease| lease.token == token) {
+            self.active = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn stop_task(&mut self) -> Option<CaptureToken> {
+        if self
+            .starting
+            .is_some_and(|lease| lease.owner == CaptureOwner::Task)
+        {
+            return self.starting.take().map(CaptureLease::token);
+        }
+        if self
+            .active
+            .is_some_and(|lease| lease.owner == CaptureOwner::Task)
+        {
+            return self.active.take().map(CaptureLease::token);
+        }
+        None
+    }
+
+    pub fn stop_all(&mut self) -> Option<CaptureToken> {
+        let starting = self.starting.take().map(CaptureLease::token);
+        let active = self.active.take().map(CaptureLease::token);
+        starting.or(active)
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.starting.is_some()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn is_requested(&self) -> bool {
+        self.starting.is_some() || self.active.is_some()
+    }
+
+    pub fn owner(&self) -> Option<CaptureOwner> {
+        self.active.or(self.starting).map(CaptureLease::owner)
+    }
+
+    pub fn token(&self) -> Option<CaptureToken> {
+        self.starting.or(self.active).map(CaptureLease::token)
+    }
+}
 // One retained CVPixelBuffer shared read-only with Vision. Never queue a backlog.
 unsafe extern "C" {
     fn CFRetain(o: Obj) -> Obj;
@@ -51,6 +208,9 @@ struct Latest {
     meter: Option<feedback::Meter>,
     pixel: Option<Pixel>,
     snapshot: Option<SnapshotSource>,
+    capture: CaptureStamp,
+    active: u64,
+    frames: u64,
     revision: u64,
     query: Option<String>,
     hit: Option<Option<NSRect>>,
@@ -61,25 +221,31 @@ static STATE: Mutex<Latest> = Mutex::new(Latest {
     meter: None,
     pixel: None,
     snapshot: None,
+    capture: CaptureStamp {
+        generation: 0,
+        token: CaptureToken(0),
+    },
+    active: 0,
+    frames: 0,
     revision: 0,
     query: None,
     hit: None,
     pending: false,
 });
 static NEW: std::sync::Condvar = std::sync::Condvar::new();
-pub fn stop() {
-    GENERATION.store(0, Ordering::Release);
-    let mut state = STATE.lock().unwrap();
-    ACTIVE.store(0, Ordering::Release);
-    state.pixel = None;
-    state.snapshot = None;
-    state.received = None;
-    state.meter = None;
-    NEW.notify_all();
-    state.query = None;
-    state.hit = None;
-    state.revision += 1;
-    state.pending = false;
+pub fn current_capture() -> CaptureStamp {
+    STATE.lock().unwrap().capture
+}
+pub fn capture_is_current(stamp: CaptureStamp) -> bool {
+    let state = STATE.lock().unwrap();
+    stamp.is_valid() && state.capture == stamp && state.active != 0
+}
+pub fn current_frame() -> FrameMark {
+    let state = STATE.lock().unwrap();
+    FrameMark {
+        capture: state.capture,
+        sequence: state.frames,
+    }
 }
 pub fn clear_search() {
     let mut s = STATE.lock().unwrap();
@@ -101,7 +267,7 @@ pub fn take_hit() -> Option<Option<NSRect>> {
 }
 fn recognize() {
     loop {
-        let (pixel, query, id) = {
+        let (pixel, query, revision, capture) = {
             let s = STATE.lock().unwrap();
             let mut s = NEW
                 .wait_while(s, |s| !s.pending || s.query.is_none() || s.pixel.is_none())
@@ -111,26 +277,36 @@ fn recognize() {
                 Pixel(unsafe { CFRetain(s.pixel.as_ref().unwrap().0) }),
                 s.query.clone().unwrap(),
                 s.revision,
+                s.capture,
             )
         };
         let result = unsafe { locate(pixel.0, &query) };
         let mut state = STATE.lock().unwrap();
-        if state.revision == id {
+        if state.revision == revision && state.capture == capture && state.active != 0 {
             state.hit = Some(result);
         }
     }
 }
-pub struct Stream(pub Retained<AnyObject>);
+pub struct Stream {
+    object: Retained<AnyObject>,
+    token: CaptureToken,
+}
+impl Stream {
+    pub fn token(&self) -> CaptureToken {
+        self.token
+    }
+}
 impl Drop for Stream {
     fn drop(&mut self) {
+        stop_token(self.token);
         unsafe {
-            let _: () = msg_send![&*self.0,stopCaptureWithCompletionHandler:NIL];
+            let _: () = msg_send![&*self.object,stopCaptureWithCompletionHandler:NIL];
         }
     }
 }
 // Retain only the latest frame. The producer never waits on OCR.
 unsafe extern "C-unwind" fn frame(_: &AnyObject, _: Sel, stream: Obj, sample: Obj, kind: isize) {
-    if kind != 0 || ACTIVE.load(Ordering::Acquire) != stream as u64 {
+    if kind != 0 {
         return;
     }
     let pixel = CMSampleBufferGetImageBuffer(sample);
@@ -138,10 +314,10 @@ unsafe extern "C-unwind" fn frame(_: &AnyObject, _: Sel, stream: Obj, sample: Ob
         return;
     }
     let mut state = STATE.lock().unwrap();
-    if ACTIVE.load(Ordering::Acquire) != stream as u64 {
+    if state.active == 0 || state.active != stream as usize as u64 {
         return;
     }
-    FRAMES.fetch_add(1, Ordering::Relaxed);
+    state.frames = state.frames.saturating_add(1);
     state.received = Some(Instant::now());
     state.pixel = Some(Pixel(CFRetain(pixel)));
     if state.query.is_some() {
@@ -289,18 +465,46 @@ fn capture_error_reason(code: Option<isize>, fallback: &'static str) -> &'static
         fallback
     }
 }
-pub unsafe fn start(tx: UiSender, id: u64) {
-    if !allowed() {
-        let _ = tx.send(Event::Video(id, Err(screen_permission_error())));
+pub unsafe fn start(tx: UiSender, id: u64, token: CaptureToken) {
+    if !token.is_valid() {
         return;
     }
-    GENERATION.store(id, Ordering::Release);
+    {
+        let mut state = STATE.lock().unwrap();
+        // Selection is immediate and linearized with the callback identity.
+        // Any older completion, frame, snapshot or stop is stale from here on.
+        state.capture = CaptureStamp {
+            generation: id,
+            token,
+        };
+        state.active = 0;
+        state.frames = 0;
+        state.pixel = None;
+        state.snapshot = None;
+        state.received = None;
+        state.meter = None;
+        state.query = None;
+        state.hit = None;
+        state.revision = state.revision.saturating_add(1);
+        state.pending = false;
+        NEW.notify_all();
+    }
+    if !allowed() {
+        let _ = tx.send(Event::Video(id, token, Err(screen_permission_error())));
+        return;
+    }
     let block = RcBlock::new(move |content: Obj, error: Obj| {
-        if GENERATION.load(Ordering::Acquire) != id {
+        let current = STATE.lock().unwrap().capture;
+        if current
+            != (CaptureStamp {
+                generation: id,
+                token,
+            })
+        {
             return;
         }
         let fail = |reason| {
-            let _ = tx.send(Event::Video(id, Err(reason)));
+            let _ = tx.send(Event::Video(id, token, Err(reason)));
         };
         if content.is_null() {
             return fail(capture_error(error, "无法获取屏幕列表，请重试"));
@@ -366,35 +570,44 @@ pub unsafe fn start(tx: UiSender, id: u64) {
         if !ok.as_bool() {
             return fail("无法添加屏幕采集输出，请重启应用");
         }
-        let tx = tx.clone();
         // A static desktop may deliver only the initial frame, before start completion.
         let handle = Retained::as_ptr(&stream) as usize;
         {
             let mut state = STATE.lock().unwrap();
-            if GENERATION.load(Ordering::Acquire) != id {
+            if state.capture
+                != (CaptureStamp {
+                    generation: id,
+                    token,
+                })
+            {
                 return;
             }
             state.meter = Some(feedback::Meter::new());
             state.received = None;
             state.pixel = None;
+            state.frames = 0;
             state.snapshot = Some(SnapshotSource {
                 filter: filter.clone(),
                 config: config.clone(),
             });
-            FRAMES.store(0, Ordering::Relaxed);
-            ACTIVE.store(handle as u64, Ordering::Release);
+            state.active = handle as u64;
         }
         let handle = Retained::into_raw(stream) as usize;
+        let completion_tx = tx.clone();
         let callback = RcBlock::new(move |error: Obj| {
             if !error.is_null() {
-                let _ =
-                    ACTIVE.compare_exchange(handle as u64, 0, Ordering::AcqRel, Ordering::Acquire);
+                stop_token(token);
                 drop(Retained::from_raw(handle as Obj));
-                let _ = tx.send(Event::Video(
+                let _ = completion_tx.send(Event::Video(
                     id,
+                    token,
                     Err(capture_error(error, "屏幕采集启动失败，请重试")),
                 ));
-            } else if tx.send(Event::Video(id, Ok(handle))).is_err() {
+            } else if completion_tx
+                .send(Event::Video(id, token, Ok(handle)))
+                .is_err()
+            {
+                stop_token(token);
                 drop(Retained::from_raw(handle as Obj));
             }
         });
@@ -402,32 +615,65 @@ pub unsafe fn start(tx: UiSender, id: u64) {
     });
     let _: () = msg_send![class!(SCShareableContent),getShareableContentExcludingDesktopWindows:Bool::YES,onScreenWindowsOnly:Bool::YES,completionHandler:&*block];
 }
-pub unsafe fn accept(handle: usize) -> Stream {
-    Stream(Retained::from_raw(handle as Obj).unwrap())
+pub fn stop_token(token: CaptureToken) {
+    if !token.is_valid() {
+        return;
+    }
+    let mut state = STATE.lock().unwrap();
+    if state.capture.token != token {
+        return;
+    }
+    state.capture = CaptureStamp::default();
+    state.active = 0;
+    state.frames = 0;
+    state.pixel = None;
+    state.snapshot = None;
+    state.received = None;
+    state.meter = None;
+    NEW.notify_all();
+    state.query = None;
+    state.hit = None;
+    state.revision = state.revision.saturating_add(1);
+    state.pending = false;
+}
+pub unsafe fn accept(handle: usize, token: CaptureToken) -> Option<Stream> {
+    let capture = STATE.lock().unwrap().capture;
+    if !capture.is_valid() || capture.token != token {
+        unsafe {
+            if let Some(object) = Retained::from_raw(handle as Obj) {
+                let _: () = msg_send![&*object,stopCaptureWithCompletionHandler:NIL];
+            }
+        }
+        return None;
+    }
+    Retained::from_raw(handle as Obj).map(|object| Stream { object, token })
 }
 
 // Read one retained stream buffer per new frame. Never hold the producer lock during Vision.
-pub(super) fn resolve_latest(query: &str, after: &mut u64) -> Result<Option<NSRect>, String> {
-    let (pixel, generation) = {
+pub(super) fn resolve_latest(query: &str, after: &mut FrameMark) -> Result<Option<NSRect>, String> {
+    let (pixel, capture) = {
         let state = STATE.lock().unwrap();
-        if ACTIVE.load(Ordering::Acquire) == 0 {
+        if state.active == 0 || !state.capture.is_valid() {
             return Err("屏幕感知已关闭".into());
         }
-        let frame = FRAMES.load(Ordering::Relaxed);
-        if frame <= *after {
+        if after.capture.is_valid() && after.capture != state.capture {
+            return Err("屏幕感知已变化".into());
+        }
+        let frame = state.frames;
+        if frame <= after.sequence {
             return Ok(None);
         }
         let Some(p) = state.pixel.as_ref() else {
             return Ok(None);
         };
-        *after = frame;
-        (
-            Pixel(unsafe { CFRetain(p.0) }),
-            GENERATION.load(Ordering::Acquire),
-        )
+        *after = FrameMark {
+            capture: state.capture,
+            sequence: frame,
+        };
+        (Pixel(unsafe { CFRetain(p.0) }), state.capture)
     };
     let hit = unsafe { locate(pixel.0, query) };
-    if generation == 0 || GENERATION.load(Ordering::Acquire) != generation {
+    if !capture_is_current(capture) {
         return Err("屏幕感知已变化".into());
     }
     Ok(hit)
@@ -435,7 +681,7 @@ pub(super) fn resolve_latest(query: &str, after: &mut u64) -> Result<Option<NSRe
 
 pub(super) fn observation(
     image: bool,
-    after: Option<u64>,
+    after: Option<FrameMark>,
     cancel: &crate::task::Cancel,
 ) -> Result<(String, Reference), String> {
     Reference::acquire(after, cancel)?.encode(image)
@@ -505,5 +751,110 @@ mod tests {
         let transient = capture_error_reason(Some(-3802), "屏幕采集启动失败，请重试");
         assert_eq!(transient, "屏幕采集启动失败，请重试");
         assert!(!transient.starts_with("[BLOCKED_"));
+    }
+
+    #[test]
+    fn capture_tokens_are_unique_and_only_the_selected_capture_is_current() {
+        let first = CaptureToken::next();
+        let second = CaptureToken::next();
+        assert!(first.is_valid() && second.is_valid());
+        assert_ne!(first, second);
+
+        let first_stamp = CaptureStamp {
+            generation: 1,
+            token: first,
+        };
+        let second_stamp = CaptureStamp {
+            generation: 2,
+            token: second,
+        };
+        assert_ne!(first_stamp, second_stamp);
+        assert!(first_stamp.is_valid());
+        assert!(!CaptureStamp::default().is_valid());
+    }
+
+    #[test]
+    fn task_capture_never_stops_or_claims_a_user_stream() {
+        let mut ownership = CaptureOwnership::default();
+        let user = CaptureToken::next();
+        assert_eq!(ownership.request(CaptureOwner::Task), CaptureRequest::Start);
+        assert_eq!(ownership.request(CaptureOwner::User), CaptureRequest::Start);
+
+        assert_eq!(ownership.begin(CaptureOwner::User, user), None);
+        assert_eq!(ownership.request(CaptureOwner::Task), CaptureRequest::Wait);
+        assert_eq!(ownership.finish(user, true), Some(CaptureOwner::User));
+        assert_eq!(ownership.request(CaptureOwner::Task), CaptureRequest::Reuse);
+        assert_eq!(ownership.stop_task(), None);
+        assert_eq!(ownership.owner(), Some(CaptureOwner::User));
+        assert_eq!(ownership.token(), Some(user));
+    }
+
+    #[test]
+    fn task_stream_is_reused_only_by_the_task_and_can_be_stopped_by_it() {
+        let mut ownership = CaptureOwnership::default();
+        let task = CaptureToken::next();
+        assert_eq!(ownership.begin(CaptureOwner::Task, task), None);
+        assert_eq!(ownership.finish(task, true), Some(CaptureOwner::Task));
+        assert_eq!(ownership.request(CaptureOwner::Task), CaptureRequest::Reuse);
+        // A user toggle must cancel/replace the task owner explicitly rather
+        // than silently reclassifying the existing stream as user-owned.
+        assert_eq!(ownership.request(CaptureOwner::User), CaptureRequest::Wait);
+        assert_eq!(ownership.stop_task(), Some(task));
+        assert!(!ownership.is_requested());
+    }
+
+    #[test]
+    fn late_callbacks_cannot_retire_or_replace_a_new_capture_generation() {
+        let mut ownership = CaptureOwnership::default();
+        let old = CaptureToken::next();
+        let new = CaptureToken::next();
+        assert_eq!(ownership.begin(CaptureOwner::Task, old), None);
+        assert_eq!(ownership.begin(CaptureOwner::Task, new), Some(old));
+        assert_eq!(ownership.finish(old, true), None);
+        assert_eq!(ownership.finish(old, false), None);
+        assert!(!ownership.stop_token(old));
+        assert_eq!(ownership.token(), Some(new));
+        assert_eq!(ownership.finish(new, true), Some(CaptureOwner::Task));
+    }
+
+    #[test]
+    fn capture_ownership_accepts_one_current_receipt_and_cleans_up_failures() {
+        let mut ownership = CaptureOwnership::default();
+        let current = CaptureToken::next();
+        assert_eq!(ownership.begin(CaptureOwner::User, current), None);
+        assert_eq!(ownership.finish(current, true), Some(CaptureOwner::User));
+        assert_eq!(ownership.finish(current, true), None);
+        assert_eq!(ownership.finish(current, false), None);
+        assert_eq!(ownership.owner(), Some(CaptureOwner::User));
+        assert_eq!(ownership.token(), Some(current));
+        assert_eq!(ownership.stop_task(), None);
+
+        let failed = CaptureToken::next();
+        assert_eq!(ownership.begin(CaptureOwner::Task, failed), Some(current));
+        assert_eq!(ownership.finish(failed, false), Some(CaptureOwner::Task));
+        assert!(!ownership.is_requested());
+        assert_eq!(ownership.owner(), None);
+        assert_eq!(ownership.token(), None);
+        assert_eq!(ownership.request(CaptureOwner::Task), CaptureRequest::Start);
+    }
+
+    #[test]
+    fn expired_capture_callbacks_cannot_clear_or_replace_the_new_stream() {
+        let mut ownership = CaptureOwnership::default();
+        let old = CaptureToken::next();
+        let new = CaptureToken::next();
+        assert_eq!(ownership.begin(CaptureOwner::Task, old), None);
+        assert_eq!(ownership.finish(old, true), Some(CaptureOwner::Task));
+        assert_eq!(ownership.begin(CaptureOwner::Task, new), Some(old));
+        assert_eq!(ownership.finish(old, true), None);
+        assert_eq!(ownership.finish(old, false), None);
+        assert_eq!(ownership.finish(new, true), Some(CaptureOwner::Task));
+        assert_eq!(ownership.finish(old, true), None);
+        assert_eq!(ownership.finish(old, false), None);
+        assert!(!ownership.stop_token(old));
+        assert_eq!(ownership.owner(), Some(CaptureOwner::Task));
+        assert_eq!(ownership.token(), Some(new));
+        assert_eq!(ownership.request(CaptureOwner::Task), CaptureRequest::Reuse);
+        assert_eq!(ownership.stop_task(), Some(new));
     }
 }

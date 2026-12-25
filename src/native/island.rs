@@ -742,7 +742,7 @@ impl App {
             || self.resume_voice.is_some()
             || self.query.is_some()
             || self.video.is_some()
-            || self.video_pending;
+            || self.capture.is_requested();
         self.refresh_options(stopping);
         // A drafted follow-up needs a visible send action even during work.
         // The compact bar retains its dedicated stop control.

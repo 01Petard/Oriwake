@@ -14,8 +14,14 @@ pub(super) struct Channel {
 }
 impl Default for Channel {
     fn default() -> Self {
+        Self::with_session_id(Session::default().session_id())
+    }
+}
+
+impl Channel {
+    pub(super) fn with_session_id(session_id: crate::coordinator::SessionId) -> Self {
         Self {
-            session: Session::default(),
+            session: Session::with_session_id(session_id),
             request: None,
             block: None,
             started: Instant::now(),

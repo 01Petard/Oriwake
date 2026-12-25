@@ -1,6 +1,9 @@
+use crate::coordinator::{IntentId, SessionId};
 use std::collections::VecDeque;
-#[derive(Default)]
+
 pub struct Session {
+    session_id: SessionId,
+    intent_id: IntentId,
     pub revision: u64,
     pub busy: bool,
     history: VecDeque<(String, String)>,
@@ -11,7 +14,35 @@ pub struct Session {
     // Follow-ups waiting for their turn, in arrival order.
     queue: VecDeque<(String, String)>,
 }
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            session_id: SessionId::next(),
+            intent_id: IntentId::next(),
+            revision: 0,
+            busy: false,
+            history: VecDeque::new(),
+            pending: String::new(),
+            notes: VecDeque::new(),
+            queue: VecDeque::new(),
+        }
+    }
+}
+
 impl Session {
+    pub fn with_session_id(session_id: SessionId) -> Self {
+        Self {
+            session_id,
+            ..Self::default()
+        }
+    }
+    pub fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+    pub fn intent_id(&self) -> IntentId {
+        self.intent_id
+    }
     pub fn checkpoint(&self) -> String {
         serde_json::to_string(&(&self.history, &self.notes)).unwrap_or_default()
     }
@@ -30,6 +61,7 @@ impl Session {
     }
     pub fn interrupt(&mut self) {
         self.revision += 1;
+        self.intent_id = IntentId::next();
         self.pending.clear();
         self.busy = false;
     }
@@ -170,12 +202,35 @@ mod tests {
     #[test]
     fn revision_wins() {
         let mut s = Session::default();
+        let session_id = s.session_id();
         let (a, _) = s.begin("旧".into());
+        let old_intent = s.intent_id();
         let (b, _) = s.begin("新".into());
+        assert_ne!(old_intent, s.intent_id());
         assert!(!s.finish(a, "旧回复"));
         assert!(s.finish(b, "好"));
         assert!(!s.finish(b, "重复"));
         assert_eq!(s.begin("继续".into()).1, vec![("新".into(), "好".into())]);
+        s.reset();
+        assert_eq!(s.session_id(), session_id);
+    }
+    #[test]
+    fn explicit_session_identity_keeps_independent_revision_and_busy_state() {
+        let main = Session::default();
+        let shared = main.session_id();
+        let mut channel = Session::with_session_id(shared);
+        channel.busy = true;
+
+        assert_eq!(main.session_id(), channel.session_id());
+        assert_ne!(main.intent_id(), channel.intent_id());
+        assert!(!main.busy);
+        assert_eq!(main.revision, channel.revision);
+
+        let (revision, _) = channel.begin("独立对话".into());
+        assert_eq!(channel.revision, revision);
+        assert!(channel.busy);
+        assert!(!main.busy);
+        assert_eq!(main.revision, 0);
     }
     #[test]
     fn remembers_desktop_tasks_for_later_turns() {

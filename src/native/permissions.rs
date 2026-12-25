@@ -418,11 +418,7 @@ impl App {
             30 if !self.access.visible => return self.show_access(None),
             30 | 36 => {
                 if self.access.waiting_video {
-                    self.vid += 1;
-                    self.video_pending = false;
-                    self.task_video = false;
-                    video::stop();
-                    self.video = None;
+                    self.stop_task_capture();
                 }
                 self.close_access();
                 set(self.status, "已返回对话");
@@ -519,17 +515,19 @@ impl App {
                     self.access.pending = Some(Pending::Plan(p, pid));
                     return set(self.status, "请先切回原来的目标应用，再点继续任务");
                 }
-                if p.needs_video() && self.video.is_none() {
-                    self.task_video = p.pilot();
-                    self.access.pending = Some(Pending::Plan(p, pid));
-                    self.access.waiting_video = true;
-                    if !self.video_pending {
-                        self.vid += 1;
-                        self.video_pending = true;
-                        set(self.status, "正在启动主屏感知…");
-                        video::start(self.tx.clone(), self.vid);
+                if p.needs_video() {
+                    match self.video_request(video::CaptureOwner::Task) {
+                        video::CaptureRequest::Reuse => {}
+                        request => {
+                            self.access.pending = Some(Pending::Plan(p, pid));
+                            self.access.waiting_video = true;
+                            if request == video::CaptureRequest::Start {
+                                set(self.status, "正在启动主屏感知…");
+                                self.begin_capture(video::CaptureOwner::Task);
+                            }
+                            return;
+                        }
                     }
-                    return;
                 }
                 self.close_access();
                 self.begin_job();

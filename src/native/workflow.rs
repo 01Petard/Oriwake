@@ -1,6 +1,7 @@
 // Main-thread presenter for the desktop runner. The AX worker only sees immutable steps.
 use super::*;
-use crate::task::{self, Bounds, Cancel, Notice, Op, Plan};
+use crate::coordinator::ActionOutcome;
+use crate::task::{self, ActionGuard, Bounds, Cancel, Notice, Op, Plan};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -363,6 +364,30 @@ struct PreparedCall {
     scroll_content_only: Option<Option<bool>>,
 }
 
+struct CallPreflight {
+    prepared: PreparedCall,
+    scroll: Option<(i32, u32, bool)>,
+    breaker_key: String,
+    launch: bool,
+    action: bool,
+    inspect: bool,
+    write_slot: bool,
+}
+
+fn tool_requires_action_slot(name: &str, args: &serde_json::Value) -> Result<bool, String> {
+    match name {
+        "ui_find" | "ui_wait" | "ui_inspect" | "screen_read" | "list_windows" | "list_folder"
+        | "read_file" | "find_files" | "web_search" | "read_page" | "find_apps" | "finish" => {
+            Ok(false)
+        }
+        "ui_sequence" => {
+            let steps = Plan::guarded_steps(args["steps"].clone())?;
+            Ok(Plan::from_steps(steps)?.requires_action_slot())
+        }
+        _ => Ok(true),
+    }
+}
+
 fn prepare_call(
     name: &str,
     args: &serde_json::Value,
@@ -429,6 +454,92 @@ fn prepare_call(
     })
 }
 
+fn preflight_call(
+    bridge: &mut AgentBridge,
+    name: &str,
+    args: &serde_json::Value,
+    cancel: &Cancel,
+) -> Result<CallPreflight, String> {
+    cancel.check()?;
+    let scroll = if name == "ui_scroll" {
+        Some(scroll_options(args)?)
+    } else {
+        None
+    };
+    let prepared = prepare_call(name, args, scroll)?;
+    // Classify the call once, before any observable side effect. Every write
+    // tool (including file/workbook tools that are not AX `ui_action`s) must
+    // be blocked by a pending action and must reserve the single write slot.
+    let write_slot = tool_requires_action_slot(name, args)?;
+    // A write-protection hit closes the complete turn, including read-only
+    // observation, research and finish. Keep this after deterministic
+    // argument validation and before any ownership, ticket, budget, lock-screen,
+    // breaker or native dispatch path so a blocked call has no side effects.
+    if bridge.write_protection.is_some() {
+        return Err(crate::harness::WRITE_PROTECTION_BLOCK.into());
+    }
+    let breaker_key = format!("{name}·{args}");
+    if let Some(n) = bridge.failures.get(&breaker_key)
+        && *n >= 2
+    {
+        return Err(format!(
+            "同一动作已连续失败 2 次，熔断：{name}。停止重试，换一种方式或如实向用户汇报当前状态。"
+        ));
+    }
+    let launch = matches!(
+        name,
+        "open_app" | "open_url" | "browser_search" | "open_file" | "open_folder"
+    );
+    let action = crate::harness::ui_action(name);
+    let inspect = name == "ui_inspect";
+    if name == "screen_read" && bridge.screen_reads >= 8 {
+        return Err("看屏读取已达本轮上限，请根据已有资料回答".into());
+    }
+    if name == "screen_task" && bridge.screen_tasks >= 4 {
+        return Err(
+            "看屏操作已达本轮上限（4 次），熔断。请基于已有观察给出结论或向用户汇报。".into(),
+        );
+    }
+    if let Some((_, pages, true)) = scroll {
+        let content_only = prepared.scroll_content_only.flatten().unwrap_or_else(|| {
+            bridge
+                .last_screen
+                .as_ref()
+                .is_some_and(|read| read.requested_content_only())
+        });
+        let initial = u32::from(
+            bridge
+                .last_screen
+                .as_ref()
+                .is_none_or(|read| read.requested_content_only() != content_only),
+        );
+        if bridge.screen_reads + pages + initial > 8 {
+            return Err("看屏读取预算不足，本步未执行，请减少读取段数或根据已有资料回答".into());
+        }
+    }
+    if bridge.pending && write_slot && name != "screen_task" {
+        return Err("上一步动作结果待核实，本步未执行；先用 ui_inspect(expected_text=...)、真实精确字段读回或只读看屏核验".into());
+    }
+    if bridge_controls_desktop(name) && (bridge.screen_lock_probe)() {
+        return Err("[BLOCKED_SCREEN_LOCKED] 屏幕已锁定，解锁后重试".into());
+    }
+    if name == "screen_task" && !unsafe { controls::ax_ready() } {
+        return Err(
+            "[BLOCKED_PERMISSION_AX] 看屏操作需要辅助功能权限：请点电脑权限面板的「一键授权」或开启辅助功能后重试"
+                .into(),
+        );
+    }
+    Ok(CallPreflight {
+        prepared,
+        scroll,
+        breaker_key,
+        launch,
+        action,
+        inspect,
+        write_slot,
+    })
+}
+
 fn controls_desktop(tool: &str) -> bool {
     crate::harness::ui_action(tool)
         || matches!(
@@ -451,6 +562,16 @@ fn controls_desktop(tool: &str) -> bool {
 
 fn bridge_controls_desktop(tool: &str) -> bool {
     controls_desktop(tool) || tool == "calculator_compute"
+}
+
+fn dispatch_irreversible<T>(
+    cancel: &Cancel,
+    lease: crate::coordinator::ActionLease,
+    operation: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    cancel.check()?;
+    cancel.mark_dispatched(lease)?;
+    operation()
 }
 
 // Performance logs are diagnostic telemetry: keep only a fixed tool category
@@ -496,6 +617,7 @@ fn desktop_tool_category(name: &str) -> &'static str {
 
 pub struct Job {
     pub pid: i32,
+    pub(super) task_id: crate::coordinator::TaskId,
     pub(super) cancel: Cancel,
     plan: Option<Plan>,
     pub goal: Option<String>,
@@ -523,6 +645,7 @@ impl Job {
 fn background_research_does_not_claim_the_mouse() {
     let mut job = Job {
         pid: 1,
+        task_id: crate::coordinator::TaskId::next(),
         cancel: Cancel::default(),
         plan: None,
         goal: None,
@@ -665,6 +788,7 @@ impl App {
         self.begin_job();
         let token = self.job.as_ref().unwrap().cancel.clone();
         let old = token.scoped();
+        let stale_lease = old.begin_action().unwrap();
         assert!(token.revise());
         let (reply, response) = mpsc::channel();
         self.tx
@@ -674,6 +798,7 @@ impl App {
                 "不存在的测试应用".into(),
                 true,
                 None,
+                stale_lease,
                 reply,
             ))
             .unwrap();
@@ -729,38 +854,32 @@ impl App {
         );
     }
     unsafe fn end_task_capture(&mut self) {
-        if let Some((_, reply)) = self.agent_capture.take() {
-            let _ = reply.send(Err("已取消".into()));
-        }
-        if self.task_video {
-            self.task_video = false;
-            self.vid += 1;
-            self.video_pending = false;
-            video::stop();
-            self.video = None;
-        }
+        self.stop_task_capture();
     }
     // Agent tool `screen_task` asks the main thread for the shared capture
     // stream before the on-screen planner can observe anything.
     pub(super) unsafe fn agent_capture(&mut self, token: Cancel, reply: navigation::Reply) {
-        if self.video.is_some() {
-            let _ = reply.send(Ok(std::process::id() as i32));
-            return;
+        match self.video_request(video::CaptureOwner::Task) {
+            video::CaptureRequest::Reuse => {
+                let _ = reply.send(token.check().map(|_| std::process::id() as i32));
+            }
+            video::CaptureRequest::Wait => {
+                if let Some((_, previous)) = self.agent_capture.replace((token, reply)) {
+                    let _ = previous.send(Err("屏幕感知请求已更新".into()));
+                }
+            }
+            video::CaptureRequest::Start => {
+                if !video::allowed() {
+                    let _ = reply.send(Err(video::screen_permission_error().into()));
+                    return;
+                }
+                if let Some((_, previous)) = self.agent_capture.replace((token, reply)) {
+                    let _ = previous.send(Err("屏幕感知请求已更新".into()));
+                }
+                set(self.status, "正在启动屏幕感知…");
+                self.begin_capture(video::CaptureOwner::Task);
+            }
         }
-        if !video::allowed() {
-            let _ = reply.send(Err(video::screen_permission_error().into()));
-            return;
-        }
-        if self.video_pending {
-            self.agent_capture = Some((token, reply));
-            return;
-        }
-        self.task_video = true;
-        self.agent_capture = Some((token, reply));
-        self.vid += 1;
-        self.video_pending = true;
-        set(self.status, "正在启动屏幕感知…");
-        video::start(self.tx.clone(), self.vid);
     }
     pub(super) unsafe fn cancel_request(&mut self) {
         if let Some(job) = self.job.as_ref() {
@@ -859,9 +978,13 @@ impl App {
             let model = self.profile.model.clone();
             self.transcript.borrow_mut().start_busy(&model);
         }
+        let task_id = crate::coordinator::TaskId::next();
+        let cancel =
+            Cancel::identified(self.session.session_id(), task_id, self.session.intent_id());
         self.job = Some(Job {
             pid: self.pid,
-            cancel: Cancel::default(),
+            task_id,
+            cancel,
             plan: None,
             goal: None,
             fallback: None,
@@ -989,6 +1112,7 @@ impl App {
         job.goal = Some(goal.into());
         self.agent_steps = 0;
         let cancel = job.cancel.clone();
+        let task_id = job.task_id;
         let startup_pid = job.pid;
         let screen = screen_frame().size;
         let profile = self.profile.clone();
@@ -1010,7 +1134,7 @@ impl App {
                 profile,
                 usage: usage.clone(),
                 prefer_stream: true,
-                task_id: id,
+                task_id,
             };
             let mut bridge = AgentBridge {
                 view: None,
@@ -1019,6 +1143,7 @@ impl App {
                 desktop_active,
                 tx: tx.clone(),
                 id,
+                task_id,
                 cancel: cancel.clone(),
                 pid: startup_pid,
                 screen,
@@ -1190,13 +1315,45 @@ impl App {
             );
         }
         self.add(&format!("计划 · {source}"), &plan.summary());
+        let mut guard = if plan.requires_action_slot() {
+            if let Err(error) = cancel.begin_tool_plan() {
+                return self.complete(Err(error));
+            }
+            let lease = match cancel.begin_action() {
+                Ok(lease) => lease,
+                Err(error) => return self.complete(Err(error)),
+            };
+            match ActionGuard::new(&cancel, lease) {
+                Ok(guard) => Some(guard),
+                Err(error) => {
+                    let _ = cancel.release_action(lease);
+                    return self.complete(Err(error));
+                }
+            }
+        } else {
+            if let Err(error) = cancel.begin_readonly_plan() {
+                return self.complete(Err(error));
+            }
+            None
+        };
+        let lease = guard.as_ref().and_then(|guard| guard.lease().ok());
         let profile = self.profile.clone();
         std::thread::spawn(move || {
             let send = |notice| {
                 let _ = tx.send(Event::Notice(id, notice));
             };
             let result = if plan.last().op == Op::Shortcut {
-                controls::pilot::key_step(pid, screen, &plan.last().label, &cancel, send)
+                match lease {
+                    Some(lease) => controls::pilot::key_step(
+                        pid,
+                        screen,
+                        &plan.last().label,
+                        &cancel,
+                        lease,
+                        send,
+                    ),
+                    None => Err("按键计划缺少动作票据".into()),
+                }
             } else if let Some(query) = digest_query {
                 let mut d = controls::Ax::new(pid, tx.clone(), id, screen);
                 let outcome = (|| -> Result<String, String> {
@@ -1215,7 +1372,7 @@ impl App {
                     // The lead plan advanced the shared progress counter; a
                     // separate document plan starts from zero again while
                     // keeping any concurrent stop intact.
-                    cancel.begin_tool_plan()?;
+                    cancel.begin_shared_plan()?;
                     objc2::rc::autoreleasepool(|_| task::run(&mut d, doc, &cancel, send))
                 })();
                 outcome.map(|s| format!("已把「{query}」的搜索内容整理并保存到桌面：{s}"))
@@ -1229,35 +1386,43 @@ impl App {
                         let mut d = controls::Ax::new(pid, tx.clone(), id, screen);
                         match objc2::rc::autoreleasepool(|_| task::run(&mut d, lead, &cancel, send))
                         {
-                            Ok(_) => controls::pilot::run(
-                                active(),
-                                screen,
-                                profile,
-                                &goal,
-                                controls::pilot::Mode {
-                                    image,
-                                    read_only: false,
-                                    single_action: false,
-                                },
-                                &cancel,
-                                send,
-                            ),
+                            Ok(_) => match lease {
+                                Some(lease) => controls::pilot::run(
+                                    active(),
+                                    screen,
+                                    profile,
+                                    &goal,
+                                    controls::pilot::Mode {
+                                        image,
+                                        read_only: false,
+                                        single_action: false,
+                                    },
+                                    &cancel,
+                                    lease,
+                                    send,
+                                ),
+                                None => Err("看屏计划缺少动作票据".into()),
+                            },
                             Err(e) => Err(e),
                         }
                     }
-                    None => controls::pilot::run(
-                        pid,
-                        screen,
-                        profile,
-                        &goal,
-                        controls::pilot::Mode {
-                            image,
-                            read_only: false,
-                            single_action: false,
-                        },
-                        &cancel,
-                        send,
-                    ),
+                    None => match lease {
+                        Some(lease) => controls::pilot::run(
+                            pid,
+                            screen,
+                            profile,
+                            &goal,
+                            controls::pilot::Mode {
+                                image,
+                                read_only: false,
+                                single_action: false,
+                            },
+                            &cancel,
+                            lease,
+                            send,
+                        ),
+                        None => Err("看屏计划缺少动作票据".into()),
+                    },
                 }
             } else if demo {
                 task::run(&mut practice::Demo(tx.clone()), plan, &cancel, send)
@@ -1269,6 +1434,16 @@ impl App {
                     send,
                 )
             };
+            if let Some(guard) = guard.as_mut() {
+                let outcome = if result.is_ok() {
+                    ActionOutcome::Succeeded
+                } else if cancel.is_unknown() || cancel.current_dispatched() {
+                    ActionOutcome::Unknown
+                } else {
+                    ActionOutcome::Failed
+                };
+                let _ = guard.finish_preserving_terminal(outcome);
+            }
             let _ = tx.send(Event::Completed(id, result));
         });
     }
@@ -1469,9 +1644,13 @@ impl App {
         }
         self.cancel_request();
         self.start = Instant::now();
+        let task_id = crate::coordinator::TaskId::next();
+        let cancel =
+            Cancel::identified(self.session.session_id(), task_id, self.session.intent_id());
         self.job = Some(Job {
             pid,
-            cancel: Cancel::default(),
+            task_id,
+            cancel,
             plan: None,
             goal: None,
             fallback: None,
@@ -1655,7 +1834,7 @@ fn agent_steps_read_as_operations() {
 }
 
 struct ProfileBrain {
-    task_id: u64,
+    task_id: crate::coordinator::TaskId,
     prefer_stream: bool,
     cancel: Cancel,
     profile: crate::connection::Profile,
@@ -1683,7 +1862,7 @@ impl crate::harness::Brain for ProfileBrain {
         let task_id = self.task_id;
         let (turn, usage, streaming) = crate::model::cancellable(cancel, async move {
             profile
-                .agent_turn(&messages, &tools, prefer_stream, task_id)
+                .agent_turn(&messages, &tools, prefer_stream, task_id.get())
                 .await
         })?;
         self.prefer_stream = streaming;
@@ -1729,6 +1908,7 @@ struct AgentBridge {
     desktop_active: Arc<AtomicBool>,
     tx: UiSender,
     id: u64,
+    task_id: crate::coordinator::TaskId,
     cancel: Cancel,
     pid: i32,
     screen: NSSize,
@@ -1739,7 +1919,7 @@ struct AgentBridge {
     failures: std::collections::HashMap<String, u32>,
     screen_tasks: u32,
     screen_reads: u32,
-    scroll_after: Option<u64>,
+    scroll_after: Option<video::FrameMark>,
     last_screen: Option<controls::pilot::WindowRead>,
     prefetch: Option<controls::pilot::WindowPrefetch>,
     stagnant_scroll: Option<i32>,
@@ -1754,6 +1934,9 @@ struct AgentBridge {
 }
 
 impl AgentBridge {
+    fn set_pending(&mut self, pending: bool) {
+        self.pending = pending || self.cancel.is_unknown();
+    }
     fn reset_screen(&mut self) {
         if let Some(prefetch) = self.prefetch.as_mut() {
             prefetch.discard();
@@ -1779,8 +1962,16 @@ impl AgentBridge {
             }
         }
     }
-    fn switch_app(&mut self, name: &str, launch: bool, baidu: Option<&str>) -> Result<(), String> {
+    fn switch_app(
+        &mut self,
+        name: &str,
+        launch: bool,
+        baidu: Option<&str>,
+        cancel: &Cancel,
+        lease: crate::coordinator::ActionLease,
+    ) -> Result<(), String> {
         self.cancel.check()?;
+        cancel.check()?;
         self.reset_screen();
         let (reply, rx) = mpsc::channel();
         self.tx
@@ -1790,6 +1981,7 @@ impl AgentBridge {
                 name.to_owned(),
                 launch,
                 baidu.map(str::to_owned),
+                lease,
                 reply,
             ))
             .map_err(|_| "已取消".to_string())?;
@@ -1804,8 +1996,14 @@ impl AgentBridge {
             .map_err(|_| "已取消".to_string())?;
         self.wait(rx, "启动屏幕感知").map(|_| ())
     }
-    fn resource(&mut self, resource: super::navigation::Resource) -> Result<(), String> {
+    fn resource(
+        &mut self,
+        resource: super::navigation::Resource,
+        cancel: &Cancel,
+        lease: crate::coordinator::ActionLease,
+    ) -> Result<(), String> {
         self.cancel.check()?;
+        cancel.check()?;
         self.reset_screen();
         let (reply, rx) = mpsc::channel();
         self.tx
@@ -1813,6 +2011,7 @@ impl AgentBridge {
                 self.id,
                 self.cancel.clone(),
                 resource,
+                lease,
                 reply,
             ))
             .map_err(|_| "已取消".to_string())?;
@@ -1846,20 +2045,34 @@ impl AgentBridge {
         &mut self,
         steps: Vec<crate::task::Step>,
         cancel: &Cancel,
+        lease: crate::coordinator::ActionLease,
     ) -> Result<String, String> {
         let plan = crate::task::Plan::from_steps(steps)?;
-        self.execute_plan(plan, cancel)
+        self.execute_plan(plan, cancel, lease)
     }
     fn run_edit_steps(
         &mut self,
         steps: Vec<crate::task::Step>,
         cancel: &Cancel,
+        lease: crate::coordinator::ActionLease,
     ) -> Result<String, String> {
         let plan = crate::task::Plan::from_agent_steps(steps)?;
-        self.execute_plan(plan, cancel)
+        self.execute_plan(plan, cancel, lease)
     }
-    fn execute_plan(&mut self, plan: crate::task::Plan, cancel: &Cancel) -> Result<String, String> {
-        cancel.begin_tool_plan()?;
+    fn execute_plan(
+        &mut self,
+        plan: crate::task::Plan,
+        cancel: &Cancel,
+        lease: crate::coordinator::ActionLease,
+    ) -> Result<String, String> {
+        if plan.requires_action_slot() {
+            cancel.begin_shared_plan()?;
+            if !lease.is_owned() {
+                return Err("写计划缺少外层动作票据".into());
+            }
+        } else {
+            cancel.begin_shared_readonly_plan()?;
+        }
         let screen = self.screen;
         let tx = self.tx.clone();
         let id = self.id;
@@ -1909,14 +2122,13 @@ impl crate::harness::Tools for AgentBridge {
         self.revision
     }
     fn needs_verification(&self) -> bool {
-        self.pending
+        self.pending || self.cancel.is_unknown()
     }
     fn intent_changed(&mut self, may_have_mutated: bool) {
         self.view = None;
         self.revision += 1;
         self.reset_screen();
-        self.write_protection = None;
-        self.pending |= may_have_mutated;
+        self.pending |= may_have_mutated || self.cancel.is_unknown();
     }
     fn last_call_dispatched(&self) -> Option<bool> {
         Some(self.last_call_dispatched)
@@ -1930,11 +2142,70 @@ impl crate::harness::Tools for AgentBridge {
         let tool = desktop_tool_category(name);
         let timing = crate::performance::Span::new("desktop_tool");
         timing.record("begin", serde_json::json!({"task_id":self.id,"tool":tool}));
+        self.cancel = cancel.clone();
         self.last_call_dispatched = false;
         self.last_plan_verified = false;
         self.last_action_receipt = None;
-        cancel.reset_dispatch_report();
-        let mut result = self.call_inner(name, args, cancel);
+        let checkpoint = cancel.dispatch_checkpoint();
+        let prepared = match preflight_call(self, name, args, cancel) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let mut result = Err(error);
+                if let Err(error) = &result
+                    && let Some(reason) = self.record_write_protection(error)
+                {
+                    result = Err(reason);
+                }
+                self.last_call_dispatched = cancel.dispatched_since(checkpoint);
+                timing.record(
+                    "complete",
+                    serde_json::json!({
+                        "task_id":self.id,
+                        "tool":tool,
+                        "ok":false,
+                        "dispatched":self.last_call_dispatched,
+                        "pending":self.pending,
+                        "plan_verified":false,
+                        "blocked":result.as_ref().err().is_some_and(|error| error.lines().next().is_some_and(|line| line.trim_start().starts_with("[BLOCKED_"))),
+                    }),
+                );
+                return result;
+            }
+        };
+        let needs_slot = prepared.write_slot;
+        let owned_lease = if needs_slot {
+            cancel.check_write()?;
+            Some(cancel.begin_action()?)
+        } else {
+            None
+        };
+        let mut guard = match owned_lease {
+            Some(lease) => match ActionGuard::new(cancel, lease) {
+                Ok(guard) => Some(guard),
+                Err(error) => {
+                    let _ = cancel.release_action(lease);
+                    return Err(error);
+                }
+            },
+            None => None,
+        };
+        let lease = match owned_lease {
+            Some(lease) => lease,
+            None => crate::coordinator::ActionLease::Borrowed(
+                crate::coordinator::ActionTicket::current(
+                    cancel.session_id(),
+                    cancel.task_id(),
+                    cancel.intent_id(),
+                ),
+            ),
+        };
+        // Desktop ownership is observable state, not part of argument
+        // validation. Reads may claim it only after preflight succeeds; writes
+        // may do so only after the write lock, action slot and guard are all
+        // established. Every rejected path therefore leaves ownership intact.
+        self.desktop_active
+            .store(controls_desktop(name), Ordering::Release);
+        let mut result = self.call_inner(name, args, cancel, prepared, lease);
         if let Err(error) = &result
             && let Some(reason) = self.record_write_protection(error)
         {
@@ -1944,7 +2215,17 @@ impl crate::harness::Tools for AgentBridge {
         {
             result = Err(reason);
         }
-        self.last_call_dispatched = cancel.was_dispatched();
+        self.last_call_dispatched = cancel.dispatched_since(checkpoint);
+        if let Some(guard) = guard.as_mut() {
+            let outcome = if result.is_ok() {
+                ActionOutcome::Succeeded
+            } else if cancel.is_unknown() || cancel.current_dispatched() {
+                ActionOutcome::Unknown
+            } else {
+                ActionOutcome::Failed
+            };
+            let _ = guard.finish_preserving_terminal(outcome);
+        }
         let first_line_blocked = result.as_ref().err().is_some_and(|error| {
             error
                 .lines()
@@ -2012,78 +2293,24 @@ impl AgentBridge {
         name: &str,
         args: &serde_json::Value,
         cancel: &Cancel,
+        preflight: CallPreflight,
+        lease: crate::coordinator::ActionLease,
     ) -> Result<String, String> {
         self.cancel = cancel.clone();
         cancel.check()?;
-        let scroll = if name == "ui_scroll" {
-            Some(scroll_options(args)?)
-        } else {
-            None
-        };
-        let prepared = prepare_call(name, args, scroll)?;
-        // A write-protection hit closes the complete turn, including read-only
-        // observation, research and finish. Keep this after deterministic
-        // argument validation and before any ownership, budget, lock-screen,
-        // breaker or native dispatch path so a blocked call has no side effects.
-        if self.write_protection.is_some() {
-            return Err(crate::harness::WRITE_PROTECTION_BLOCK.into());
-        }
-        // Keep desktop ownership across model waits. Yield only when the
-        // planner selects background work or the task finishes.
-        self.desktop_active
-            .store(controls_desktop(name), Ordering::Release);
-        // Circuit breaker: the same failing action must never loop. Two
-        // consecutive identical failures end the attempt — the model has to
-        // change strategy or report to the user, exactly like a human would
-        // stop after clicking the same dead button twice.
-        let breaker_key = format!("{name}·{args}");
-        if let Some(n) = self.failures.get(&breaker_key)
-            && *n >= 2
-        {
-            return Err(format!(
-                "同一动作已连续失败 2 次，熔断：{name}。停止重试，换一种方式或如实向用户汇报当前状态。"
-            ));
-        }
-        let launch = matches!(
-            name,
-            "open_app" | "open_url" | "browser_search" | "open_file" | "open_folder"
-        );
-        let action = crate::harness::ui_action(name);
-        let inspect = name == "ui_inspect";
-        if name == "screen_read" && self.screen_reads >= 8 {
-            return Err("看屏读取已达本轮上限，请根据已有资料回答".into());
-        }
-        if name == "screen_task" && self.screen_tasks >= 4 {
-            return Err(
-                "看屏操作已达本轮上限（4 次），熔断。请基于已有观察给出结论或向用户汇报。".into(),
-            );
-        }
-        if let Some((_, pages, true)) = scroll {
-            let content_only = prepared.scroll_content_only.flatten().unwrap_or_else(|| {
-                self.last_screen
-                    .as_ref()
-                    .is_some_and(|read| read.requested_content_only())
-            });
-            let initial = u32::from(
-                self.last_screen
-                    .as_ref()
-                    .is_none_or(|read| read.requested_content_only() != content_only),
-            );
-            if self.screen_reads + pages + initial > 8 {
-                return Err(
-                    "看屏读取预算不足，本步未执行，请减少读取段数或根据已有资料回答".into(),
-                );
-            }
-        }
-        if self.pending && action && name != "screen_task" {
-            return Err("上一步动作结果待核实，本步未执行；先用 ui_inspect(expected_text=...)、真实精确字段读回或只读看屏核验".into());
-        }
-        if bridge_controls_desktop(name) && (self.screen_lock_probe)() {
-            return Err("[BLOCKED_SCREEN_LOCKED] 屏幕已锁定，解锁后重试".into());
-        }
+        let checkpoint = cancel.dispatch_checkpoint();
+        let CallPreflight {
+            prepared,
+            scroll,
+            breaker_key,
+            launch,
+            action,
+            inspect,
+            write_slot: _,
+        } = preflight;
         if let Some((expression, expected_previous)) = prepared.calculator_args {
             let timing = crate::performance::Span::new("calculator_action");
-            self.switch_app("Calculator", false, None)?;
+            self.switch_app("Calculator", false, None, cancel, lease)?;
             timing.record("foreground", serde_json::json!({}));
             self.view = None;
             let tx = self.tx.clone();
@@ -2094,12 +2321,13 @@ impl AgentBridge {
                 &expression,
                 expected_previous.as_deref(),
                 cancel,
+                lease,
                 |notice| {
                     let _ = tx.send(Event::ScopedNotice(id, cancel.clone(), notice));
                 },
             ));
             self.revision += 1;
-            self.pending = result.is_err() && cancel.was_dispatched();
+            self.set_pending(result.is_err() && cancel.dispatched_since(checkpoint));
             timing.record("complete", serde_json::json!({"ok":result.is_ok()}));
             if let Ok(receipt) = &result
                 && let Some((_, value)) = receipt.rsplit_once(" = ")
@@ -2120,7 +2348,13 @@ impl AgentBridge {
         }
         if let Some(query) = prepared.search_query {
             let previous_pending = self.pending;
-            self.switch_app(crate::navigation::DEFAULT_BROWSER, true, Some(&query))?;
+            self.switch_app(
+                crate::navigation::DEFAULT_BROWSER,
+                true,
+                Some(&query),
+                cancel,
+                lease,
+            )?;
             let receipt = self.browser_search_receipt(&query, cancel);
             let result = self.protect_result(receipt);
             cancel.check()?;
@@ -2128,7 +2362,7 @@ impl AgentBridge {
                 Ok(_text) => {
                     self.failures.remove(&breaker_key);
                     self.view = None;
-                    self.pending = previous_pending;
+                    self.set_pending(previous_pending);
                     self.revision += 1;
                 }
                 Err(_) => {
@@ -2139,23 +2373,17 @@ impl AgentBridge {
         }
         if let Some((lines, pages, true)) = scroll {
             let previous_pending = self.pending;
-            self.pending = true;
-            let receipt = self.scroll_read(args, lines, pages, cancel);
+            self.set_pending(true);
+            let receipt = self.scroll_read(args, lines, pages, cancel, lease);
             let result = self.protect_result(receipt);
-            if result.is_err() && !cancel.was_dispatched() {
-                self.pending = previous_pending;
+            if result.is_err() && !cancel.dispatched_since(checkpoint) {
+                self.set_pending(previous_pending);
             }
             return result;
         }
         if name == "screen_task" {
             let goal = trimmed_arg(args, "goal", "缺少操作目标")?;
             let image = screen_task_image(args)?;
-            if !unsafe { controls::ax_ready() } {
-                return Err(
-                    "[BLOCKED_PERMISSION_AX] 看屏操作需要辅助功能权限：请点电脑权限面板的「一键授权」或开启辅助功能后重试"
-                        .into(),
-                );
-            }
             let previous_pending = self.pending;
             self.screen_tasks += 1;
             self.capture()?;
@@ -2187,20 +2415,21 @@ impl AgentBridge {
                     single_action: true,
                 },
                 cancel,
+                lease,
                 &mut notify,
             );
-            let dispatched = cancel.was_dispatched();
+            let dispatched = cancel.dispatched_since(checkpoint);
             match result {
                 Ok(run) => {
                     if let Some(reason) = self.record_write_protection(&run.message) {
                         return Err(reason);
                     }
                     self.last_action_receipt = Some(run.receipt);
-                    self.pending = screen_task_pending_after_receipt(
+                    self.set_pending(screen_task_pending_after_receipt(
                         previous_pending,
                         dispatched,
                         &run.receipt,
-                    );
+                    ));
                     self.view = None;
                     self.reset_screen();
                     self.revision += 1;
@@ -2216,8 +2445,11 @@ impl AgentBridge {
                     }
                     let receipt = crate::native::video::ActionReceipt::default();
                     self.last_action_receipt = dispatched.then_some(receipt);
-                    self.pending =
-                        screen_task_pending_after_receipt(previous_pending, dispatched, &receipt);
+                    self.set_pending(screen_task_pending_after_receipt(
+                        previous_pending,
+                        dispatched,
+                        &receipt,
+                    ));
                     self.view = None;
                     self.reset_screen();
                     self.revision += 1;
@@ -2226,7 +2458,7 @@ impl AgentBridge {
             }
         }
         if !launch && !action && !inspect && !matches!(name, "ui_find" | "ui_wait") {
-            return self.execute(name, args, cancel);
+            return self.execute(name, args, cancel, lease);
         }
         if action {
             if action_requires_ready_observation(name) {
@@ -2346,7 +2578,7 @@ impl AgentBridge {
         } else if inspect {
             Ok("已观察目标窗口".into())
         } else {
-            self.execute(name, args, cancel)
+            self.execute(name, args, cancel, lease)
         };
         let result = self.protect_result(result);
         cancel.check()?;
@@ -2364,7 +2596,7 @@ impl AgentBridge {
         // that scan is unnecessary after the exact readback and turns a
         // successful write into another pending verification round.
         if name == "ui_type" && crate::harness::exact_write_readback(name, &result) {
-            self.pending = false;
+            self.set_pending(false);
             self.view = None;
             self.reset_screen();
             return result;
@@ -2373,18 +2605,18 @@ impl AgentBridge {
         // AXValue readback is already verified. Do not run the generic focus-
         // only observer afterwards and downgrade that success to pending.
         if name == "type_text" && result.is_ok() && self.last_type_verified {
-            self.pending = false;
+            self.set_pending(false);
             self.view = None;
             self.reset_screen();
             return result;
         }
-        self.pending = pending_after_call(
+        self.set_pending(pending_after_call(
             previous_pending,
             name,
             result.is_ok(),
-            cancel.was_dispatched(),
+            cancel.dispatched_since(checkpoint),
             self.last_plan_verified,
-        );
+        ));
         let prior = self.view.take();
         let expected = if name == "type_text" {
             args["text"].as_str()
@@ -2434,7 +2666,7 @@ impl AgentBridge {
                     read_evidence,
                     args["expected_text"].is_string(),
                 ) {
-                    self.pending = false;
+                    self.set_pending(false);
                 }
                 let state = if !action || result.is_err() {
                     ""
@@ -2464,7 +2696,7 @@ impl AgentBridge {
                     // Fresh evidence is returned to the planner for judgment;
                     // the executor does not certify the business outcome.
                     if evidence {
-                        self.pending = false;
+                        self.set_pending(false);
                     }
                     feedback.push_str(&format!("\n按键后文字观察：{content}"));
                 }
@@ -2499,6 +2731,7 @@ impl AgentBridge {
         lines: i32,
         pages: u32,
         cancel: &Cancel,
+        lease: crate::coordinator::ActionLease,
     ) -> Result<String, String> {
         let content_only = match args.get("content_only") {
             None => self
@@ -2525,13 +2758,13 @@ impl AgentBridge {
             self.protect_result(result)?;
         }
         if pages == 1 {
-            return self.scroll_read_step(args, lines, cancel);
+            return self.scroll_read_step(args, lines, cancel, lease);
         }
         let mut output = String::new();
         const LIMIT: usize = 5200;
         for page in 1..=pages {
             cancel.check()?;
-            let observation = match self.scroll_read_step(args, lines, cancel) {
+            let observation = match self.scroll_read_step(args, lines, cancel, lease) {
                 Ok(observation) => observation,
                 Err(error) if self.record_write_protection(&error).is_some() => {
                     return Err(crate::harness::WRITE_PROTECTION_BLOCK.into());
@@ -2564,8 +2797,10 @@ impl AgentBridge {
         args: &serde_json::Value,
         lines: i32,
         cancel: &Cancel,
+        lease: crate::coordinator::ActionLease,
     ) -> Result<String, String> {
         cancel.check()?;
+        let checkpoint = cancel.dispatch_checkpoint();
         let previous = self.last_screen.as_ref().ok_or("需要先读取当前目标窗口")?;
         if !previous.still_current(self.pid, cancel)? {
             self.reset_screen();
@@ -2580,13 +2815,15 @@ impl AgentBridge {
         let content_only = previous.requested_content_only();
         self.screen_reads += 1;
         let previous_pending = self.pending;
-        if let Err(e) = self.execute("ui_scroll", args, cancel) {
+        if let Err(e) = self.execute("ui_scroll", args, cancel, lease) {
             self.scroll_after = None;
-            self.pending =
-                scroll_failure_pending_transition(previous_pending, cancel.was_dispatched());
+            self.set_pending(scroll_failure_pending_transition(
+                previous_pending,
+                cancel.dispatched_since(checkpoint),
+            ));
             return Err(e);
         }
-        self.pending = true;
+        self.set_pending(true);
         let receipt = self.read_visible(content_only, cancel);
         let result = self.protect_result(receipt);
         if result.is_ok()
@@ -2611,19 +2848,18 @@ impl AgentBridge {
         // the current filter before interpreting pixels as that target.
         if self.last_screen.is_none() && self.scroll_after.is_none() {
             controls::pilot::verify_target(self.pid)?;
-            let _ = video::Reference::snapshot(video::generation(), cancel)?;
+            let capture = video::current_capture();
+            video::Reference::snapshot(capture, cancel)?;
             timing.record("fresh_snapshot", serde_json::json!({}));
         }
+        let prefetched = self.prefetch.as_mut().and_then(|job| job.take_ready());
         let mut read = controls::pilot::read_screen(
             self.pid,
             self.screen,
             self.scroll_after,
             self.last_screen.as_ref(),
             content_only,
-            self.prefetch
-                .as_ref()
-                .and_then(|job| job.take_ready())
-                .as_ref(),
+            prefetched.as_ref(),
             cancel,
         )?;
         // OCR can finish while the application is still rendering the result.
@@ -2659,12 +2895,12 @@ impl AgentBridge {
             self.revision += 1;
             self.stagnant_scroll = None;
         }
-        self.pending = scroll_pending_after_read(
+        self.set_pending(scroll_pending_after_read(
             previous_pending,
             after_scroll,
             changed,
             !read.text.trim().is_empty(),
-        );
+        ));
         let content = read.text.clone();
         let source = visible_source(
             read.requested_content_only(),
@@ -2729,10 +2965,114 @@ impl AgentBridge {
             return Err("目标文件名无效".into());
         }
         let target = parent.join(name);
-        if target.exists() {
-            return Err("目标已存在，为避免覆盖未执行".into());
-        }
+        // The actual create/link operation below owns the no-overwrite
+        // decision atomically, including races with another writer.
         Ok(target)
+    }
+
+    fn ensure_new_target(path: &std::path::Path) -> Result<(), String> {
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => Err("目标已存在，为避免覆盖未执行".into()),
+            Err(error) => Err(format!("无法检查目标路径 · {error}")),
+        }
+    }
+
+    fn copy_file_exclusive(
+        source: &std::path::Path,
+        destination: &std::path::Path,
+        after_write: impl FnOnce(&std::path::Path),
+    ) -> Result<(), String> {
+        use std::io::{Read, Seek};
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut input = std::fs::File::open(source).map_err(|_| "无法打开源文件")?;
+        let expected_len = input.metadata().map_err(|_| "无法读取源文件信息")?.len();
+        let mut output = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(destination)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    "目标已存在，为避免覆盖未执行".to_string()
+                } else {
+                    format!("无法创建目标文件 · {e}")
+                }
+            })?;
+        let copied = std::io::copy(&mut input, &mut output)
+            .map_err(|e| format!("{} 已创建，写入或核对失败 · {e}", destination.display()))?;
+        output
+            .sync_all()
+            .map_err(|e| format!("{} 已创建，写入或核对失败 · {e}", destination.display()))?;
+        drop(output);
+        // The test hook runs after the target exists and is durable. Any
+        // verification failure below deliberately leaves that file in place.
+        after_write(destination);
+        if copied != expected_len {
+            return Err(format!(
+                "{} 已创建，但长度与源文件不一致（{} != {}）",
+                destination.display(),
+                copied,
+                expected_len
+            ));
+        }
+        input
+            .rewind()
+            .map_err(|e| format!("无法回读源文件核对 · {e}"))?;
+        let mut source_bytes = Vec::with_capacity(expected_len as usize);
+        let mut target_bytes = Vec::with_capacity(expected_len as usize);
+        input
+            .read_to_end(&mut source_bytes)
+            .map_err(|e| format!("无法回读源文件核对 · {e}"))?;
+        std::fs::File::open(destination)
+            .and_then(|mut target| target.read_to_end(&mut target_bytes))
+            .map_err(|e| format!("{} 已创建，无法回读核对 · {e}", destination.display()))?;
+        if source_bytes.len() as u64 != expected_len || source_bytes != target_bytes {
+            return Err(format!(
+                "{} 内容未通过核对，请检查文件",
+                destination.display()
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe fn rename_exclusive(
+        source: &std::path::Path,
+        destination: &std::path::Path,
+    ) -> Result<(), String> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        const RENAME_EXCL: u32 = 0x0000_0004;
+        #[link(name = "System")]
+        unsafe extern "C" {
+            fn renamex_np(old: *const i8, new: *const i8, flags: u32) -> i32;
+        }
+        let old = CString::new(source.as_os_str().as_bytes())
+            .map_err(|_| "源路径包含无效字符".to_string())?;
+        let new = CString::new(destination.as_os_str().as_bytes())
+            .map_err(|_| "目标路径包含无效字符".to_string())?;
+        if unsafe { renamex_np(old.as_ptr(), new.as_ptr(), RENAME_EXCL) } == 0 {
+            Ok(())
+        } else {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                Err("目标已存在，为避免覆盖未执行".into())
+            } else {
+                Err(format!("独占重命名失败 · {error}"))
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    unsafe fn rename_exclusive(
+        source: &std::path::Path,
+        destination: &std::path::Path,
+    ) -> Result<(), String> {
+        let _ = (source, destination);
+        Err("当前平台不支持原子独占重命名".into())
     }
 
     fn execute(
@@ -2740,6 +3080,7 @@ impl AgentBridge {
         name: &str,
         args: &serde_json::Value,
         cancel: &Cancel,
+        lease: crate::coordinator::ActionLease,
     ) -> Result<String, String> {
         let text = |key: &str| {
             args[key]
@@ -2751,12 +3092,12 @@ impl AgentBridge {
         match name {
             "ui_sequence" => {
                 let steps = Plan::guarded_steps(args["steps"].clone())?;
-                self.run_steps(steps, cancel)
+                self.run_steps(steps, cancel, lease)
             }
             "open_app" => {
                 let target = text("name").ok_or("缺少应用名称")?;
                 let label = crate::navigation::app_label(&target);
-                self.switch_app(label, true, None)?;
+                self.switch_app(label, true, None, cancel, lease)?;
                 Ok(format!("已打开「{target}」"))
             }
             "browser_search" => {
@@ -2765,7 +3106,13 @@ impl AgentBridge {
                 if query.chars().count() > 120 {
                     return Err("搜索关键词过长".into());
                 }
-                self.switch_app(crate::navigation::DEFAULT_BROWSER, true, Some(&query))?;
+                self.switch_app(
+                    crate::navigation::DEFAULT_BROWSER,
+                    true,
+                    Some(&query),
+                    cancel,
+                    lease,
+                )?;
                 self.browser_search_receipt(&query, cancel)
             }
             "open_url" => {
@@ -2780,7 +3127,11 @@ impl AgentBridge {
                 {
                     return Err("只支持单独的 http 或 https 网址".into());
                 }
-                self.resource(super::navigation::Resource::Web(url.to_string()))?;
+                self.resource(
+                    super::navigation::Resource::Web(url.to_string()),
+                    cancel,
+                    lease,
+                )?;
                 Ok(format!("已在默认浏览器打开 {address}"))
             }
             "open_file" => {
@@ -2796,7 +3147,11 @@ impl AgentBridge {
                 if path.components().any(|c| matches!(c, std::path::Component::Normal(v) if v == "Keychains" || v == "Security")) {
                     return Err("为保护凭据安全，不能打开密钥或授权目录中的文件".into());
                 }
-                self.resource(super::navigation::Resource::File(path.clone()))?;
+                self.resource(
+                    super::navigation::Resource::File(path.clone()),
+                    cancel,
+                    lease,
+                )?;
                 Ok(format!("已打开文件 {}", path.display()))
             }
             "open_folder" => {
@@ -2809,7 +3164,11 @@ impl AgentBridge {
                 if !path.is_dir() {
                     return Err("指定路径不是文件夹".into());
                 }
-                self.resource(super::navigation::Resource::Folder(path.clone()))?;
+                self.resource(
+                    super::navigation::Resource::Folder(path.clone()),
+                    cancel,
+                    lease,
+                )?;
                 Ok(format!("已在访达打开 {}", path.display()))
             }
             "list_folder" => {
@@ -2919,7 +3278,20 @@ impl AgentBridge {
             "create_folder" => {
                 let raw = text("path").ok_or("缺少文件夹路径")?;
                 let path = Self::safe_new_path(&raw)?;
-                std::fs::create_dir(&path).map_err(|_| "新建文件夹失败")?;
+                use std::os::unix::fs::DirBuilderExt;
+                Self::ensure_new_target(&path)?;
+                dispatch_irreversible(cancel, lease, || {
+                    std::fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(&path)
+                        .map_err(|e| {
+                            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                                "目标已存在，为避免覆盖未执行".to_string()
+                            } else {
+                                format!("新建文件夹失败 · {e}")
+                            }
+                        })
+                })?;
                 Ok(format!("已新建文件夹 {}", path.display()))
             }
             "copy_file" | "move_file" | "rename_file" => {
@@ -2928,18 +3300,35 @@ impl AgentBridge {
                 let source = Self::safe_local_path(&source, false)?;
                 let destination = Self::safe_new_path(&destination)?;
                 if name == "copy_file" {
-                    std::fs::copy(&source, &destination).map_err(|_| "复制文件失败")?;
+                    // Prepare and validate the source before consuming the
+                    // irreversible action ticket.
+                    let probe = std::fs::File::open(&source).map_err(|_| "无法打开源文件")?;
+                    let metadata = probe.metadata().map_err(|_| "无法读取源文件信息")?;
+                    if !metadata.is_file() {
+                        return Err("源路径不是普通文件".into());
+                    }
+                    drop(probe);
+                    Self::ensure_new_target(&destination)?;
+                    dispatch_irreversible(cancel, lease, || {
+                        Self::copy_file_exclusive(&source, &destination, |_| {})
+                    })?;
                     Ok(format!(
                         "已复制文件 {} 到 {}",
                         source.display(),
                         destination.display()
                     ))
                 } else {
-                    std::fs::rename(&source, &destination).map_err(|_| {
-                        if name == "rename_file" {
-                            "重命名文件失败"
+                    Self::ensure_new_target(&destination)?;
+                    dispatch_irreversible(cancel, lease, || unsafe {
+                        Self::rename_exclusive(&source, &destination)
+                    })
+                    .map_err(|e| {
+                        if e == "目标已存在，为避免覆盖未执行" {
+                            e
+                        } else if name == "rename_file" {
+                            format!("重命名文件失败 · {e}")
                         } else {
-                            "移动文件失败"
+                            format!("移动文件失败 · {e}")
                         }
                     })?;
                     Ok(format!(
@@ -2969,18 +3358,27 @@ impl AgentBridge {
             }
             "ui_find" => {
                 let label = text("label").ok_or("缺少控件名称")?;
-                self.run_steps(vec![self.step(crate::task::Op::Find, &label, None)], cancel)
+                self.run_steps(
+                    vec![self.step(crate::task::Op::Find, &label, None)],
+                    cancel,
+                    lease,
+                )
             }
             "ui_click" => {
                 let label = text("label").ok_or("缺少控件名称")?;
                 self.run_steps(
                     vec![self.step(crate::task::Op::Press, &label, None)],
                     cancel,
+                    lease,
                 )
             }
             "ui_wait" => {
                 let label = text("label").ok_or("缺少控件名称")?;
-                self.run_steps(vec![self.step(crate::task::Op::Wait, &label, None)], cancel)
+                self.run_steps(
+                    vec![self.step(crate::task::Op::Wait, &label, None)],
+                    cancel,
+                    lease,
+                )
             }
             "ui_type" => {
                 let label = text("label").ok_or("缺少输入框名称")?;
@@ -2988,6 +3386,7 @@ impl AgentBridge {
                 self.run_edit_steps(
                     vec![self.step(crate::task::Op::Type, &label, Some(value))],
                     cancel,
+                    lease,
                 )
             }
             "ui_check" => {
@@ -3000,7 +3399,7 @@ impl AgentBridge {
                 } else {
                     crate::task::Op::Disable
                 };
-                self.run_steps(vec![self.step(op, &label, None)], cancel)
+                self.run_steps(vec![self.step(op, &label, None)], cancel, lease)
             }
             "ui_scroll" => {
                 let lines = args["lines"].as_i64().ok_or("lines 需为整数")?;
@@ -3024,6 +3423,7 @@ impl AgentBridge {
                     screen,
                     lines,
                     cancel,
+                    lease,
                     self.last_screen.as_ref(),
                     &mut notify,
                 )?;
@@ -3042,7 +3442,7 @@ impl AgentBridge {
                 let mut notify = |notice| {
                     let _ = tx.send(Event::ScopedNotice(id, cancel.clone(), notice));
                 };
-                controls::pilot::type_step(self.pid, screen, value, cancel, &mut notify).map(
+                controls::pilot::type_step(self.pid, screen, value, cancel, lease, &mut notify).map(
                     |(receipt, verified)| {
                         self.last_type_verified = verified;
                         receipt
@@ -3057,7 +3457,7 @@ impl AgentBridge {
                 let mut notify = |notice| {
                     let _ = tx.send(Event::ScopedNotice(id, cancel.clone(), notice));
                 };
-                controls::pilot::key_step(self.pid, screen, &key, cancel, &mut notify)
+                controls::pilot::key_step(self.pid, screen, &key, cancel, lease, &mut notify)
             }
             "screen_task" => Err("screen_task 必须通过独立视觉执行链路运行".into()),
             crate::workbook::TOOL => {
@@ -3077,23 +3477,37 @@ impl AgentBridge {
                 } else {
                     args
                 };
-                let path = crate::workbook::create(args, &desktop, cancel)?;
+                let path = crate::workbook::create_for_action(args, &desktop, cancel, lease)?;
                 let label = if args["sample"] == true {
                     "示例数据和可编辑图表"
                 } else {
                     "数据和可编辑图表"
                 };
                 let saved = format!("已将{label}保存到 {}。", path.display());
-                let status = match self.resource(navigation::Resource::Workbook(path.clone())) {
-                    Err(e) => format!("未能确认 Excel 打开文件（{e}）。"),
+                let status = match self.resource(
+                    navigation::Resource::Workbook(path.clone()),
+                    cancel,
+                    lease,
+                ) {
+                    Err(e) => format!(
+                        "文件已保存到 {}，但未能确认 Excel 打开（{e}）。",
+                        path.display()
+                    ),
                     Ok(()) if controls::pilot::workbook_visible(self.pid, &path, cancel) => {
                         "已在 Microsoft Excel 打开。".into()
                     }
                     Ok(()) => {
-                        "已提交给 Microsoft Excel，尚未核实工作簿窗口。如有恢复提示，请先处理后打开文件。".into()
+                        return Err(format!(
+                            "文件已保存到 {}，已提交给 Microsoft Excel，但尚未核实工作簿窗口，结果需要人工确认。如有恢复提示，请先处理后打开文件。",
+                            path.display()
+                        ));
                     }
                 };
-                Ok(format!("{saved}{status}"))
+                if status.starts_with("文件已保存到") {
+                    Err(format!("{saved}{status}"))
+                } else {
+                    Ok(format!("{saved}{status}"))
+                }
             }
             "write_desktop_file" => {
                 let title = text("title").unwrap_or_else(|| "WaLi 资料".into());
@@ -3125,15 +3539,24 @@ impl AgentBridge {
                         content.chars().count()
                     )),
                 ));
+                cancel.check()?;
+                cancel.mark_dispatched(lease)?;
                 let path = draft.create_as(&desktop, ext)?;
                 let file = path
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("文件")
                     .to_owned();
-                match self.resource(super::navigation::Resource::Document(path)) {
+                match self.resource(
+                    super::navigation::Resource::Document(path.clone()),
+                    cancel,
+                    lease,
+                ) {
                     Ok(_) => Ok(format!("已保存到桌面：{file}，并用文本编辑打开")),
-                    Err(e) => Ok(format!("已保存到桌面：{file}，但打开失败：{e}")),
+                    Err(e) => Err(format!(
+                        "文件已保存到桌面：{}，但打开失败：{e}。文件已保留，结果需要人工确认",
+                        path.display()
+                    )),
                 }
             }
             "find_apps" => {
@@ -3152,7 +3575,7 @@ impl AgentBridge {
             "switch_window" => {
                 let title = text("title").ok_or("缺少窗口标题")?;
                 self.reset_screen();
-                let result = controls::observe::activate_window(self.pid, &title, cancel)?;
+                let result = controls::observe::activate_window(self.pid, &title, cancel, lease)?;
                 self.view = None;
                 self.revision += 1;
                 Ok(result)
@@ -3174,6 +3597,7 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>) {
     let job = a.job.as_mut().unwrap();
     job.agent = true;
     let cancel = job.cancel.clone();
+    let task_id = job.task_id;
     let desktop_active = job.desktop_active.clone();
     let id = a.session.revision;
     let tx = a.tx.clone();
@@ -3188,6 +3612,7 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>) {
             desktop_active,
             tx,
             id,
+            task_id,
             failures: std::collections::HashMap::new(),
             screen_tasks: 0,
             screen_reads: 0,
@@ -3313,8 +3738,8 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>) {
                 );
             }
             let snapshot_start = Instant::now();
-            let sequence = video::FRAMES.load(Ordering::Relaxed);
-            let snapshot = video::Reference::snapshot(video::generation(), &cancel).unwrap();
+            let sequence = video::current_frame().sequence;
+            let snapshot = video::Reference::snapshot(video::current_capture(), &cancel).unwrap();
             assert!(
                 snapshot.sequence() > sequence,
                 "snapshot did not supply a new observation"
@@ -3380,7 +3805,7 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>) {
                     .view
                     .as_ref()
                     .unwrap()
-                    .still_current(bridge.pid, true)
+                    .still_current(bridge.pid, true, &cancel)
                     .unwrap()
             );
             if name == "Calculator" {
@@ -3435,8 +3860,29 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>) {
 #[cfg(test)]
 mod reliability_tests {
     use super::*;
+    use crate::coordinator::ActionOutcome;
     use crate::harness::Tools;
     use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+    fn test_dir(label: &str) -> std::path::PathBuf {
+        let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "wali-workflow-{label}-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    fn foreign_lease() -> (Cancel, crate::coordinator::ActionLease) {
+        let cancel = Cancel::default();
+        cancel.begin_tool_plan().unwrap();
+        let lease = cancel.begin_action().unwrap();
+        (cancel, lease)
+    }
 
     #[test]
     fn browser_search_receipt_combines_page_text_without_duplicate_marker() {
@@ -3628,6 +4074,8 @@ mod reliability_tests {
 
     fn bridge() -> AgentBridge {
         let (tx, _rx) = UiSender::channel();
+        let cancel = Cancel::default();
+        let task_id = cancel.task_id();
         AgentBridge {
             usage: Default::default(),
             revision: 0,
@@ -3636,7 +4084,8 @@ mod reliability_tests {
             desktop_active: Default::default(),
             tx,
             id: 0,
-            cancel: Cancel::default(),
+            task_id,
+            cancel,
             pid: 0,
             screen: NSSize::new(1440., 900.),
             screen_lock_probe: || false,
@@ -4279,11 +4728,20 @@ mod reliability_tests {
     }
 
     #[test]
-    fn intent_change_clears_the_write_protection_barrier() {
+    fn intent_change_keeps_sticky_unknown_and_write_protection() {
         let mut b = bridge();
         b.write_protection = Some(WRITE_PROTECTION_CATEGORY);
+        let cancel = b.cancel.clone();
+        cancel.begin_tool_plan().unwrap();
+        let lease = cancel.begin_action().unwrap();
+        cancel.mark_dispatched(lease).unwrap();
+        cancel
+            .finish_action(lease, crate::coordinator::ActionOutcome::Unknown)
+            .unwrap();
         b.intent_changed(false);
-        assert_eq!(b.write_protection, None);
+        assert!(cancel.is_unknown());
+        assert_eq!(b.write_protection, Some(WRITE_PROTECTION_CATEGORY));
+        assert!(b.needs_verification());
     }
 
     #[test]
@@ -4303,5 +4761,301 @@ mod reliability_tests {
         let max = "字".repeat(crate::task::AGENT_EDIT_TEXT_MAX);
         validate_typed_text(&max).unwrap();
         assert!(validate_typed_text(&"字".repeat(crate::task::AGENT_EDIT_TEXT_MAX + 1)).is_err());
+    }
+
+    #[test]
+    fn action_slot_classification_is_read_or_write_not_guesswork() {
+        for name in [
+            "ui_find",
+            "ui_wait",
+            "ui_inspect",
+            "screen_read",
+            "list_windows",
+            "list_folder",
+            "read_file",
+            "find_files",
+            "web_search",
+            "read_page",
+            "find_apps",
+            "finish",
+        ] {
+            assert!(
+                !tool_requires_action_slot(name, &json!({})).unwrap(),
+                "{name}"
+            );
+        }
+        for name in [
+            "calculator_compute",
+            "open_app",
+            "browser_search",
+            "open_url",
+            "open_file",
+            "open_folder",
+            "switch_window",
+            "create_folder",
+            "copy_file",
+            "move_file",
+            "rename_file",
+            "create_excel_chart",
+            "write_desktop_file",
+            "ui_click",
+            "ui_check",
+            "ui_type",
+            "type_text",
+            "ui_scroll",
+            "key_press",
+            "screen_task",
+        ] {
+            assert!(
+                tool_requires_action_slot(name, &json!({})).unwrap(),
+                "{name}"
+            );
+        }
+        assert!(
+            !tool_requires_action_slot(
+                "ui_sequence",
+                &json!({"steps":[{"op":"find","label":"输入框"},{"op":"wait","label":"结果"}]})
+            )
+            .unwrap()
+        );
+        for step in ["press", "type", "enable", "disable"] {
+            let args = match step {
+                "type" => json!({"steps":[
+                    {"op":"type","label":"输入框","text":"内容"},
+                    {"op":"wait","label":"结果"}
+                ]}),
+                "press" => json!({"steps":[
+                    {"op":"press","label":"按钮"},
+                    {"op":"wait","label":"结果"}
+                ]}),
+                "enable" => json!({"steps":[
+                    {"op":"enable","label":"复选框"},
+                    {"op":"wait","label":"结果"}
+                ]}),
+                "disable" => json!({"steps":[
+                    {"op":"disable","label":"复选框"},
+                    {"op":"wait","label":"结果"}
+                ]}),
+                _ => unreachable!(),
+            };
+            assert!(
+                tool_requires_action_slot("ui_sequence", &args).unwrap(),
+                "{step}"
+            );
+        }
+        assert!(tool_requires_action_slot("unknown_supplied_tool", &json!({})).unwrap());
+    }
+
+    #[test]
+    fn exclusive_copy_rejects_existing_targets_and_keeps_uncertain_failures_protected() {
+        let root = test_dir("copy");
+        let source = root.join("source.txt");
+        let destination = root.join("destination.txt");
+        std::fs::write(&source, b"source-data").unwrap();
+        std::fs::write(&destination, b"keep-me").unwrap();
+
+        let error = AgentBridge::copy_file_exclusive(&source, &destination, |_| {})
+            .expect_err("existing target was overwritten");
+        assert!(error.contains("目标已存在"), "{error}");
+        assert_eq!(std::fs::read(&destination).unwrap(), b"keep-me");
+
+        let created = root.join("created.txt");
+        let error = AgentBridge::copy_file_exclusive(&source, &created, |path| {
+            std::fs::write(path, b"tampered").unwrap();
+        })
+        .expect_err("verification failure was accepted");
+        assert!(error.contains("未通过核对"), "{error}");
+        assert!(created.exists());
+
+        let uncertain = root.join("uncertain.txt");
+        let cancel = Cancel::default();
+        cancel.begin_tool_plan().unwrap();
+        let lease = cancel.begin_action().unwrap();
+        let mut guard = ActionGuard::new(&cancel, lease).unwrap();
+        let result = dispatch_irreversible(&cancel, lease, || {
+            AgentBridge::copy_file_exclusive(&source, &uncertain, |path| {
+                std::fs::write(path, b"tampered").unwrap();
+            })
+        });
+        assert!(result.is_err());
+        let _ = guard.finish(ActionOutcome::Failed);
+        assert_eq!(cancel.outcome(), ActionOutcome::Unknown);
+        assert!(cancel.is_unknown());
+        assert!(uncertain.exists());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exclusive_rename_never_overwrites_or_moves_an_existing_target() {
+        let root = test_dir("rename");
+        let source = root.join("source.txt");
+        let destination = root.join("destination.txt");
+        std::fs::write(&source, b"source-data").unwrap();
+        std::fs::write(&destination, b"keep-me").unwrap();
+
+        let error = unsafe { AgentBridge::rename_exclusive(&source, &destination) }
+            .expect_err("existing target was overwritten");
+        assert!(error.contains("目标已存在"), "{error}");
+        assert_eq!(std::fs::read(&source).unwrap(), b"source-data");
+        assert_eq!(std::fs::read(&destination).unwrap(), b"keep-me");
+
+        let moved = root.join("moved.txt");
+        unsafe { AgentBridge::rename_exclusive(&source, &moved) }.unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&moved).unwrap(), b"source-data");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn create_folder_failures_do_not_reserve_or_dirty_the_action_slot() {
+        let root = test_dir("folder");
+        let existing = root.join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::write(existing.join("keep.txt"), b"keep").unwrap();
+
+        let mut b = bridge();
+        let cancel = b.cancel.clone();
+        cancel.begin_tool_plan().unwrap();
+        let error = b
+            .call(
+                "create_folder",
+                &json!({"path": existing.to_string_lossy()}),
+                &cancel,
+            )
+            .unwrap_err();
+        assert!(error.contains("目标已存在"), "{error}");
+        assert!(!cancel.is_unknown());
+        assert!(cancel.action_ticket().is_none());
+        assert!(!b.last_call_dispatched);
+        assert_eq!(std::fs::read(existing.join("keep.txt")).unwrap(), b"keep");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn blocked_and_nested_writes_do_not_change_desktop_ownership() {
+        for initially_active in [false, true] {
+            let mut b = bridge();
+            b.desktop_active.store(initially_active, Ordering::Release);
+            b.write_protection = Some(WRITE_PROTECTION_CATEGORY);
+            let cancel = b.cancel.clone();
+            let error = b
+                .call("type_text", &json!({"text":"不会提交"}), &cancel)
+                .unwrap_err();
+            assert!(error.starts_with("[BLOCKED_WRITE_PROTECTION]"), "{error}");
+            assert!(cancel.action_ticket().is_none());
+            assert_eq!(b.desktop_active.load(Ordering::Acquire), initially_active);
+        }
+
+        for initially_active in [false, true] {
+            let mut b = bridge();
+            b.desktop_active.store(initially_active, Ordering::Release);
+            b.screen_lock_probe = || true;
+            let cancel = b.cancel.clone();
+            let error = b
+                .call("type_text", &json!({"text":"不会提交"}), &cancel)
+                .unwrap_err();
+            assert!(error.starts_with("[BLOCKED_SCREEN_LOCKED]"), "{error}");
+            assert!(cancel.action_ticket().is_none());
+            assert_eq!(b.desktop_active.load(Ordering::Acquire), initially_active);
+        }
+
+        for initially_active in [false, true] {
+            let mut b = bridge();
+            b.desktop_active.store(initially_active, Ordering::Release);
+            b.failures
+                .insert(format!("type_text·{}", json!({"text":"熔断"})), 2);
+            let cancel = b.cancel.clone();
+            let error = b
+                .call("type_text", &json!({"text":"熔断"}), &cancel)
+                .unwrap_err();
+            assert!(error.contains("熔断"), "{error}");
+            assert!(cancel.action_ticket().is_none());
+            assert_eq!(b.desktop_active.load(Ordering::Acquire), initially_active);
+        }
+    }
+
+    #[test]
+    fn sticky_unknown_allows_reads_but_rejects_writes_without_ownership_changes() {
+        let mut b = bridge();
+        let cancel = b.cancel.clone();
+        cancel.begin_tool_plan().unwrap();
+        let lease = cancel.begin_action().unwrap();
+        cancel.mark_dispatched(lease).unwrap();
+        cancel.finish_action(lease, ActionOutcome::Unknown).unwrap();
+        assert!(cancel.is_unknown());
+        let missing = std::env::temp_dir().join(format!(
+            "wali-does-not-exist-{}-{}",
+            std::process::id(),
+            TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        for initially_active in [false, true] {
+            b.desktop_active.store(initially_active, Ordering::Release);
+            let result = b
+                .call(
+                    "list_folder",
+                    &json!({"path":missing.to_string_lossy()}),
+                    &cancel,
+                )
+                .unwrap_err();
+            assert!(result.contains("找不到指定路径"), "{result}");
+            assert!(cancel.is_unknown());
+            let after_read = b.desktop_active.load(Ordering::Acquire);
+
+            let result = b
+                .call("type_text", &json!({"text":"不会提交"}), &cancel)
+                .unwrap_err();
+            assert!(result.contains("待核对"), "{result}");
+            assert!(cancel.action_ticket().is_none());
+            assert_eq!(b.desktop_active.load(Ordering::Acquire), after_read);
+        }
+    }
+
+    #[test]
+    fn nested_write_cannot_replace_an_outer_action_slot() {
+        for initially_active in [false, true] {
+            let mut b = bridge();
+            b.desktop_active.store(initially_active, Ordering::Release);
+            let cancel = b.cancel.clone();
+            cancel.begin_tool_plan().unwrap();
+            let outer = cancel.begin_action().unwrap();
+
+            let error = b
+                .call("type_text", &json!({"text":"嵌套写入"}), &cancel)
+                .unwrap_err();
+            assert!(error.contains("独立动作票据"), "{error}");
+            assert_eq!(cancel.action_id(), Some(outer.ticket().action));
+            assert_eq!(b.desktop_active.load(Ordering::Acquire), initially_active);
+            cancel.release_action(outer).unwrap();
+        }
+    }
+
+    #[test]
+    fn foreign_or_stale_lease_never_reaches_an_irreversible_closure() {
+        let (foreign_cancel, foreign) = foreign_lease();
+        let target = Cancel::default();
+        let mut calls = 0;
+        let result = dispatch_irreversible(&target, foreign, || {
+            calls += 1;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 0);
+        foreign_cancel.release_action(foreign).unwrap();
+
+        let stale_cancel = Cancel::default();
+        stale_cancel.begin_tool_plan().unwrap();
+        let stale = stale_cancel.begin_action().unwrap();
+        stale_cancel.mark_dispatched(stale).unwrap();
+        assert!(stale_cancel.revise());
+        let result = dispatch_irreversible(&stale_cancel, stale, || {
+            calls += 1;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 0);
+        assert!(stale_cancel.is_unknown());
     }
 }
