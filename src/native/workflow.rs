@@ -1,6 +1,7 @@
 // Main-thread presenter for the desktop runner. The AX worker only sees immutable steps.
 use super::*;
 use crate::coordinator::ActionOutcome;
+use crate::resume::{AgentProgress, AgentState, Suspended};
 use crate::task::{self, ActionGuard, Bounds, Cancel, Notice, Op, Plan};
 use std::sync::{
     Arc,
@@ -645,6 +646,8 @@ pub struct Job {
     inbox: Option<Sender<String>>,
     desktop_active: Arc<AtomicBool>,
     pub(super) verified_calculation: Option<String>,
+    /// Snapshot source for pausing and resuming this turn.
+    progress: Arc<AgentProgress>,
 }
 impl Job {
     pub(super) fn supplement(&self, text: &str) -> bool {
@@ -673,6 +676,7 @@ fn background_research_does_not_claim_the_mouse() {
         inbox: None,
         desktop_active: Arc::default(),
         verified_calculation: None,
+        progress: Arc::default(),
     };
     assert!(!job.passive_takeover());
     for tool in [
@@ -1027,6 +1031,7 @@ impl App {
         self.unmatched_app = None;
         self.last_label = None;
         self.taken_over = false;
+        self.resume_carry = None;
         {
             let model = self.profile.model.clone();
             self.transcript.borrow_mut().start_busy(&model);
@@ -1046,6 +1051,7 @@ impl App {
             inbox: None,
             desktop_active: Arc::default(),
             verified_calculation: None,
+            progress: Arc::default(),
         });
         self.duplex.set_task(true);
     }
@@ -1145,6 +1151,17 @@ impl App {
         self.start_agent_authorized(goal);
     }
     pub(super) unsafe fn start_agent_authorized(&mut self, goal: &str) {
+        self.launch_agent(goal, None, None);
+    }
+    // Run the tool-calling agent loop, optionally continuing a turn the user
+    // paused. `resume` is the snapshot taken at that pause; `resume_pid` pins
+    // the application the snapshot belongs to.
+    pub(super) unsafe fn launch_agent(
+        &mut self,
+        goal: &str,
+        resume: Option<AgentState>,
+        resume_pid: Option<i32>,
+    ) {
         let continuation = self.last_calculation.as_ref().and_then(|value| {
             crate::calculator::continuation(goal, value)
                 .map(|expression| (expression, value.clone()))
@@ -1158,11 +1175,22 @@ impl App {
         if let Some(name) = navigation::running_name(self.pid) {
             context.push_str(&format!("\n本轮开始时目标应用：{name}。“这个表/当前文档”优先指本轮原有目标，切到浏览器后仍需返回原目标核实。"));
         }
+        if let Some(state) = resume.as_ref() {
+            if !context.trim().is_empty() {
+                context.push('\n');
+            }
+            context.push_str(&state.context());
+        }
+        let verify_first = resume.as_ref().is_some_and(AgentState::needs_verification);
         let Some(job) = self.job.as_mut() else { return };
+        if let Some(pid) = resume_pid {
+            job.pid = pid;
+        }
         let (inbox_tx, inbox_rx) = mpsc::channel();
         job.inbox = Some(inbox_tx);
         job.agent = true;
         let desktop_active = job.desktop_active.clone();
+        let progress = job.progress.clone();
         job.goal = Some(goal.into());
         self.agent_steps = 0;
         let cancel = job.cancel.clone();
@@ -1174,6 +1202,9 @@ impl App {
         let id = self.session.revision;
         let goal = goal.to_owned();
         self.add("智能体 · 任务", &goal);
+        if let Some(state) = resume.as_ref() {
+            self.add("继续任务", &state.summary());
+        }
         {
             let model = self.profile.model.clone();
             self.transcript.borrow_mut().start_busy(&model);
@@ -1196,7 +1227,7 @@ impl App {
                 model_observation: None,
                 has_model_turn: false,
                 revision: 0,
-                pending: false,
+                pending: verify_first,
                 desktop_active,
                 tx: tx.clone(),
                 id,
@@ -1218,6 +1249,8 @@ impl App {
                 last_plan_verified: false,
                 last_action_receipt: None,
                 write_protection: None,
+                progress: progress.clone(),
+                resume_guard: verify_first,
                 usage: usage.clone(),
             };
             let mut log = |kind: &str, detail: &str| {
@@ -1720,23 +1753,46 @@ impl App {
         let Some(job) = self.job.as_ref() else { return };
         let pid = job.pid;
         let agent = job.agent;
-        let rest = match &job.plan {
-            Some(plan) => job.cancel.interrupt(plan),
+        let goal = job.goal.clone();
+        let mut work = None;
+        let mut error = None;
+        match &job.plan {
+            Some(plan) => match job.cancel.interrupt(plan) {
+                Ok(Some(plan)) => work = Some(Suspended::Plan(plan)),
+                Ok(None) => {}
+                Err(e) => error = Some(e),
+            },
             None => {
                 job.cancel.stop();
-                Err(if job.agent {
-                    format!("{reason}，智能体已停止，任务未完成")
+                if agent {
+                    match goal {
+                        // Snapshot after stop(): an action that was in flight
+                        // is now marked unknown by the gate, so the snapshot
+                        // records it as awaiting verification.
+                        Some(goal) => {
+                            let state = job.progress.snapshot(&goal, job.cancel.is_unknown());
+                            work = Some(Suspended::Agent(state));
+                        }
+                        None => error = Some(format!("{reason}，智能体已停止，任务未完成")),
+                    }
                 } else {
-                    format!("{reason}，已中断规划，请重新提交")
-                })
+                    error = Some(format!("{reason}，已中断规划，请重新提交"));
+                }
             }
-        };
-        // A generic agent that cannot hand its remaining plan back is stopped
-        // outright; record that the user took the desktop over so the closing
-        // outcome is a takeover, not a failure.
+        }
+        // A generic agent cannot hand its remaining plan back, so the user
+        // took the desktop over: the closing outcome is a takeover, not a
+        // failure. A fixed plan that returned its remainder still counts as
+        // a paused turn, which closes here rather than when the worker exits.
         if agent && job.plan.is_none() {
             self.taken_over = true;
         }
+        // Pausing closes this turn as a takeover. The worker's late
+        // completion event finds no job and does not record a second time.
+        crate::acceptance::record(
+            crate::outcome::TaskOutcome::TakenOver,
+            u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        );
         // A manual takeover must also prevent queued desktop instructions
         // from immediately claiming the pointer again. A parallel read-only
         // answer can keep speaking while the task yields.
@@ -1746,17 +1802,24 @@ impl App {
         } else {
             self.cancel_request();
         }
-        match rest {
-            Ok(Some(plan)) => {
-                self.suspended = Some((pid, plan));
-                set(self.status, "已让出控制 · 输入“继续”后重新定位");
+        match (work, error) {
+            (Some(work), _) => {
+                let summary = work.summary();
+                let agent_resume = matches!(work, Suspended::Agent(_));
+                self.suspended = Some((pid, work));
+                if agent_resume {
+                    self.add("已暂停", &format!("{summary}。说「继续」从已核验进度接着做"));
+                    set(self.status, "已暂停并保存进度 · 输入“继续”后重新定位");
+                } else {
+                    set(self.status, "已让出控制 · 输入“继续”后重新定位");
+                }
             }
-            Ok(None) => set(self.status, "已让出控制 · 没有剩余步骤"),
-            Err(e) => set(self.status, &e),
+            (None, Some(e)) => set(self.status, &e),
+            (None, None) => set(self.status, "已让出控制 · 没有剩余步骤"),
         }
     }
     pub(super) unsafe fn resume(&mut self) {
-        let Some((pid, plan)) = self.suspended.take() else {
+        let Some((pid, work)) = self.suspended.take() else {
             return;
         };
         let front = active();
@@ -1767,24 +1830,57 @@ impl App {
         }
         self.cancel_request();
         self.start = Instant::now();
-        let task_id = crate::coordinator::TaskId::next();
-        let cancel =
-            Cancel::identified(self.session.session_id(), task_id, self.session.intent_id());
-        self.job = Some(Job {
-            pid,
-            task_id,
-            cancel,
-            plan: None,
-            goal: None,
-            fallback: None,
-            planner_goal: None,
-            agent: false,
-            inbox: None,
-            desktop_active: Arc::default(),
-            verified_calculation: None,
-        });
-        self.duplex.set_task(true);
-        self.start_plan(plan);
+        match work {
+            Suspended::Plan(plan) => {
+                let task_id = crate::coordinator::TaskId::next();
+                let cancel = Cancel::identified(
+                    self.session.session_id(),
+                    task_id,
+                    self.session.intent_id(),
+                );
+                self.job = Some(Job {
+                    pid,
+                    task_id,
+                    cancel,
+                    plan: None,
+                    goal: None,
+                    fallback: None,
+                    planner_goal: None,
+                    agent: false,
+                    inbox: None,
+                    desktop_active: Arc::default(),
+                    verified_calculation: None,
+                    progress: Arc::default(),
+                });
+                self.duplex.set_task(true);
+                self.start_plan(plan);
+            }
+            Suspended::Agent(state) => self.resume_agent(pid, state),
+        }
+    }
+    // A paused generic turn is re-planned against the live desktop. The saved
+    // snapshot travels as context; when a submitted action was never verified,
+    // the fresh bridge starts in its pending state, so the loop only observes
+    // until the effect is confirmed or reported as unverifiable.
+    unsafe fn resume_agent(&mut self, pid: i32, state: AgentState) {
+        if !self.demo.active {
+            let (need_ax, need_video) = permissions::agent_permissions(&state.goal);
+            let ready = (!need_ax || controls::ax_ready()) && (!need_video || video::allowed());
+            if !ready {
+                let goal = state.goal.clone();
+                // Keep the snapshot across the authorization detour; it is
+                // consumed when the access prompt completes.
+                self.resume_carry = Some((pid, state));
+                self.add("等待授权", &goal);
+                return self.show_access(Some(permissions::Pending::Agent {
+                    goal,
+                    need_ax,
+                    need_video,
+                }));
+            }
+        }
+        let goal = state.goal.clone();
+        self.launch_agent(&goal, Some(state), Some(pid));
     }
     pub(super) unsafe fn moving(&mut self, dx: f64, dy: f64) {
         if self.job.as_ref().is_none_or(|j| {
@@ -2064,6 +2160,42 @@ struct AgentBridge {
     // stays closed for the rest of this task. Store only a fixed category,
     // never field text or any user draft.
     write_protection: Option<&'static str>,
+    // Read by the main thread when the task is paused, so a later「继续」can
+    // check what was verified and what still needs a readback.
+    progress: Arc<AgentProgress>,
+    // Set when a resumed turn still owes a read-only check for an action
+    // submitted before the pause. Until that check succeeds, any tool that
+    // could write is refused, so resuming can never submit the action twice.
+    resume_guard: bool,
+}
+
+// Tools that only look and read. A resumed turn with an unverified action may
+// use these first; anything else could mutate the desktop a second time.
+fn read_only_observation(name: &str) -> bool {
+    matches!(
+        name,
+        "ui_inspect"
+            | "ui_find"
+            | "ui_wait"
+            | "screen_read"
+            | "screen_task"
+            | "ui_scroll"
+            | "list_windows"
+            | "read_file"
+            | "list_folder"
+            | "find_files"
+            | "find_apps"
+            | "web_search"
+            | "read_page"
+            | "browser_search"
+    )
+}
+
+// A successful read-only observation discharges the guard: the owed check
+// was made against the live desktop. A failed one keeps the guard, so the
+// turn still cannot submit the paused action again.
+fn resume_guard_discharged(guard: bool, name: &str, succeeded: bool) -> bool {
+    guard && succeeded && read_only_observation(name)
 }
 
 impl AgentBridge {
@@ -2156,6 +2288,7 @@ impl AgentBridge {
 
     fn set_pending(&mut self, pending: bool) {
         self.pending = pending || self.cancel.is_unknown();
+        self.progress.set_awaiting_verification(self.pending);
     }
     fn reset_screen(&mut self) {
         if let Some(prefetch) = self.prefetch.as_mut() {
@@ -2351,6 +2484,8 @@ impl crate::harness::Tools for AgentBridge {
         self.revision += 1;
         self.reset_screen();
         self.pending |= may_have_mutated || self.cancel.is_unknown();
+        self.resume_guard = false;
+        self.progress.set_awaiting_verification(self.pending);
     }
     fn last_call_dispatched(&self) -> Option<bool> {
         Some(self.last_call_dispatched)
@@ -2368,7 +2503,25 @@ impl crate::harness::Tools for AgentBridge {
         self.last_call_dispatched = false;
         self.last_plan_verified = false;
         self.last_action_receipt = None;
+        self.progress.record_call(name, &clip(&args.to_string(), 96));
         let checkpoint = cancel.dispatch_checkpoint();
+        if self.resume_guard && !read_only_observation(name) {
+            let error = "续作暂停点之前的动作尚未核对结果，本步未执行。请先用 ui_inspect、ui_find 或 screen_read 等只读观察确认它是否已生效，再决定下一步；不要重复提交。".to_owned();
+            timing.record(
+                "complete",
+                serde_json::json!({
+                    "task_id": self.id,
+                    "tool": tool,
+                    "ok": false,
+                    "dispatched": false,
+                    "pending": true,
+                    "plan_verified": false,
+                    "blocked": true,
+                    "resume_guard": true,
+                }),
+            );
+            return Err(error);
+        }
         let prepared = match preflight_call(self, name, args, cancel) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -2463,6 +2616,23 @@ impl crate::harness::Tools for AgentBridge {
             result = Err(reason);
         }
         self.last_call_dispatched = cancel.dispatched_since(checkpoint);
+        if resume_guard_discharged(self.resume_guard, name, result.is_ok()) {
+            // The pause-time pending flag is discharged: what the fresh
+            // observation saw is now the basis for the next step.
+            self.resume_guard = false;
+            self.set_pending(false);
+        }
+        // Keep only the tool's own report, never the untrusted window text
+        // that follows it; this snapshot may be replayed to the model later.
+        let settled = result.as_ref().ok().map(|text| {
+            text.split("\n窗口观察：")
+                .next()
+                .unwrap_or(text)
+                .to_owned()
+        });
+        self.progress.record_result(settled.as_deref());
+        self.progress
+            .set_awaiting_verification(self.pending || cancel.is_unknown());
         if let Some(guard) = guard.as_mut() {
             let outcome = if result.is_ok() {
                 ActionOutcome::Succeeded
@@ -4080,6 +4250,8 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>, focus_c
             last_plan_verified: false,
             last_action_receipt: None,
             write_protection: None,
+            progress: Arc::default(),
+            resume_guard: false,
             cancel: cancel.clone(),
             pid: 0,
             screen,
@@ -4430,6 +4602,37 @@ mod reliability_tests {
     }
 
     #[test]
+    fn resumed_bridge_blocks_writes_until_the_owed_check_is_discharged() {
+        use crate::harness::Tools;
+        let mut b = bridge();
+        b.resume_guard = true;
+        b.pending = true;
+        let cancel = b.cancel.clone();
+        // A write is refused before any native boundary is crossed.
+        let error = b
+            .call(
+                "write_desktop_file",
+                &serde_json::json!({"name":"out.md","content":"x"}),
+                &cancel,
+            )
+            .unwrap_err();
+        assert!(error.contains("尚未核对结果"), "{error}");
+        assert!(b.resume_guard && b.pending, "refusal must keep the guard");
+        let error = b
+            .call("ui_click", &serde_json::json!({"label":"保存"}), &cancel)
+            .unwrap_err();
+        assert!(error.contains("尚未核对结果"), "{error}");
+        // Only a successful read-only observation discharges it; a failed or
+        // another write call leaves the guard in place.
+        assert!(!resume_guard_discharged(true, "ui_click", true));
+        assert!(!resume_guard_discharged(true, "ui_inspect", false));
+        assert!(!resume_guard_discharged(false, "ui_inspect", true));
+        for name in ["ui_inspect", "ui_find", "screen_read", "ui_wait", "screen_task"] {
+            assert!(resume_guard_discharged(true, name, true), "{name}");
+        }
+    }
+
+    #[test]
     fn desktop_tool_categories_are_closed_and_do_not_echo_model_names() {
         for name in [
             "calculator_compute",
@@ -4594,6 +4797,8 @@ mod reliability_tests {
             last_plan_verified: false,
             last_action_receipt: None,
             write_protection: None,
+            progress: Arc::default(),
+            resume_guard: false,
         }
     }
     #[test]

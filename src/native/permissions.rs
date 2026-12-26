@@ -487,6 +487,7 @@ impl App {
         self.access.refresh();
         let Some(action) = self.access.pending.take() else {
             self.close_access();
+            self.resume_carry = None;
             set(self.status, "已返回对话");
             return;
         };
@@ -547,7 +548,12 @@ impl App {
                 need_video: _,
             } => {
                 self.close_access();
-                self.start_agent_authorized(&goal);
+                match self.resume_carry.take() {
+                    // Authorization was requested by a paused task resuming:
+                    // continue from the saved snapshot instead of restarting.
+                    Some((pid, state)) => self.launch_agent(&goal, Some(state), Some(pid)),
+                    None => self.start_agent_authorized(&goal),
+                }
             }
         }
     }

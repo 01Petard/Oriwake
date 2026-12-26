@@ -171,7 +171,9 @@ struct App {
     job: Option<workflow::Job>,
     run_channel: Option<RunChannel>,
     switching: Option<navigation::Switch>,
-    suspended: Option<(i32, crate::task::Plan)>,
+    suspended: Option<(i32, crate::resume::Suspended)>,
+    // Agent snapshot kept while a resume waits for a permission grant.
+    resume_carry: Option<(i32, crate::resume::AgentState)>,
     // Set when real user input took the desktop back mid-task, so the closing
     // outcome can report a takeover instead of a plain failure.
     taken_over: bool,

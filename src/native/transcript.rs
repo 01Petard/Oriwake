@@ -1689,6 +1689,8 @@ impl Transcript {
                     match who {
                         "联网检索" => ("globe", "联网检索".into()),
                         "改口" => ("arrow.triangle.2.circlepath", "改口".into()),
+                        "已暂停" => ("pause.circle", "已暂停".into()),
+                        "继续任务" => ("play.circle", "继续任务".into()),
                         "队列" => ("text.append", "队列".into()),
                         "已定位" => ("scope", "已定位".into()),
                         "进度" => ("checkmark.circle", "进度".into()),

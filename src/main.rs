@@ -18,6 +18,7 @@ mod realtime;
 mod performance;
 mod presentation;
 mod research;
+mod resume;
 mod scene;
 mod session;
 mod stream;

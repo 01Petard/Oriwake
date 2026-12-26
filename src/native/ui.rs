@@ -347,6 +347,7 @@ pub unsafe fn build() -> App {
         last_reply: None,
         last_turn_was_conversation: false,
         suspended: None,
+        resume_carry: None,
         taken_over: false,
         switching: None,
         motion: None,
