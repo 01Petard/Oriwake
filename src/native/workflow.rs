@@ -1173,6 +1173,11 @@ impl App {
         if let Some(query) = &self.last_search {
             context.push_str(&format!("\n上次搜索关键词：{query}"));
         }
+        let artifacts = crate::artifacts::context(3);
+        if !artifacts.is_empty() {
+            context.push('\n');
+            context.push_str(&artifacts);
+        }
         if let Some(name) = navigation::running_name(self.pid) {
             context.push_str(&format!("\n本轮开始时目标应用：{name}。“这个表/当前文档”优先指本轮原有目标，切到浏览器后仍需返回原目标核实。"));
         }
@@ -4103,6 +4108,7 @@ impl AgentBridge {
                         .join("Desktop");
                 let (path, pages) =
                     crate::presentation::create_for_action(args, &desktop, cancel, lease)?;
+                crate::artifacts::record(crate::artifacts::Kind::Slides, &path);
                 Ok(format!(
                     "PowerPoint 已保存并核对：{}（{pages} 页）",
                     path.display()
@@ -4130,6 +4136,7 @@ impl AgentBridge {
                 let root = source.parent().ok_or("工作簿路径缺少所在目录")?.to_path_buf();
                 let report =
                     crate::workbook_edit::beautify(&source, &sheet, &root, cancel, lease)?;
+                crate::artifacts::record(crate::artifacts::Kind::Excel, &report.path);
                 Ok(format!(
                     "已在「{}」美化表头 {} 个单元格并重开核验：{}（公式 {} 条保持不变，其他工作表 {} 张未改动）",
                     report.sheet,
@@ -4147,6 +4154,7 @@ impl AgentBridge {
                         .join("Desktop")
                 };
                 let path = crate::workbook::create_table_for_action(args, &desktop, cancel, lease)?;
+                crate::artifacts::record(crate::artifacts::Kind::Excel, &path);
                 Ok(format!("Excel 表格已保存并核对：{}", path.display()))
             }
             crate::workbook::TOOL => {
@@ -4167,6 +4175,7 @@ impl AgentBridge {
                     args
                 };
                 let path = crate::workbook::create_for_action(args, &desktop, cancel, lease)?;
+                crate::artifacts::record(crate::artifacts::Kind::Excel, &path);
                 let label = if args["sample"] == true {
                     "示例数据和可编辑图表"
                 } else {
@@ -4231,6 +4240,7 @@ impl AgentBridge {
                 cancel.check()?;
                 cancel.mark_dispatched(lease)?;
                 let path = draft.create_as(&desktop, ext)?;
+                crate::artifacts::record(crate::artifacts::Kind::Document, &path);
                 let file = path
                     .file_name()
                     .and_then(|s| s.to_str())

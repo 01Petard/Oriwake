@@ -1,6 +1,7 @@
 mod acceptance;
 mod agent;
 mod approval;
+mod artifacts;
 mod binding;
 mod attention;
 mod calculator;

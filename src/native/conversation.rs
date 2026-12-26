@@ -84,6 +84,11 @@ impl App {
             context.push('\n');
             context.push_str(&notes);
         }
+        let artifacts = crate::artifacts::context(3);
+        if !artifacts.is_empty() {
+            context.push('\n');
+            context.push_str(&artifacts);
+        }
         let (id, history) = self.begin_conversation(question);
         let timing = crate::performance::Span::new("conversation_task");
         timing.record(
