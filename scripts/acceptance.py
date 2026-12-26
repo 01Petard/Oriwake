@@ -23,6 +23,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -74,6 +75,22 @@ SCENARIOS = [
         "args": ["--check-browser-excel", "{url}"],
         "expect": "WALI EXCEL 42",
         "timeout": 110,
+    },
+    {
+        "id": "window-binding",
+        "title": "多窗口目标绑定（切换文档/同名窗口/恢复）",
+        "mode": "command",
+        "args": ["--check-window-binding", "{fixture_app}"],
+        "expect": "窗口绑定验证通过",
+        "timeout": 120,
+    },
+    {
+        "id": "office-window-binding",
+        "title": "真实 Excel 双工作簿窗口绑定（切换/重绑/恢复）",
+        "mode": "command",
+        "args": ["--check-office-window-binding"],
+        "expect": "Office 窗口绑定验证通过",
+        "timeout": 120,
     },
     {
         "id": "ppt-open",
@@ -193,6 +210,57 @@ def make_fixture(kind):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, f"http://127.0.0.1:{server.server_port}/", state
+
+
+def build_window_fixture():
+    """Compile the three-window AppKit fixture, caching it by source mtime.
+
+    The fixture owns the target window, a second document window and an
+    optional same-titled duplicate. WaLi reads them through the same AX path
+    used in production, while the fixture counts key events actually
+    delivered, so a refused action is proven undelivered.
+    """
+    source = ROOT / "scripts/window_fixture.swift"
+    root = Path(tempfile.gettempdir()) / "wali-window-fixture-app"
+    bundle = root / "WaliWindowFixture.app"
+    binary = bundle / "Contents/MacOS/WaliWindowFixture"
+    fresh = binary.exists() and binary.stat().st_mtime >= source.stat().st_mtime
+    if not fresh:
+        shutil.rmtree(root, ignore_errors=True)
+        (bundle / "Contents/MacOS").mkdir(parents=True, exist_ok=True)
+        (bundle / "Contents/Info.plist").write_text(
+            """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>cn.xiaofuge.waliwindowfixture</string>
+  <key>CFBundleName</key><string>WaliWindowFixture</string>
+  <key>CFBundleExecutable</key><string>WaliWindowFixture</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+"""
+        )
+        subprocess.run(
+            ["swiftc", "-O", "-o", str(binary), str(source), "-framework", "AppKit"],
+            check=True,
+            timeout=240,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            ["codesign", "--force", "--sign", "-", str(bundle)],
+            check=True,
+            timeout=60,
+            capture_output=True,
+            text=True,
+        )
+    if not binary.exists():
+        raise RuntimeError("窗口夹具未生成；需要 Xcode 命令行工具中的 swiftc")
+    return bundle
 
 
 def read_jsonl(path):
@@ -374,8 +442,17 @@ def run_one(spec, outcome_log):
     try:
         if spec["mode"] == "fixture":
             server, url, state = make_fixture(spec["fixture"])
+        fixture_app = (
+            str(build_window_fixture())
+            if any("{fixture_app}" in item for item in spec["args"])
+            else ""
+        )
         args = [
-            item.format(report=str(report), url=(state and url) or "")
+            item.format(
+                report=str(report),
+                url=(state and url) or "",
+                fixture_app=fixture_app,
+            )
             for item in spec["args"]
         ]
         env = dict(

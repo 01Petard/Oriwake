@@ -1816,6 +1816,21 @@ pub fn run() {
                 std::fs::create_dir_all(&root).expect("无法创建表格编辑验证目录");
                 return crate::workbook_edit::check(&root).expect("已有工作簿编辑核验失败");
             }
+            if arg(1) == Some("--check-window-binding") {
+                let fixture = cli.get(2).cloned().unwrap_or_default();
+                if let Err(error) = workflow::check_window_binding(&fixture) {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            if arg(1) == Some("--check-office-window-binding") {
+                if let Err(error) = workflow::check_office_window_binding() {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             if arg(1) == Some("--ax-dump") {
                 let pid: i32 = cli.get(2).expect("pid").parse().expect("pid");
                 let limit: usize = cli.get(3).and_then(|s| s.parse().ok()).unwrap_or(3000);
