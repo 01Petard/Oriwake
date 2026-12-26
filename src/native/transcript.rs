@@ -753,6 +753,21 @@ fn tool_view(name: &str, args: &str) -> ToolView {
             "生成 Excel 表格".into(),
             clip(&arg(args, "title"), 20),
         ),
+        crate::workbook_edit::TOOL => (
+            "paintbrush",
+            "美化工作表".into(),
+            clip(&arg(args, "sheet"), 20),
+        ),
+        crate::workbook_edit::EDIT_TOOL => (
+            "tablecells.badge.ellipsis",
+            "编辑工作表".into(),
+            clip(&arg(args, "sheet"), 20),
+        ),
+        crate::word::TOOL => (
+            "doc.richtext",
+            "生成 Word 文档".into(),
+            clip(&arg(args, "title"), 20),
+        ),
         "screen_read" => ("eye", "读取当前画面".into(), "直接识别文字".into()),
         "screen_task" => ("display", "看屏操作".into(), clip(&arg(args, "goal"), 24)),
         "ui_sequence" => (

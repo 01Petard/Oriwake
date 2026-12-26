@@ -118,6 +118,26 @@ SCENARIOS = [
         "artifact_prefix": "WALI_DECK_FILE ",
         "timeout": 80,
     },
+    {
+        "id": "word-document",
+        "title": "生成 Word 文档保存后重开核验",
+        "mode": "command",
+        "args": ["--check-word-document"],
+        "expect": "Word 文档创建并重开核验通过",
+        "artifact_prefix": "WALI_WORD_FILE ",
+        "artifact_kind": "word",
+        "timeout": 80,
+    },
+    {
+        "id": "excel-cells",
+        "title": "已有 Excel 单元格/公式/数字格式编辑",
+        "mode": "command",
+        "args": ["--check-excel-cells"],
+        "expect": "已编辑工作表 汇总 的 5 个单元格",
+        "artifact_prefix": "WALI_EDITED_FILE ",
+        "artifact_kind": "cells",
+        "timeout": 80,
+    },
 ]
 
 ROWS = "".join(
@@ -341,22 +361,86 @@ def verify_deck(path):
     return True, f"{pages} 页 · 标题与正文读回一致"
 
 
-def verify_artifact(stdout):
+def verify_edited_cells(path):
+    """Independently read back an edit_excel copy with zipfile only."""
+    try:
+        with zipfile.ZipFile(path) as book:
+            styles = book.read("xl/styles.xml").decode()
+            workbook = book.read("xl/workbook.xml").decode()
+            first = book.read("xl/worksheets/sheet1.xml").decode()
+            second = book.read("xl/worksheets/sheet2.xml").decode()
+    except (KeyError, zipfile.BadZipFile):
+        return False, "工作簿无法读取"
+    for open_tag, close_tag, item in (
+        ("<fonts ", "</fonts>", "<font>"),
+        ("<fills ", "</fills>", "<fill>"),
+        ("<cellXfs ", "</cellXfs>", "<xf "),
+    ):
+        if open_tag not in styles or close_tag not in styles:
+            return False, f"样式表缺少 {open_tag}"
+        segment = styles[styles.index(open_tag):styles.index(close_tag)]
+        declared = int(segment[segment.index('count="') + 7:].split('"')[0])
+        if declared != segment.count(item):
+            return False, f"{open_tag} 声明 {declared} 项但实际 {segment.count(item)} 项"
+    if "汇总" not in workbook or "明细" not in workbook:
+        return False, "工作表名称缺失"
+    if "<f>B2+B3</f>" not in first or "<f>SUM(B2:B3)</f>" not in first:
+        return False, "新增或原有公式缺失"
+    if "含 &lt;特殊字符&gt; &amp; 说明" not in first:
+        return False, "文本转义后读回不符"
+    if "<v>12.5</v>" not in first or 't="b"' not in first:
+        return False, "数值或布尔值读回不符"
+    if 'formatCode="0.00"' not in styles or 'formatCode="0.00%"' not in styles:
+        return False, "数字格式未写入样式表"
+    if "<f>A2*2</f>" not in second:
+        return False, "其他工作表公式被破坏"
+    return True, "单元格值/公式/数字格式读回一致 · 其他工作表未改动"
+
+
+def verify_word_doc(path):
+    """Independently read back a saved .docx with zipfile only."""
+    try:
+        with zipfile.ZipFile(path) as doc:
+            body = doc.read("word/document.xml").decode()
+            styles = doc.read("word/styles.xml").decode()
+            types = doc.read("[Content_Types].xml").decode()
+    except (KeyError, zipfile.BadZipFile):
+        return False, "Word 文档无法读取"
+    if "wordprocessingml.document.main" not in types:
+        return False, "内容类型缺少主文档声明"
+    if '<w:pStyle w:val="Title"/>' not in body or "季度工作汇报" not in body:
+        return False, "标题段落缺失"
+    if "本季度完成三条验收场景" not in body or "下季度继续补齐 Word 与 Excel 编辑" not in body:
+        return False, "正文段落缺失"
+    if body.count("<w:p>") != 3:
+        return False, f"段落数读回为 {body.count('<w:p>')}"
+    if 'w:styleId="Title"' not in styles:
+        return False, "样式表缺少 Title 样式"
+    return True, "3 段 · 标题样式与正文读回一致"
+
+
+def verify_artifact(stdout, artifact_kind=None):
     """Read back whatever file the scenario says it delivered."""
-    for prefix, kind in (
+    for prefix, default_kind in (
         ("WALI_EXCEL_FILE ", "excel"),
         ("WALI_EDITED_FILE ", "edited"),
         ("WALI_DECK_FILE ", "deck"),
+        ("WALI_WORD_FILE ", "word"),
     ):
         for line in stdout.splitlines():
             if not line.startswith(prefix):
                 continue
             path = Path(json.loads(line[len(prefix):]))
+            kind = artifact_kind or default_kind
             if kind == "excel":
                 ok = path.is_file() and verify_workbook_content(path)
                 detail = "工作簿含网页文本与来源链接" if ok else "工作簿内容不匹配"
             elif kind == "edited":
                 ok, detail = verify_edited_workbook(path) if path.is_file() else (False, "文件不存在")
+            elif kind == "cells":
+                ok, detail = verify_edited_cells(path) if path.is_file() else (False, "文件不存在")
+            elif kind == "word":
+                ok, detail = verify_word_doc(path) if path.is_file() else (False, "文件不存在")
             else:
                 ok, detail = verify_deck(path) if path.is_file() else (False, "文件不存在")
             path.unlink(missing_ok=True)
@@ -497,7 +581,11 @@ def run_one(spec, outcome_log):
         for record in outcomes:
             outcome_log.write(json.dumps({"scenario": spec["id"], **record}, ensure_ascii=False) + "\n")
 
-        artifact = verify_artifact(stdout) if spec.get("artifact_prefix") or spec["mode"] == "fixture" else None
+        artifact = (
+            verify_artifact(stdout, spec.get("artifact_kind"))
+            if spec.get("artifact_prefix") or spec["mode"] == "fixture"
+            else None
+        )
 
         # A task run is judged by the app's own terminal state, not by exit code.
         if spec["mode"] == "task":

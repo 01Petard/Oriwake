@@ -280,6 +280,34 @@ pub fn schemas() -> Value {
             &["title", "slides"]
         ),
         func(
+            crate::workbook_edit::EDIT_TOOL,
+            "编辑已有 .xlsx 工作簿中指定工作表的单元格：写入文本/数字/布尔值、写入公式或设置数字格式，另存为新文件（不覆盖原文件），保存后重开核验并保留其他公式与其他工作表。必须先向用户确认目标工作簿路径和工作表名。",
+            json!({
+                "path":{"type":"string","description":"已有工作簿的完整路径"},
+                "sheet":{"type":"string","description":"要编辑的工作表名称，必须是工作簿中真实存在的表名"},
+                "edits":{"type":"array","minItems":1,"maxItems":50,"items":{
+                    "type":"object","additionalProperties":false,"required":["cell"],
+                    "properties":{
+                        "cell":{"type":"string","description":"单元格引用，如 B2"},
+                        "value":{"type":["string","number","boolean"],"description":"写入的值（与 formula 二选一）"},
+                        "formula":{"type":"string","description":"写入的公式，如 =SUM(B2:B3)（与 value 二选一）"},
+                        "number_format":{"type":"string","description":"数字格式代码，如 0.00 或 0.00%"}
+                    }
+                }}
+            }),
+            &["path", "sheet", "edits"]
+        ),
+        func(
+            crate::word::TOOL,
+            "创建并保存可编辑的 Word .docx 文档，返回已核对的文件路径。只用于明确请求新制作 Word 文档。",
+            json!({
+                "title":{"type":"string","description":"文档文件名，不含路径"},
+                "heading":{"type":"string","description":"文档标题，可省略"},
+                "paragraphs":{"type":"array","minItems":1,"maxItems":200,"items":{"type":"string","maxLength":2000}}
+            }),
+            &["title", "paragraphs"]
+        ),
+        func(
             crate::workbook_edit::TOOL,
             "美化已有 .xlsx 工作簿里指定工作表的表头行，另存为新文件（不覆盖原文件），保存后重开核验并保留公式与其他工作表。必须先向用户确认目标工作簿路径和工作表名。",
             json!({
@@ -1849,6 +1877,10 @@ pub(crate) fn run_report<B: Brain, T: Tools>(
     let chart = crate::workbook::requested(goal);
     let table_delivery = crate::workbook::table_requested(goal);
     let deck_delivery = !chart && !table_delivery && crate::presentation::requested(goal);
+    let word_delivery = !chart
+        && !table_delivery
+        && !deck_delivery
+        && crate::word::requested(goal);
     let mut chart_created = false;
     let mut example = chart.then(|| crate::workbook::example(goal)).flatten();
     let mut open_powerpoint = crate::navigation::opens_powerpoint_first(goal);
@@ -2358,7 +2390,7 @@ pub(crate) fn run_report<B: Brain, T: Tools>(
             // step budget asking the model to guess an alternative.
             return finish_blocked(state, &research_material, &research_queries, log);
         }
-        if (chart || table_delivery || deck_delivery)
+        if (chart || table_delivery || deck_delivery || word_delivery)
             && !chart_created
             && (turn.calls.is_empty() || turn.calls.iter().all(|c| c.name == "finish"))
         {
@@ -2366,6 +2398,8 @@ pub(crate) fn run_report<B: Brain, T: Tools>(
                 return finish_error_or_preserve(
                     if deck_delivery {
                         "尚未生成 PowerPoint 文件"
+                    } else if word_delivery {
+                        "尚未生成 Word 文档"
                     } else {
                         "未生成 Excel 工作簿，请提供数据、指定数据来源或允许使用示例数据"
                     },
@@ -2376,14 +2410,17 @@ pub(crate) fn run_report<B: Brain, T: Tools>(
                 );
             }
             nudged = true;
-            let tool = if deck_delivery {
+            let tool = if word_delivery {
+                crate::word::TOOL
+            } else if deck_delivery {
                 crate::presentation::TOOL
             } else if table_delivery {
                 crate::workbook::TABLE_TOOL
             } else {
                 crate::workbook::TOOL
             };
-            messages.push(json!({"role":"user","content":format!("未收到工作簿回执。数据充分时请调用 {tool}，否则停止。")}));
+            let missing_kind = if word_delivery { "文档" } else { "工作簿" };
+            messages.push(json!({"role":"user","content":format!("未收到{missing_kind}回执。数据充分时请调用 {tool}，否则停止。")}));
             continue;
         }
         if turn.calls.is_empty() && require_file && !wrote_file {
@@ -2727,6 +2764,11 @@ pub(crate) fn run_report<B: Brain, T: Tools>(
                     "content":"未创建文件。此工具需要用户明确要求制作新的 PowerPoint。"}));
                 continue;
             }
+            if call.name == crate::word::TOOL && !word_delivery {
+                messages.push(json!({"role":"tool","tool_call_id":call.id,
+                    "content":"未创建文件。此工具需要用户明确要求制作新的 Word 文档。"}));
+                continue;
+            }
             if call.name == crate::workbook::TABLE_TOOL
                 && (!table_delivery
                     || (browser_first
@@ -2883,6 +2925,8 @@ pub(crate) fn run_report<B: Brain, T: Tools>(
                             | crate::workbook::TABLE_TOOL
                             | crate::presentation::TOOL
                             | crate::workbook_edit::TOOL
+                            | crate::workbook_edit::EDIT_TOOL
+                            | crate::word::TOOL
                     );
                 tools.intent_changed(may_have_mutated);
                 let receipt = match outcome {
@@ -2987,6 +3031,8 @@ pub(crate) fn run_report<B: Brain, T: Tools>(
                     | crate::workbook::TABLE_TOOL
                     | crate::presentation::TOOL
                     | crate::workbook_edit::TOOL
+                    | crate::workbook_edit::EDIT_TOOL
+                    | crate::word::TOOL
             ) && (outcome.is_ok() || offline)
                 && scope.try_finish()
             {

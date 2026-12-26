@@ -573,6 +573,8 @@ fn controls_desktop(tool: &str) -> bool {
                 | crate::workbook::TABLE_TOOL
                 | crate::presentation::TOOL
                 | crate::workbook_edit::TOOL
+                | crate::workbook_edit::EDIT_TOOL
+                | crate::word::TOOL
                 | "write_desktop_file"
         )
 }
@@ -617,6 +619,9 @@ fn desktop_tool_category(name: &str) -> &'static str {
         "create_excel_chart" => "create_excel_chart",
         "create_excel_table" => "create_excel_table",
         "create_powerpoint" => "create_powerpoint",
+        "create_word_document" => "create_word_document",
+        crate::workbook_edit::TOOL => "beautify_excel",
+        crate::workbook_edit::EDIT_TOOL => "edit_excel",
         "write_desktop_file" => "write_desktop_file",
         "type_text" => "type_text",
         "ui_type" => "ui_type",
@@ -2025,6 +2030,11 @@ pub(super) fn agent_activity(kind: &str, detail: &str, steps: &mut usize) -> Str
                     "美化工作表「{}」",
                     clip(&arg(args, "sheet"), 10)
                 ),
+                crate::workbook_edit::EDIT_TOOL => format!(
+                    "编辑工作表「{}」",
+                    clip(&arg(args, "sheet"), 10)
+                ),
+                crate::word::TOOL => format!("生成 Word 文档「{}」", clip(&arg(args, "title"), 10)),
                 "write_desktop_file" => {
                     let ext = if arg(args, "ext") == "md" { ".md" } else { "" };
                     format!("保存桌面文件「{}{ext}」", clip(&arg(args, "title"), 10))
@@ -4114,6 +4124,53 @@ impl AgentBridge {
                 Ok(format!(
                     "PowerPoint 已保存并核对：{}（{pages} 页）",
                     path.display()
+                ))
+            }
+            crate::workbook_edit::EDIT_TOOL => {
+                let path = args["path"].as_str().unwrap_or("").trim().to_owned();
+                let sheet = args["sheet"].as_str().unwrap_or("").trim().to_owned();
+                if path.is_empty() || sheet.is_empty() {
+                    return Err("需要提供已有工作簿的完整路径和目标工作表名".into());
+                }
+                let source = std::path::PathBuf::from(&path);
+                let is_xlsx = source
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"));
+                if !is_xlsx {
+                    return Err("只能编辑 .xlsx 工作簿".into());
+                }
+                if !source.is_file() {
+                    return Err(format!("找不到工作簿：{path}"));
+                }
+                let edits = crate::workbook_edit::parse_edits(args)?;
+                let root = source.parent().ok_or("工作簿路径缺少所在目录")?.to_path_buf();
+                let report =
+                    crate::workbook_edit::edit_cells(&source, &sheet, &edits, &root, cancel, lease)?;
+                crate::artifacts::record(crate::artifacts::Kind::Excel, &report.path);
+                Ok(format!(
+                    "已在「{}」编辑 {} 个单元格并重开核验：{}（保留原有公式 {} 条，新增公式 {} 条，数字格式 {} 种，其他工作表 {} 张未改动）",
+                    report.sheet,
+                    report.cells.len(),
+                    report.path.display(),
+                    report.kept_formulas,
+                    report.added_formulas,
+                    report.formats.len(),
+                    report.other_sheets
+                ))
+            }
+            crate::word::TOOL => {
+                let desktop =
+                    std::path::PathBuf::from(std::env::var_os("HOME").ok_or("找不到用户主目录")?)
+                        .join("Desktop");
+                let (path, summary) =
+                    crate::word::create_for_action(args, &desktop, cancel, lease)?;
+                crate::artifacts::record(crate::artifacts::Kind::Document, &path);
+                Ok(format!(
+                    "Word 文档已保存并重开核验：{}（{} 段，{} 字）",
+                    path.display(),
+                    summary.paragraphs,
+                    summary.characters
                 ))
             }
             crate::workbook_edit::TOOL => {

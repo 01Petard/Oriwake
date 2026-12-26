@@ -32,13 +32,13 @@ macOS 15+ · Apple Silicon · Rust 2024 · Bundle ID `cn.xiaofuge.ai`
 
 本机网页读取和连续滚动回归可使用 `python3 scripts/check-screen-read.py`，它会打开仅包含合成编号行的本地测试页面，同时核对网页滚动事件和 WaLi 的 OCR 结果，并输出阶段耗时。
 
-统一验收入口 `python3 scripts/acceptance.py` 用一条命令跑完九条固定场景（计算器读回、Chrome 读屏与滚动、Chrome 焦点变化重定位、浏览器内容写入 Excel、窗口绑定（切换文档 / 同名窗口 / 恢复）、真实 Excel 双工作簿窗口绑定、PowerPoint 定向启动、已有 Excel 美化并保留公式、生成 PPT 重开核验），输出一份 `acceptance-report.json`：环境、模型往返、桌面工具调用、产物读回、证据与失败原因。任务型场景的终态取自应用自身写出的 `WALI_ACCEPTANCE_LOG`，不由脚本推断。支持 `--only <id>` 与 `--repeat N` 做同版本重复测量。窗口绑定场景首次运行会用 `swiftc` 编译 `scripts/window_fixture.swift`（一个小型 AppKit 夹具：目标窗口、另一份文档窗口与可选同名窗口，统计实际收到的按键），需要 Xcode 命令行工具；真实 Excel 场景使用本机 Microsoft Excel 打开两份夹具工作簿。验收经 LaunchServices 启动被测应用（与用户双击相同的应用身份），参数与日志路径由一次性请求文件传入（`src/native/launch_request.rs`，仅接受当前用户、0600 权限的普通文件，读完即删）；直接以子进程启动会把辅助功能授权记到调用它的终端上，因此不走那条路。应用自身看到的授权状态可用 `--check-permissions` 查看。
+统一验收入口 `python3 scripts/acceptance.py` 用一条命令跑完十一条固定场景（计算器读回、Chrome 读屏与滚动、Chrome 焦点变化重定位、浏览器内容写入 Excel、窗口绑定（切换文档 / 同名窗口 / 恢复）、真实 Excel 双工作簿窗口绑定、PowerPoint 定向启动、已有 Excel 美化并保留公式、生成 PPT 重开核验、生成 Word 文档并重开核验、已有 Excel 单元格 / 公式 / 数字格式编辑），输出一份 `acceptance-report.json`：环境、模型往返、桌面工具调用、产物读回、证据与失败原因。任务型场景的终态取自应用自身写出的 `WALI_ACCEPTANCE_LOG`，不由脚本推断。支持 `--only <id>` 与 `--repeat N` 做同版本重复测量。窗口绑定场景首次运行会用 `swiftc` 编译 `scripts/window_fixture.swift`（一个小型 AppKit 夹具：目标窗口、另一份文档窗口与可选同名窗口，统计实际收到的按键），需要 Xcode 命令行工具；真实 Excel 场景使用本机 Microsoft Excel 打开两份夹具工作簿。验收经 LaunchServices 启动被测应用（与用户双击相同的应用身份），参数与日志路径由一次性请求文件传入（`src/native/launch_request.rs`，仅接受当前用户、0600 权限的普通文件，读完即删）；直接以子进程启动会把辅助功能授权记到调用它的终端上，因此不走那条路。应用自身看到的授权状态可用 `--check-permissions` 查看。
 
 每个桌面任务收尾时给出唯一终态：完成、部分完成、等待处理、待核验、已接管、未完成，定义在 `src/outcome.rs`。执行卡片、本地归档和验收报告读取同一个枚举，不再各自匹配中文标签。等待处理来自写保护需要用户处理字段或确认；已接管来自用户暂停或手动让出控制时的中断，同时进入下面的续作路径。
 
 ## 产物清单
 
-任务写出的用户文件（Excel 表格与图表、PowerPoint、桌面文档、表格美化副本）在保存成功后登记到 `src/artifacts.rs`，落在 `~/Library/Application Support/WaLi-Skydive/artifacts.jsonl`：最多保留最近 200 条，系统临时目录里的检查文件不登记，读取时跳过已不存在的文件。下一轮桌面任务与对话提问都会带上最近三条产物（类型、文件名、完整路径），因此「它」「刚才那个表格」「打开刚才的文件」指向实际写出的文件，而不是从上一段回复文字里猜。
+任务写出的用户文件（Excel 表格与图表、PowerPoint、Word 文档、桌面文档、表格美化与编辑副本）在保存成功后登记到 `src/artifacts.rs`，落在 `~/Library/Application Support/WaLi-Skydive/artifacts.jsonl`：最多保留最近 200 条，系统临时目录里的检查文件不登记，读取时跳过已不存在的文件。下一轮桌面任务与对话提问都会带上最近三条产物（类型、文件名、完整路径），因此「它」「刚才那个表格」「打开刚才的文件」指向实际写出的文件，而不是从上一段回复文字里猜。
 
 ## 暂停与安全续作
 
@@ -70,7 +70,13 @@ WaLi 在桌面新建 .xlsx，重名时自动编号，写入后读回核对，再
 
 `beautify_excel` 按路径和工作表名打开已有工作簿，只改写目标工作表的表头行和样式表，另存为「原文件名 美化.xlsx」并重开核验：表头已套用新样式、目标表公式逐条不变、其他工作表字节未改动。原文件不会被覆盖。开发验证：`dist/WaLi-Skydive.app/Contents/MacOS/wali-skydive --check-excel-edit`。
 
+`edit_excel` 在已有工作簿的指定工作表中写入单元格值（文本 / 数字 / 布尔值）、写入公式或设置数字格式，一次最多 50 处；只修改目标工作表的对应单元格和样式表，另存为「原文件名 编辑.xlsx」并重开核验：每个目标单元格的值或公式与请求一致、数字格式写入样式表并引用正确、未要求的单元格与其他工作表字节未改动、Excel 打开不触发修复。原文件不会被覆盖。开发验证：`--check-excel-cells`。
+
 PowerPoint 生成后会从磁盘重开核验页数、标题与正文；验证：`--check-presentation`。
+
+## 生成 Word 文档
+
+`create_word_document` 只用于用户明确要求新制作 Word 文档时：提交文件名、可选标题与正文段落，WaLi 在桌面写入标准 `.docx`（标题套用 Title 样式，正文按段落保存），保存后从磁盘重新打开核验标题、段落数量与正文逐字一致，再返回路径。重名自动编号，不覆盖已有文件。开发验证：`--check-word-document`。
 
 ## 悬浮岛
 

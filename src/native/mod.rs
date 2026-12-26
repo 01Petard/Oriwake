@@ -1816,6 +1816,18 @@ pub fn run() {
                 std::fs::create_dir_all(&root).expect("无法创建表格编辑验证目录");
                 return crate::workbook_edit::check(&root).expect("已有工作簿编辑核验失败");
             }
+            if arg(1) == Some("--check-excel-cells") {
+                let root = navigation::test_dir().join("excel-cells");
+                std::fs::create_dir_all(&root).expect("无法创建 Excel 验证目录");
+                crate::workbook_edit::check_cells(&root).expect("Excel 单元格编辑核验失败");
+                return;
+            }
+            if arg(1) == Some("--check-word-document") {
+                let root = navigation::test_dir().join("word-document");
+                std::fs::create_dir_all(&root).expect("无法创建 Word 验证目录");
+                crate::word::check(&root).expect("Word 文档创建核验失败");
+                return;
+            }
             if arg(1) == Some("--check-window-binding") {
                 let fixture = cli.get(2).cloned().unwrap_or_default();
                 if let Err(error) = workflow::check_window_binding(&fixture) {

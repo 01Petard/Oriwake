@@ -28,6 +28,7 @@ mod stream;
 mod task;
 mod workbook;
 mod workbook_edit;
+mod word;
 fn main() {
     native::run()
 }
