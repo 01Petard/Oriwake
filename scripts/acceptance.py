@@ -79,6 +79,24 @@ SCENARIOS = [
         "expect": None,
         "timeout": 60,
     },
+    {
+        "id": "excel-edit",
+        "title": "已有 Excel 美化表头并保留公式",
+        "mode": "command",
+        "args": ["--check-excel-edit"],
+        "expect": "美化工作表 明细 表头",
+        "artifact_prefix": "WALI_EDITED_FILE ",
+        "timeout": 60,
+    },
+    {
+        "id": "ppt-saved",
+        "title": "生成 PPT 保存后重开核验",
+        "mode": "command",
+        "args": ["--check-presentation"],
+        "expect": "重开核验",
+        "artifact_prefix": "WALI_DECK_FILE ",
+        "timeout": 60,
+    },
 ]
 
 ROWS = "".join(
@@ -189,31 +207,90 @@ def cost(records):
     return {"model_requests": model, "desktop_tool_calls": desktop}
 
 
+def verify_workbook_content(path):
+    """Independent read-back of a saved workbook, using only zipfile here."""
+    try:
+        with zipfile.ZipFile(path) as workbook:
+            shared = workbook.read("xl/sharedStrings.xml").decode()
+            sheet = workbook.read("xl/worksheets/sheet1.xml").decode()
+            return "WALI EXCEL 42" in shared and 'r="A2"' in sheet and 'r="B2"' in sheet
+    except (KeyError, zipfile.BadZipFile):
+        return False
+
+
+def verify_edited_workbook(path):
+    """Check the beautified workbook the same way a user's Excel would."""
+    try:
+        with zipfile.ZipFile(path) as book:
+            names = book.namelist()
+            styles = book.read("xl/styles.xml").decode()
+            workbook = book.read("xl/workbook.xml").decode()
+            first = book.read("xl/worksheets/sheet1.xml").decode()
+            second = book.read("xl/worksheets/sheet2.xml").decode()
+    except (KeyError, zipfile.BadZipFile):
+        return False, "工作簿无法读取"
+    for open_tag, close_tag, item in (
+        ("<fonts ", "</fonts>", "<font>"),
+        ("<fills ", "</fills>", "<fill>"),
+        ("<cellXfs ", "</cellXfs>", "<xf "),
+    ):
+        if open_tag not in styles or close_tag not in styles:
+            return False, f"样式表缺少 {open_tag}"
+        segment = styles[styles.index(open_tag):styles.index(close_tag)]
+        declared = int(segment[segment.index('count="') + 7:].split('"')[0])
+        if declared != segment.count(item):
+            return False, f"{open_tag} 声明 {declared} 项但实际 {segment.count(item)} 项"
+    if "明细" not in workbook or "汇总" not in workbook:
+        return False, "工作表名称缺失"
+    if "<f>" not in second:
+        return False, "目标工作表公式丢失"
+    if 's="' not in second.split("<row ", 2)[1]:
+        return False, "表头未套用新样式"
+    if "<f>" not in first:
+        return False, "其他工作表的公式被破坏"
+    return True, f"{len(names)} 个条目 · 公式保留 · 表头已套样式"
+
+
+def verify_deck(path):
+    """Reopen a saved deck and check page count and real slide text."""
+    try:
+        with zipfile.ZipFile(path) as deck:
+            presentation = deck.read("ppt/presentation.xml").decode()
+            slide = deck.read("ppt/slides/slide1.xml").decode()
+    except (KeyError, zipfile.BadZipFile):
+        return False, "演示文稿无法读取"
+    pages = presentation.count("<p:sldId ")
+    if pages != 2:
+        return False, f"页数读回为 {pages}"
+    if "用英语打招呼" not in slide or "Hello!" not in slide:
+        return False, "首页标题或正文缺失"
+    return True, f"{pages} 页 · 标题与正文读回一致"
+
+
 def verify_artifact(stdout):
-    """The Excel scenario prints the saved workbook path; read it back."""
-    prefix = "WALI_EXCEL_FILE "
-    for line in stdout.splitlines():
-        if not line.startswith(prefix):
-            continue
-        path = Path(json.loads(line[len(prefix):]))
-        detail = "未读回工作簿"
-        ok = False
-        if path.is_file():
-            try:
-                with zipfile.ZipFile(path) as workbook:
-                    shared = workbook.read("xl/sharedStrings.xml").decode()
-                    sheet = workbook.read("xl/worksheets/sheet1.xml").decode()
-                ok = "WALI EXCEL 42" in shared and 'r="A2"' in sheet and 'r="B2"' in sheet
+    """Read back whatever file the scenario says it delivered."""
+    for prefix, kind in (
+        ("WALI_EXCEL_FILE ", "excel"),
+        ("WALI_EDITED_FILE ", "edited"),
+        ("WALI_DECK_FILE ", "deck"),
+    ):
+        for line in stdout.splitlines():
+            if not line.startswith(prefix):
+                continue
+            path = Path(json.loads(line[len(prefix):]))
+            if kind == "excel":
+                ok = path.is_file() and verify_workbook_content(path)
                 detail = "工作簿含网页文本与来源链接" if ok else "工作簿内容不匹配"
-            except (KeyError, zipfile.BadZipFile) as error:
-                detail = f"工作簿无法读取：{error}"
-            finally:
-                path.unlink(missing_ok=True)
-                try:
-                    path.parent.rmdir()
-                except OSError:
-                    pass
-        return {"path": str(path), "verified": ok, "detail": detail}
+            elif kind == "edited":
+                ok, detail = verify_edited_workbook(path) if path.is_file() else (False, "文件不存在")
+            else:
+                ok, detail = verify_deck(path) if path.is_file() else (False, "文件不存在")
+            path.unlink(missing_ok=True)
+            try:
+                path.parent.rmdir()
+            except OSError:
+                pass
+            return {"path": str(path), "kind": kind, "verified": ok, "detail": detail}
     return None
 
 
@@ -264,7 +341,7 @@ def run_one(spec, outcome_log):
         for record in outcomes:
             outcome_log.write(json.dumps({"scenario": spec["id"], **record}, ensure_ascii=False) + "\n")
 
-        artifact = verify_artifact(stdout) if spec["mode"] == "fixture" else None
+        artifact = verify_artifact(stdout) if spec.get("artifact_prefix") or spec["mode"] == "fixture" else None
 
         # A task run is judged by the app's own terminal state, not by exit code.
         if spec["mode"] == "task":
@@ -273,6 +350,8 @@ def run_one(spec, outcome_log):
                 passed = spec["expect"] in report.read_text()
         else:
             passed = code == 0
+            if spec.get("artifact_prefix"):
+                passed = passed and bool(artifact and artifact["verified"])
 
         if spec["mode"] == "fixture":
             if spec["fixture"] == "excel":

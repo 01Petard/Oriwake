@@ -280,6 +280,15 @@ pub fn schemas() -> Value {
             &["title", "slides"]
         ),
         func(
+            crate::workbook_edit::TOOL,
+            "美化已有 .xlsx 工作簿里指定工作表的表头行，另存为新文件（不覆盖原文件），保存后重开核验并保留公式与其他工作表。必须先向用户确认目标工作簿路径和工作表名。",
+            json!({
+                "path":{"type":"string","description":"已有工作簿的完整路径，不含扩展名猜测"},
+                "sheet":{"type":"string","description":"要美化的工作表名称，必须是工作簿中真实存在的表名"}
+            }),
+            &["path", "sheet"]
+        ),
+        func(
             "write_desktop_file",
             "在用户桌面新建 .txt 或 .md 文件写入 content，并用文本编辑打开；不会覆盖已有文件。用户要求 MD/Markdown 文档时 ext 填 md。",
             json!({
@@ -2860,6 +2869,7 @@ pub(crate) fn run_report<B: Brain, T: Tools>(
                             | crate::workbook::TOOL
                             | crate::workbook::TABLE_TOOL
                             | crate::presentation::TOOL
+                            | crate::workbook_edit::TOOL
                     );
                 tools.intent_changed(may_have_mutated);
                 let receipt = match outcome {
@@ -2960,7 +2970,10 @@ pub(crate) fn run_report<B: Brain, T: Tools>(
 
             if matches!(
                 call.name.as_str(),
-                crate::workbook::TOOL | crate::workbook::TABLE_TOOL | crate::presentation::TOOL
+                crate::workbook::TOOL
+                    | crate::workbook::TABLE_TOOL
+                    | crate::presentation::TOOL
+                    | crate::workbook_edit::TOOL
             ) && (outcome.is_ok() || offline)
                 && scope.try_finish()
             {

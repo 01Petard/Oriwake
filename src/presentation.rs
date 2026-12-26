@@ -42,7 +42,7 @@ struct Deck {
     slides: Vec<Slide>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Slide {
     title: String,
@@ -191,7 +191,108 @@ pub(crate) fn create_for_action(
     cancel.check()?;
     cancel.mark_dispatched(lease)?;
     let path = crate::document::create_verified(root, &title, "pptx", &bytes)?;
+    // Reopen the file that was actually written: page count, titles and body
+    // text must survive the round trip to disk before delivery is claimed.
+    if let Err(error) = verify_saved(&path, &deck) {
+        return Err(format!("{} 已创建，但重开核验失败 · {error}", path.display()));
+    }
     Ok((path, deck.slides.len()))
+}
+
+/// What a saved deck actually contains, read back from disk.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DeckSummary {
+    pub pages: usize,
+    pub titles: Vec<String>,
+    pub bullets: Vec<Vec<String>>,
+}
+
+fn unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Pulls every `<a:t>` run, in document order, out of one slide part.
+fn slide_texts(xml: &str) -> Vec<String> {
+    let mut texts = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<a:t>") {
+        let after = &rest[start + 5..];
+        let Some(end) = after.find("</a:t>") else { break };
+        texts.push(unescape(&after[..end]));
+        rest = &after[end + 6..];
+    }
+    texts
+}
+
+/// Reopens a saved `.pptx` and reads page count, titles and body text back.
+///
+/// `render` only proves the bytes in memory look right; handing the file to
+/// the user proves nothing unless the file on disk says the same thing.
+pub(crate) fn reopen(path: &Path) -> Result<DeckSummary, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("无法读取演示文稿 · {e}"))?;
+    let mut archive =
+        ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("不是有效的演示文稿 · {e}"))?;
+    let mut presentation = String::new();
+    archive
+        .by_name("ppt/presentation.xml")
+        .map_err(|_| "演示文稿缺少 presentation.xml".to_string())?
+        .read_to_string(&mut presentation)
+        .map_err(|e| format!("演示文稿结构无法读取 · {e}"))?;
+    let pages = presentation.matches("<p:sldId ").count();
+    if pages == 0 {
+        return Err("演示文稿里没有幻灯片".into());
+    }
+    let mut titles = Vec::with_capacity(pages);
+    let mut bullets = Vec::with_capacity(pages);
+    for page in 1..=pages {
+        let mut slide = String::new();
+        archive
+            .by_name(&format!("ppt/slides/slide{page}.xml"))
+            .map_err(|_| format!("第 {page} 页幻灯片缺失"))?
+            .read_to_string(&mut slide)
+            .map_err(|e| format!("第 {page} 页幻灯片无法读取 · {e}"))?;
+        let texts = slide_texts(&slide);
+        let Some((title, body)) = texts.split_first() else {
+            return Err(format!("第 {page} 页没有文字内容"));
+        };
+        // The trailing run is the page counter "n / total"; it must match.
+        let expected_counter = format!("{page} / {pages}");
+        if body.last().map(String::as_str) != Some(expected_counter.as_str()) {
+            return Err(format!("第 {page} 页缺少正确的页码标记"));
+        }
+        titles.push(title.clone());
+        bullets.push(body[..body.len() - 1].to_vec());
+    }
+    Ok(DeckSummary {
+        pages,
+        titles,
+        bullets,
+    })
+}
+
+/// Reopens the saved file and checks it against what was asked for.
+pub(crate) fn verify_saved(path: &Path, deck: &Deck) -> Result<DeckSummary, String> {
+    let summary = reopen(path)?;
+    if summary.pages != deck.slides.len() {
+        return Err(format!(
+            "已保存的演示文稿页数不符：期望 {} 页，读回 {} 页",
+            deck.slides.len(),
+            summary.pages
+        ));
+    }
+    for (index, slide) in deck.slides.iter().enumerate() {
+        if summary.titles.get(index).map(String::as_str) != Some(slide.title.as_str()) {
+            return Err(format!("第 {} 页标题读回不一致", index + 1));
+        }
+        let actual = summary.bullets.get(index).map(Vec::as_slice).unwrap_or(&[]);
+        let expected: Vec<&str> = slide.bullets.iter().map(String::as_str).collect();
+        if actual.iter().map(String::as_str).collect::<Vec<_>>() != expected {
+            return Err(format!("第 {} 页正文读回不一致", index + 1));
+        }
+    }
+    Ok(summary)
 }
 
 pub(crate) fn check(root: &Path) -> Result<(), String> {
@@ -210,7 +311,17 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
         lease,
     )?;
     assert_eq!(pages, 2);
-    println!("{}", file.display());
+    // The saved file is reopened from disk, not trusted from memory.
+    let summary = reopen(&file)?;
+    assert_eq!(summary.pages, 2);
+    assert_eq!(summary.titles, ["用英语打招呼", "练习与反馈"]);
+    assert_eq!(summary.bullets[0], ["Hello! 很高兴见到你。", "Nice to meet you."]);
+    println!(
+        "重开核验：{} 页 · {}",
+        summary.pages,
+        summary.titles.join(" / ")
+    );
+    println!("WALI_DECK_FILE {}", serde_json::json!(file));
     Ok(())
 }
 
@@ -240,5 +351,46 @@ mod tests {
             .unwrap();
         assert!(slide.contains("<a:t>英语 &amp; 中文</a:t>"));
         assert!(slide.contains("<a:t>例句 &lt;测试&gt;</a:t>"));
+    }
+
+    #[test]
+    fn saved_deck_reopens_with_the_same_pages_titles_and_text() {
+        let deck = Deck {
+            title: "英语学习演示".into(),
+            slides: vec![
+                Slide {
+                    title: "用英语打招呼".into(),
+                    bullets: vec!["Hello! 很高兴见到你。".into(), "Nice to meet you.".into()],
+                },
+                Slide {
+                    title: "练习与反馈".into(),
+                    bullets: vec!["比较 and &amp; but 的用法。".into()],
+                },
+            ],
+        };
+        let bytes = render(&deck).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "wali-deck-reopen-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("英语.pptx");
+        std::fs::write(&path, &bytes).unwrap();
+        let summary = verify_saved(&path, &deck).unwrap();
+        assert_eq!(summary.pages, 2);
+        assert_eq!(summary.titles, ["用英语打招呼", "练习与反馈"]);
+        assert_eq!(summary.bullets[1], ["比较 and &amp; but 的用法。"]);
+
+        // A deck that lost a slide must not pass as delivered.
+        let wrong = Deck {
+            title: "英语学习演示".into(),
+            slides: deck.slides[..1].to_vec(),
+        };
+        assert!(verify_saved(&path, &wrong).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

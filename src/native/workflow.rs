@@ -571,6 +571,7 @@ fn controls_desktop(tool: &str) -> bool {
                 | crate::workbook::TOOL
                 | crate::workbook::TABLE_TOOL
                 | crate::presentation::TOOL
+                | crate::workbook_edit::TOOL
                 | "write_desktop_file"
         )
 }
@@ -1891,6 +1892,10 @@ pub(super) fn agent_activity(kind: &str, detail: &str, steps: &mut usize) -> Str
                 crate::workbook::TOOL => "生成 Excel 图表".into(),
                 crate::workbook::TABLE_TOOL => "生成 Excel 表格".into(),
                 crate::presentation::TOOL => "生成 PowerPoint".into(),
+                crate::workbook_edit::TOOL => format!(
+                    "美化工作表「{}」",
+                    clip(&arg(args, "sheet"), 10)
+                ),
                 "write_desktop_file" => {
                     let ext = if arg(args, "ext") == "md" { ".md" } else { "" };
                     format!("保存桌面文件「{}{ext}」", clip(&arg(args, "title"), 10))
@@ -3740,6 +3745,37 @@ impl AgentBridge {
                 Ok(format!(
                     "PowerPoint 已保存并核对：{}（{pages} 页）",
                     path.display()
+                ))
+            }
+            crate::workbook_edit::TOOL => {
+                let path = args["path"].as_str().unwrap_or("").trim().to_owned();
+                let sheet = args["sheet"].as_str().unwrap_or("").trim().to_owned();
+                if path.is_empty() || sheet.is_empty() {
+                    return Err("需要提供已有工作簿的完整路径和目标工作表名".into());
+                }
+                let source = std::path::PathBuf::from(&path);
+                let is_xlsx = source
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"));
+                if !is_xlsx {
+                    return Err("只能编辑 .xlsx 工作簿".into());
+                }
+                if !source.is_file() {
+                    return Err(format!("找不到工作簿：{path}"));
+                }
+                // The beautified copy lands beside the original; the original
+                // itself is never rewritten.
+                let root = source.parent().ok_or("工作簿路径缺少所在目录")?.to_path_buf();
+                let report =
+                    crate::workbook_edit::beautify(&source, &sheet, &root, cancel, lease)?;
+                Ok(format!(
+                    "已在「{}」美化表头 {} 个单元格并重开核验：{}（公式 {} 条保持不变，其他工作表 {} 张未改动）",
+                    report.sheet,
+                    report.styled.len(),
+                    report.path.display(),
+                    report.formulas,
+                    report.other_sheets
                 ))
             }
             crate::workbook::TABLE_TOOL => {

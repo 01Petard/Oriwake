@@ -48,7 +48,13 @@ macOS 15+ · Apple Silicon · Rust 2024 · Bundle ID `cn.xiaofuge.ai`
 
 输入「打开 excel 做个漂亮的图表，任意数据」可离线生成标明示例数据的工作簿。也可以指定主题、分类和数值，例如「用 Excel 做折线图，周一 12，周二 18，周三 15」。自定义内容由配置的模型整理，支持柱形、条形、折线和饼图。
 
-WaLi 在桌面新建 .xlsx，重名时自动编号，写入后读回核对，再交给 Microsoft Excel 打开。图表引用表内数据，可直接修改。此流程不会点击恢复对话框或编辑已有工作簿。没有核实到目标窗口时，回复会保留文件路径并说明打开状态。开发验证可运行 `dist/WaLi-Skydive.app/Contents/MacOS/wali-skydive --check-excel-chart`，文件写入临时目录。
+WaLi 在桌面新建 .xlsx，重名时自动编号，写入后读回核对，再交给 Microsoft Excel 打开。图表引用表内数据，可直接修改。此流程不会点击恢复对话框。没有核实到目标窗口时，回复会保留文件路径并说明打开状态。开发验证可运行 `dist/WaLi-Skydive.app/Contents/MacOS/wali-skydive --check-excel-chart`，文件写入临时目录。
+
+## 编辑已有 Excel
+
+`beautify_excel` 按路径和工作表名打开已有工作簿，只改写目标工作表的表头行和样式表，另存为「原文件名 美化.xlsx」并重开核验：表头已套用新样式、目标表公式逐条不变、其他工作表字节未改动。原文件不会被覆盖。开发验证：`dist/WaLi-Skydive.app/Contents/MacOS/wali-skydive --check-excel-edit`。
+
+PowerPoint 生成后会从磁盘重开核验页数、标题与正文；验证：`--check-presentation`。
 
 ## 悬浮岛
 
