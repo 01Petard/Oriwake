@@ -24,6 +24,15 @@ elif [[ "${1:-}" == --fill ]]; then
         record "$phrase"
         "$app" --speech-command-check "$dir/test.f32" "$phrase"
     done
+elif [[ "${1:-}" == --vad ]]; then
+    record '点击预览'
+    "$app" --vad-check "$dir/test.f32"
+    ffmpeg -y -v error -f lavfi -i anullsrc=r=48000:cl=mono -t 1 -f f32le "$dir/silence.f32"
+    "$app" --vad-silence "$dir/silence.f32"
+elif [[ "${1:-}" == --tts ]]; then
+    "$app" --tts-check '你好，瓦力。打开访达。' "$dir/tts-zh.wav"
+    "$app" --tts-check 'hello world, run cargo build' "$dir/tts-en.wav"
+    afinfo "$dir/tts-zh.wav" | grep -E "duration|data format" | head -2
 else
     record '点击预览'
     "$app" --speech-check "$dir/test.f32"

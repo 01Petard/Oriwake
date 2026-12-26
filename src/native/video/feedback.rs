@@ -90,6 +90,15 @@ pub(in crate::native) struct Reference {
     received: Instant,
     prep: Duration,
 }
+
+pub(in crate::native) struct PixelSamples {
+    pub width: usize,
+    pub height: usize,
+    pub mask: Vec<bool>,
+    pub origin: NSPoint,
+    pub step: NSSize,
+}
+
 impl Reference {
     pub(in crate::native) fn acquire(
         after: Option<FrameMark>,
@@ -198,7 +207,7 @@ impl Reference {
     }
     // Wait for the newest eligible frame. The capture callback only retains
     // one frame; neither waiting nor inspecting pixels holds the producer lock.
-    fn next_window_frame(
+    pub(in crate::native) fn next_window_frame(
         capture: CaptureStamp,
         after: u64,
         deadline: Instant,
@@ -391,6 +400,39 @@ impl Reference {
             bytes,
         })
     }
+    pub(in crate::native) fn age(&self) -> Duration {
+        self.received.elapsed()
+    }
+    pub(in crate::native) fn sample_window(
+        &self,
+        frame: NSRect,
+        screen: NSSize,
+        matches: impl Fn(&[u8]) -> bool,
+    ) -> Result<PixelSamples, String> {
+        let region = PixelRegion::window(&self.pixel, frame, screen)?;
+        let sx = region.display_width as f64 / screen.width;
+        let sy = region.display_height as f64 / screen.height;
+        let dx = (3. * sx).round().max(1.) as usize;
+        let dy = (3. * sy).round().max(1.) as usize;
+        let width = region.width.div_ceil(dx);
+        let height = region.height.div_ceil(dy);
+        let mut mask = Vec::with_capacity(width * height);
+        let mut y = 0usize;
+        region.with_rows(&self.pixel, |row| {
+            if y.is_multiple_of(dy) {
+                mask.extend(row.chunks_exact(4).step_by(dx).map(&matches));
+            }
+            y += 1;
+            true
+        })?;
+        Ok(PixelSamples {
+            width,
+            height,
+            mask,
+            origin: NSPoint::new(region.left as f64 / sx, region.top as f64 / sy),
+            step: NSSize::new(dx as f64 / sx, dy as f64 / sy),
+        })
+    }
     pub(super) fn encode(mut self, image: bool) -> Result<(String, Self), String> {
         let start = Instant::now();
         let data = objc2::rc::autoreleasepool(|_| unsafe {
@@ -431,7 +473,8 @@ impl Reference {
     }
     pub(in crate::native) fn report(&self, model: Duration) {
         let mut s = STATE.lock().unwrap();
-        if self.check().is_ok()
+        if s.capture == self.capture
+            && s.active != 0
             && let Some(m) = &mut s.meter
         {
             m.detail = format!(
@@ -445,7 +488,9 @@ impl Reference {
     pub(in crate::native) fn verify(&self, size: NSSize, at: NSPoint) -> Result<(), String> {
         let current = {
             let s = STATE.lock().unwrap();
-            self.check()?;
+            if s.capture != self.capture || s.active == 0 {
+                return Err("屏幕感知已变化".into());
+            }
             let p = s.pixel.as_ref().ok_or("无法复核目标")?;
             Pixel(unsafe { CFRetain(p.0) })
         };
@@ -455,6 +500,17 @@ impl Reference {
             return Err("目标附近画面已变化，已停止，请重新发起任务".into());
         }
         self.check()
+    }
+    pub(in crate::native) fn same_patch(
+        &self,
+        later: &Self,
+        screen: NSSize,
+        at: NSPoint,
+    ) -> Result<bool, String> {
+        if self.capture != later.capture || dimensions(self.pixel.0) != dimensions(later.pixel.0) {
+            return Err("目标画面已变化，无法核对原目标".into());
+        }
+        Ok(patch(&self.pixel, screen, at)? == patch(&later.pixel, screen, at)?)
     }
 }
 

@@ -1,6 +1,7 @@
 // Only the worker owns AX references. No Cocoa objects cross the channel.
 use super::*;
 pub(super) mod clipboard;
+pub(super) mod focus;
 pub(super) mod observe;
 pub(super) mod pilot;
 use std::collections::{HashMap, VecDeque};

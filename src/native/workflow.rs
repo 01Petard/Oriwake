@@ -911,6 +911,7 @@ impl App {
             self.remember_item(Item::Interrupted);
         }
         self.job = None;
+        self.duplex.set_task(false);
         if !self.conversation.session.busy {
             self.interrupt_playback();
         }
@@ -994,6 +995,7 @@ impl App {
             desktop_active: Arc::default(),
             verified_calculation: None,
         });
+        self.duplex.set_task(true);
     }
     pub(super) unsafe fn offer_assist(&mut self, goal: &str, image: bool) {
         self.begin_job();
@@ -1138,6 +1140,9 @@ impl App {
             };
             let mut bridge = AgentBridge {
                 view: None,
+                focus_watch: None,
+                model_observation: None,
+                has_model_turn: false,
                 revision: 0,
                 pending: false,
                 desktop_active,
@@ -1210,7 +1215,7 @@ impl App {
                     &mut log,
                 )
             });
-            timing.record("complete", serde_json::json!({"task_id":id, "ok":result.is_ok(),"cancelled":cancel.check().is_err()}));
+            timing.record("complete", serde_json::json!({"task_id":id, "ok":result.is_ok(),"cancelled":cancel.is_stopped()}));
             bridge.desktop_active.store(false, Ordering::Release);
             if let Ok(total) = usage.lock() {
                 let _ = tx.send(Event::Usage(id, total.prompt, total.completion));
@@ -1268,6 +1273,7 @@ impl App {
         {
             let pid = job.pid;
             self.job = None;
+            self.duplex.set_task(false);
             if plan.pilot() && controls::ax_ready() && video::allowed() {
                 self.access.pending = Some(permissions::Pending::Plan(plan, pid));
                 return self.continue_access();
@@ -1442,7 +1448,7 @@ impl App {
                 } else {
                     ActionOutcome::Failed
                 };
-                let _ = guard.finish_preserving_terminal(outcome);
+                let _ = guard.finish_preserving_terminal(outcome, None);
             }
             let _ = tx.send(Event::Completed(id, result));
         });
@@ -1660,6 +1666,7 @@ impl App {
             desktop_active: Arc::default(),
             verified_calculation: None,
         });
+        self.duplex.set_task(true);
         self.start_plan(plan);
     }
     pub(super) unsafe fn moving(&mut self, dx: f64, dy: f64) {
@@ -1905,6 +1912,9 @@ struct AgentBridge {
     revision: u64,
     pending: bool,
     view: Option<controls::observe::View>,
+    focus_watch: Option<controls::focus::Watch>,
+    model_observation: Option<crate::coordinator::ObservationPermit>,
+    has_model_turn: bool,
     desktop_active: Arc<AtomicBool>,
     tx: UiSender,
     id: u64,
@@ -1934,6 +1944,93 @@ struct AgentBridge {
 }
 
 impl AgentBridge {
+    fn observe_focus_changes(&mut self) {
+        if !controls::focus::is_chrome(self.pid) {
+            self.focus_watch = None;
+        } else if self
+            .focus_watch
+            .as_ref()
+            .is_none_or(|watch| watch.pid != self.pid)
+        {
+            self.focus_watch = controls::focus::Watch::start(self.pid);
+        }
+    }
+
+    fn observe_model_target(&mut self, scope: &Cancel) {
+        self.has_model_turn = true;
+        self.model_observation = None;
+        if self
+            .focus_watch
+            .as_ref()
+            .is_some_and(|watch| watch.pid != self.pid)
+        {
+            self.focus_watch = None;
+        }
+        if !self
+            .view
+            .as_ref()
+            .is_some_and(|view| view.is_action_ready())
+        {
+            return;
+        }
+        self.observe_focus_changes();
+        let Some(view) = self.view.as_ref() else {
+            return;
+        };
+        let Some(snapshot) = view.snapshot() else {
+            return;
+        };
+        let timing = crate::performance::Span::new("desktop_observation");
+        let Some(watch) = self.focus_watch.as_ref() else {
+            if controls::focus::is_chrome(self.pid) {
+                timing.record(
+                    "unavailable",
+                    serde_json::json!({"snapshot_id":snapshot.id.get()}),
+                );
+            }
+            return;
+        };
+        let permit = watch.changes.permit(snapshot, view.sampled_at());
+        if view.still_current(self.pid, true, scope).unwrap_or(false) {
+            timing.record(
+                "model_observed",
+                serde_json::json!({
+                    "task_id":self.task_id.get(),
+                    "pid":self.pid,
+                    "snapshot_id":snapshot.id.get(),
+                    "age_ms":view.sampled_at().elapsed().as_millis(),
+                    "frame_sequence":view.frame_sequence(),
+                    "invalidated":permit.invalidated_by().is_some(),
+                }),
+            );
+            self.model_observation = Some(permit);
+        }
+    }
+
+    fn reject_model_observation(
+        &mut self,
+        timing: &crate::performance::Span,
+        action: Option<crate::coordinator::ActionId>,
+    ) {
+        let permit = self.model_observation.as_ref();
+        let snapshot = permit.map(|permit| permit.snapshot);
+        let change = permit.and_then(|permit| permit.invalidated_by());
+        timing.record(
+            "observation_rejected",
+            serde_json::json!({
+                "task_id":self.task_id.get(),
+                "snapshot_id":snapshot.map(|snapshot| snapshot.id.get()),
+                "action_id":action.map(|action| action.get()),
+                "reason":change.map_or("snapshot_unavailable", |change| change.reason),
+                "change_to_rejection_ms":change.map(|change| change.at.elapsed().as_millis()),
+            }),
+        );
+        if self.view.as_ref().and_then(|view| view.snapshot()) == snapshot {
+            self.view = None;
+        }
+        self.revision += 1;
+    }
+
     fn set_pending(&mut self, pending: bool) {
         self.pending = pending || self.cancel.is_unknown();
     }
@@ -2099,6 +2196,7 @@ impl AgentBridge {
 
 impl crate::harness::Tools for AgentBridge {
     fn before_model(&mut self, scope: &Cancel) {
+        self.observe_model_target(scope);
         // Never queue speculative OCR behind a still-running native Vision
         // call. Keep at most one worker and one result per task.
         if self.prefetch.as_ref().is_some_and(|job| !job.finished()) {
@@ -2126,6 +2224,7 @@ impl crate::harness::Tools for AgentBridge {
     }
     fn intent_changed(&mut self, may_have_mutated: bool) {
         self.view = None;
+        self.model_observation = None;
         self.revision += 1;
         self.reset_screen();
         self.pending |= may_have_mutated || self.cancel.is_unknown();
@@ -2173,9 +2272,27 @@ impl crate::harness::Tools for AgentBridge {
             }
         };
         let needs_slot = prepared.write_slot;
+        let verifies_scroll = prepared.scroll.is_some_and(|(_, _, read)| read);
+        let observed_action = self.has_model_turn
+            && matches!(name, "key_press" | "ui_click")
+            && controls::focus::is_chrome(self.pid);
         let owned_lease = if needs_slot {
             cancel.check_write()?;
-            Some(cancel.begin_action()?)
+            let lease = if observed_action {
+                self.model_observation
+                    .clone()
+                    .ok_or_else(|| crate::coordinator::STALE_OBSERVATION.to_owned())
+                    .and_then(|permit| cancel.begin_observed_action(permit))
+            } else {
+                cancel.begin_action()
+            };
+            if lease
+                .as_ref()
+                .is_err_and(|error| error.starts_with(crate::coordinator::STALE_OBSERVATION))
+            {
+                self.reject_model_observation(&timing, None);
+            }
+            Some(lease?)
         } else {
             None
         };
@@ -2206,6 +2323,13 @@ impl crate::harness::Tools for AgentBridge {
         self.desktop_active
             .store(controls_desktop(name), Ordering::Release);
         let mut result = self.call_inner(name, args, cancel, prepared, lease);
+        if observed_action
+            && result
+                .as_ref()
+                .is_err_and(|error| error.contains(crate::coordinator::STALE_OBSERVATION))
+        {
+            self.reject_model_observation(&timing, Some(lease.ticket().action));
+        }
         if let Err(error) = &result
             && let Some(reason) = self.record_write_protection(error)
         {
@@ -2224,7 +2348,12 @@ impl crate::harness::Tools for AgentBridge {
             } else {
                 ActionOutcome::Failed
             };
-            let _ = guard.finish_preserving_terminal(outcome);
+            let observation = if verifies_scroll {
+                self.last_screen.as_ref().map(|read| read.snapshot())
+            } else {
+                None
+            };
+            let _ = guard.finish_preserving_terminal(outcome, observation);
         }
         let first_line_blocked = result.as_ref().err().is_some_and(|error| {
             error
@@ -2308,6 +2437,9 @@ impl AgentBridge {
             inspect,
             write_slot: _,
         } = preflight;
+        if inspect {
+            self.observe_focus_changes();
+        }
         if let Some((expression, expected_previous)) = prepared.calculator_args {
             let timing = crate::performance::Span::new("calculator_action");
             self.switch_app("Calculator", false, None, cancel, lease)?;
@@ -2764,15 +2896,20 @@ impl AgentBridge {
         const LIMIT: usize = 5200;
         for page in 1..=pages {
             cancel.check()?;
+            let checkpoint = cancel.dispatch_checkpoint();
             let observation = match self.scroll_read_step(args, lines, cancel, lease) {
                 Ok(observation) => observation,
                 Err(error) if self.record_write_protection(&error).is_some() => {
                     return Err(crate::harness::WRITE_PROTECTION_BLOCK.into());
                 }
                 Err(e) if !output.is_empty() => {
-                    return Err(format!(
-                        "第 {page} 段停止：{e}\n以下是此前已核实的文字：\n{output}"
-                    ));
+                    let partial =
+                        format!("第 {page} 段停止：{e}\n以下是此前已核实的文字：\n{output}");
+                    return if cancel.dispatched_since(checkpoint) {
+                        Err(partial)
+                    } else {
+                        Ok(partial)
+                    };
                 }
                 Err(e) => return Err(e),
             };
@@ -3587,7 +3724,130 @@ impl AgentBridge {
 
 // Offline integration test. Exercise the actual tool bridge and AppKit event
 // path with no model, capture, document edits or outgoing content.
-pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>) {
+fn check_focus_observation(bridge: &mut AgentBridge, url: &str, cancel: &Cancel) {
+    use crate::harness::Tools;
+    use serde_json::json;
+    let url = reqwest::Url::parse(url).unwrap();
+    assert!(crate::connection::local(&url));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let focus = |step: u8| {
+        let mut trigger = url.clone();
+        trigger.set_path("/focus");
+        trigger.set_query(Some(&format!("step={step}")));
+        let start = Instant::now();
+        loop {
+            let ready = crate::model::block_on(async {
+                client
+                    .get(trigger.clone())
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+                    .is_success()
+            });
+            if ready {
+                break;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(3),
+                "fixture focus did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(35));
+        }
+    };
+    focus(1);
+    let scope = cancel.scoped();
+    bridge.call("ui_inspect", &json!({}), &scope).unwrap();
+    bridge.before_model(&scope);
+    assert!(
+        bridge.model_observation.is_some(),
+        "Chrome observation or AX notifications unavailable",
+    );
+    let permit = bridge.model_observation.clone().unwrap();
+    assert!(
+        permit.invalidated_by().is_none(),
+        "initial model observation is already stale"
+    );
+
+    let started = Instant::now();
+    focus(2);
+    let wait = Instant::now();
+    let change = loop {
+        if let Some(change) = permit.invalidated_by() {
+            break change;
+        }
+        assert!(
+            wait.elapsed() < std::time::Duration::from_secs(2),
+            "AX focus change not delivered"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!(change.reason, "focus_changed");
+    assert!(
+        !bridge
+            .view
+            .as_ref()
+            .unwrap()
+            .still_current(bridge.pid, true, &scope)
+            .unwrap()
+    );
+    focus(3);
+    let wait = Instant::now();
+    while !bridge
+        .view
+        .as_ref()
+        .unwrap()
+        .still_current(bridge.pid, true, &scope)
+        .unwrap()
+    {
+        assert!(
+            wait.elapsed() < std::time::Duration::from_secs(2),
+            "original AX focus did not return"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    bridge.after_model();
+    // A new model request without a new observation cannot re-arm the
+    // snapshot, even though the original AX identity is current again.
+    bridge.before_model(&scope);
+    assert!(
+        bridge
+            .model_observation
+            .as_ref()
+            .unwrap()
+            .invalidated_by()
+            .is_some()
+    );
+    bridge.after_model();
+    let checkpoint = cancel.dispatch_checkpoint();
+    let key = json!({"key":"tab"});
+    assert!(
+        bridge
+            .call("key_press", &key, &scope)
+            .unwrap_err()
+            .starts_with(crate::coordinator::STALE_OBSERVATION)
+    );
+    assert_eq!(cancel.dispatch_checkpoint(), checkpoint);
+    println!(
+        "Chrome AX focus round trip: old Tab rejected, native dispatches=0, change received {} ms after fixture trigger",
+        change.at.saturating_duration_since(started).as_millis(),
+    );
+
+    bridge.call("ui_inspect", &json!({}), &scope).unwrap();
+    bridge.before_model(&scope);
+    assert!(bridge.model_observation.is_some());
+    bridge.after_model();
+    bridge.call("key_press", &key, &scope).unwrap();
+    assert_eq!(cancel.dispatch_checkpoint(), checkpoint + 1);
+    println!("Chrome stable fresh observation: exactly one Tab dispatched");
+}
+
+pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>, focus_check: bool) {
     use crate::harness::Tools;
     use serde_json::json;
     a.headless = true;
@@ -3607,6 +3867,9 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>) {
         let mut bridge = AgentBridge {
             usage: Default::default(),
             view: None,
+            focus_watch: None,
+            model_observation: None,
+            has_model_turn: false,
             revision: 0,
             pending: false,
             desktop_active,
@@ -3632,9 +3895,15 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>) {
             profile,
         };
         if let Some(url) = fixture {
+            if focus_check {
+                assert!(reqwest::Url::parse(&url).is_ok_and(|url| crate::connection::local(&url)));
+            }
             bridge
                 .call("open_url", &json!({"url":&url}), &cancel)
                 .unwrap();
+            if focus_check {
+                return check_focus_observation(&mut bridge, &url, &cancel);
+            }
             let mut first = String::new();
             for _ in 0..8 {
                 match bridge.call("screen_read", &json!({"content_only":true}), &cancel) {
@@ -4081,6 +4350,9 @@ mod reliability_tests {
             revision: 0,
             pending: false,
             view: None,
+            focus_watch: None,
+            model_observation: None,
+            has_model_turn: false,
             desktop_active: Default::default(),
             tx,
             id: 0,

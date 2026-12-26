@@ -36,6 +36,8 @@ pub(in crate::native) struct View {
     // snapshot. The snapshot binds the global session/task/intent/revision
     // identity, so a stale coordinate cannot be reused by another task.
     snapshot: Option<crate::coordinator::ObservationSnapshot>,
+    sampled_at: Instant,
+    frame_mark: Option<super::video::FrameMark>,
     // Structural digest over the complete traversal (including controls and
     // tree nodes beyond the response display cap). It never includes editable
     // values, document text, protected contents, or AX handles.
@@ -66,6 +68,8 @@ impl View {
             ready: self.ready,
             sparse: self.sparse,
             snapshot: None,
+            sampled_at: self.sampled_at,
+            frame_mark: self.frame_mark,
             fingerprint: self.fingerprint,
         }
     }
@@ -115,8 +119,10 @@ impl View {
             );
             cancel.record_snapshot(snapshot)?;
             self.snapshot = Some(snapshot);
+            self.frame_mark = Some(super::video::current_frame());
         } else {
             self.snapshot = None;
+            self.frame_mark = None;
         }
         if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&self.summary) {
             value["稳定"] = json!(self.stable);
@@ -131,6 +137,14 @@ impl View {
     }
     pub(in crate::native) fn snapshot(&self) -> Option<crate::coordinator::ObservationSnapshot> {
         self.snapshot
+    }
+    pub(in crate::native) fn sampled_at(&self) -> Instant {
+        self.sampled_at
+    }
+    pub(in crate::native) fn frame_sequence(&self) -> Option<u64> {
+        self.frame_mark
+            .filter(|mark| super::video::capture_is_current(mark.capture))
+            .map(|mark| mark.sequence)
     }
     pub(in crate::native) fn fingerprint(&self) -> u64 {
         self.fingerprint
@@ -448,6 +462,7 @@ pub(super) unsafe fn protected(node: Obj) -> bool {
 }
 
 unsafe fn scan(pid: i32, cancel: &Cancel) -> Result<View, String> {
+    let sampled_at = Instant::now();
     let (app, window) = pilot::target(pid)?;
     AXUIElementSetMessagingTimeout(app.0, 0.06);
     let focus = attr(app.0, "AXFocusedUIElement");
@@ -600,6 +615,8 @@ unsafe fn scan(pid: i32, cancel: &Cancel) -> Result<View, String> {
         ready: false,
         sparse,
         snapshot: None,
+        sampled_at,
+        frame_mark: None,
         fingerprint: hasher.0,
     };
     if !view.still_current(pid, true, cancel)? {

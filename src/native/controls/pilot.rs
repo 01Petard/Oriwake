@@ -358,16 +358,6 @@ fn frame_scroll_step(
     ));
     task::await_permission(rx, deadline, cancel)?;
     let (resolved, at) = verify(expected)?;
-    let wheel = unsafe { CGEventCreateScrollWheelEvent2(NIL, 1, 1, lines, 0, 0) };
-    if wheel.is_null() {
-        return Err("无法生成滚轮事件".into());
-    }
-    let wheel = Owned(wheel);
-    unsafe {
-        CGEventSetLocation(wheel.0, at);
-        CGEventSetFlags(wheel.0, 0);
-        CGEventSetIntegerValueField(wheel.0, 42, EVENT_TAG);
-    }
     let (_, at_after) = verify(expected)?;
     if at_after != at || !unsafe { frontmost(pid) } || unsafe { visible_owner(at) } != Some(pid) {
         return Err("滚动目标在提交前变化，未提交滚轮事件".into());
@@ -381,17 +371,7 @@ fn frame_scroll_step(
         return Err("滚动目标在提交前变化，未提交滚轮事件".into());
     }
     let watermark = video::current_frame();
-    let pointer = unsafe { CGEventCreateMouseEvent(NIL, 5, at, 0) };
-    if pointer.is_null() {
-        return Err("无法生成鼠标移动事件".into());
-    }
-    let pointer = Owned(pointer);
-    unsafe { CGEventSetIntegerValueField(pointer.0, 42, EVENT_TAG) };
-    cancel.mark_dispatched(lease)?;
-    unsafe {
-        CGEventPost(1, pointer.0);
-        CGEventPost(1, wheel.0);
-    }
+    unsafe { scroll_session(pid, at, lines, cancel, lease)? };
     let result = format!(
         "已向{}滚动 {} 行",
         if lines > 0 { "上" } else { "下" },
@@ -726,7 +706,23 @@ const MIN_CG_WINDOW_SIDE: f64 = 80.;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::native) struct CgWindow {
     id: i64,
+    pub frame: NSRect,
+}
+
+fn same_window_geometry(
+    expected: CgWindow,
     frame: NSRect,
+    current: CgWindow,
+    current_frame: NSRect,
+    has_ax_window: bool,
+) -> bool {
+    // Chrome can report different compositor bounds for the same window
+    // while its AX window and geometry remain unchanged. The AX path anchors
+    // crops and actions to that exact window and frame. For CG-only targets
+    // there is no independent geometry, so the CG frame must also match.
+    expected.id == current.id
+        && frame == current_frame
+        && (has_ax_window || expected.frame == current.frame)
 }
 
 fn strict_cg_window(
@@ -769,7 +765,7 @@ fn choose_cg_window<'a>(
 // broken or partial. Top-left origin, same space the planner's points use.
 // Only opaque normal-layer surfaces are accepted: utility/overlay windows are
 // not evidence that the app owns a usable document window.
-unsafe fn cg_window(pid: i32) -> Option<CgWindow> {
+unsafe fn on_screen_windows() -> Vec<(i32, isize, f64, i64, NSRect)> {
     unsafe extern "C" {
         fn CGWindowListCopyWindowInfo(option: u32, relativeTo: u32) -> Obj;
         static kCGWindowOwnerPID: Obj;
@@ -778,10 +774,11 @@ unsafe fn cg_window(pid: i32) -> Option<CgWindow> {
         static kCGWindowNumber: Obj;
         static kCGWindowAlpha: Obj;
     }
-    let list = Owned(CGWindowListCopyWindowInfo(1, 0)); // on-screen, all windows
-    if list.0.is_null() {
-        return None;
+    let list = CGWindowListCopyWindowInfo(1, 0);
+    if list.is_null() {
+        return Vec::new();
     }
+    let list = Owned(list);
     let count: usize = msg_send![list.0, count];
     let mut windows = Vec::new();
     for i in 0..count {
@@ -790,10 +787,7 @@ unsafe fn cg_window(pid: i32) -> Option<CgWindow> {
         if owner.is_null() {
             continue;
         }
-        let owner: isize = msg_send![owner, integerValue];
-        if owner != pid as isize {
-            continue;
-        }
+        let pid: i32 = msg_send![owner, intValue];
         let layer: Obj = msg_send![item, objectForKey:kCGWindowLayer];
         let layer: isize = if layer.is_null() {
             0
@@ -829,7 +823,30 @@ unsafe fn cg_window(pid: i32) -> Option<CgWindow> {
         let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
         windows.push((pid, layer, alpha, id, frame));
     }
-    choose_cg_window(windows.into_iter().filter(|(owner, ..)| *owner == pid))
+    windows
+}
+
+unsafe fn cg_window(pid: i32) -> Option<CgWindow> {
+    choose_cg_window(
+        on_screen_windows()
+            .into_iter()
+            .filter(|(owner, ..)| *owner == pid),
+    )
+}
+
+pub(in crate::native) fn tracking_window(pid: i32) -> Option<CgWindow> {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        if active() != pid {
+            return None;
+        }
+        on_screen_windows()
+            .into_iter()
+            .find_map(|(owner, layer, alpha, id, frame)| {
+                (owner == pid)
+                    .then(|| strict_cg_window(owner, layer, alpha, id, frame))
+                    .flatten()
+            })
+    })
 }
 
 pub(in crate::native) unsafe fn has_visible_window(pid: i32) -> bool {
@@ -853,29 +870,17 @@ pub(in crate::native) struct TargetIdentity {
 
 impl TargetIdentity {
     fn matches(&self, pid: i32, current: &ResolvedWindow) -> bool {
-        target_identity_parts_match(
-            self.pid,
-            self.cg,
-            self.frame,
-            pid,
-            current.cg,
-            current.frame,
-        ) && unsafe { same_element(self.ax_window.as_ref(), current.ax_window.as_ref()) }
+        self.pid > 0
+            && self.pid == pid
+            && same_window_geometry(
+                self.cg,
+                self.frame,
+                current.cg,
+                current.frame,
+                self.ax_window.is_some(),
+            )
+            && unsafe { same_element(self.ax_window.as_ref(), current.ax_window.as_ref()) }
     }
-}
-
-fn target_identity_parts_match(
-    expected_pid: i32,
-    expected_cg: CgWindow,
-    expected_frame: NSRect,
-    pid: i32,
-    current_cg: CgWindow,
-    current_frame: NSRect,
-) -> bool {
-    expected_pid > 0
-        && expected_pid == pid
-        && expected_cg == current_cg
-        && expected_frame == current_frame
 }
 
 impl ResolvedWindow {
@@ -944,80 +949,21 @@ unsafe fn visible_owner(at: NSPoint) -> Option<i32> {
             }
         }
     }
-    // AX miss or our own overlay: inspect the front-to-back on-screen window
-    // stack. Only normal opaque surfaces are accepted. The first matching
-    // window is the topmost one at this point.
-    unsafe extern "C" {
-        fn CGWindowListCopyWindowInfo(option: u32, relativeTo: u32) -> Obj;
-        static kCGWindowOwnerPID: Obj;
-        static kCGWindowLayer: Obj;
-        static kCGWindowBounds: Obj;
-        static kCGWindowNumber: Obj;
-        static kCGWindowAlpha: Obj;
-    }
-    let list = Owned(CGWindowListCopyWindowInfo(1, 0));
-    if list.0.is_null() {
-        return None;
-    }
-    let count: usize = msg_send![list.0, count];
-    for i in 0..count {
-        let item: Obj = msg_send![list.0, objectAtIndex:i];
-        let owner: Obj = msg_send![item, objectForKey:kCGWindowOwnerPID];
-        if owner.is_null() {
-            continue;
-        }
-        let owner: isize = msg_send![owner, integerValue];
-        let layer: Obj = msg_send![item, objectForKey:kCGWindowLayer];
-        let layer: isize = if layer.is_null() {
-            0
-        } else {
-            msg_send![layer, integerValue]
-        };
-        let alpha: Obj = msg_send![item, objectForKey:kCGWindowAlpha];
-        let alpha: f64 = if alpha.is_null() {
-            0.
-        } else {
-            msg_send![alpha, doubleValue]
-        };
-        let id: Obj = msg_send![item, objectForKey:kCGWindowNumber];
-        let id: i64 = if id.is_null() {
-            0
-        } else {
-            msg_send![id, longLongValue]
-        };
-        let bounds: Obj = msg_send![item, objectForKey:kCGWindowBounds];
-        if bounds.is_null() {
-            continue;
-        }
-        let edge = |key: &str| -> f64 {
-            let k = ns(key);
-            let value: Obj = msg_send![bounds, objectForKey:Retained::as_ptr(&k)];
-            if value.is_null() {
-                0.
-            } else {
-                msg_send![value, doubleValue]
-            }
-        };
-        let frame = NSRect::new(
-            NSPoint::new(edge("X"), edge("Y")),
-            NSSize::new(edge("Width"), edge("Height")),
-        );
-        if at.x < frame.origin.x
-            || at.x > frame.origin.x + frame.size.width
-            || at.y < frame.origin.y
-            || at.y > frame.origin.y + frame.size.height
-        {
-            continue;
-        }
-        let pid = owner as i32;
-        if pid > 0
-            && pid != std::process::id() as i32
-            && strict_cg_window(pid, layer, alpha, id, frame).is_some()
-        {
-            return Some(pid);
-        }
-    }
-    None
+    on_screen_windows()
+        .into_iter()
+        .find_map(|(pid, layer, alpha, id, frame)| {
+            (pid != std::process::id() as i32
+                && point_inside(frame, at)
+                && strict_cg_window(pid, layer, alpha, id, frame).is_some())
+            .then_some(pid)
+        })
+}
+
+fn point_inside(frame: NSRect, point: NSPoint) -> bool {
+    point.x >= frame.origin.x
+        && point.x < frame.origin.x + frame.size.width
+        && point.y >= frame.origin.y
+        && point.y < frame.origin.y + frame.size.height
 }
 // A scrolling document changes the leaf underneath the cursor. Preserve
 // the identity of its scrollable container across confirmation instead.
@@ -1142,6 +1088,7 @@ unsafe fn post(
     if !frontmost(pid) {
         return Err("输入目标已离开前台，事件未提交".into());
     }
+    require_event_permission()?;
     cancel.mark_dispatched(lease)?;
     CGEventPost(1, ev.0);
     Ok(())
@@ -1155,10 +1102,23 @@ unsafe fn post_raw(pid: i32, ev: Obj, flags: u64, _cancel: &Cancel) -> Result<()
         return Err("无法生成输入事件".into());
     }
     let ev = Owned(ev);
+    post_session(pid, &ev, flags, None)
+}
+
+// The caller retains ownership throughout the post, including failed checks.
+unsafe fn post_session(
+    pid: i32,
+    ev: &Owned,
+    flags: u64,
+    target: Option<NSPoint>,
+) -> Result<(), String> {
     CGEventSetFlags(ev.0, flags);
     CGEventSetIntegerValueField(ev.0, 42, EVENT_TAG);
     if !frontmost(pid) {
         return Err("输入目标已离开前台，事件未提交".into());
+    }
+    if target.is_some_and(|at| active() != pid || visible_owner(at) != Some(pid)) {
+        return Err("输入目标被遮挡或已离开前台，事件未提交".into());
     }
     CGEventPost(1, ev.0);
     Ok(())
@@ -1179,37 +1139,75 @@ pub(in crate::native) unsafe fn cg_click(
     cancel: &Cancel,
     lease: ActionLease,
 ) -> Result<(), String> {
+    click_if_visible(pid, at, cancel, lease, || {
+        (visible_owner(at) == Some(pid))
+            .then_some(())
+            .ok_or_else(|| "目标点被其他窗口遮挡，点击未提交".into())
+    })
+}
+
+pub(in crate::native) fn tracking_click(
+    pid: i32,
+    window: CgWindow,
+    at: NSPoint,
+    cancel: &Cancel,
+    lease: ActionLease,
+    verify_pixels: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        click_if_visible(pid, at, cancel, lease, || {
+            let visible = on_screen_windows()
+                .into_iter()
+                .find(|&(owner, layer, alpha, _, frame)| {
+                    owner > 0 && layer == 0 && alpha > 0. && point_inside(frame, at)
+                })
+                .is_some_and(|(owner, _, _, id, frame)| {
+                    owner == pid && CgWindow { id, frame } == window
+                });
+            if !visible {
+                return Err("目标点不在原来的前台窗口，点击未提交".into());
+            }
+            verify_pixels()
+        })
+    })
+}
+
+unsafe fn click_if_visible(
+    pid: i32,
+    at: NSPoint,
+    cancel: &Cancel,
+    lease: ActionLease,
+    verify: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
     cancel.check()?;
-    if active() != pid || visible_owner(at) != Some(pid) {
+    if active() != pid {
         return Err("目标应用已离开前台，点击未提交".into());
     }
-    let move_ev = CGEventCreateMouseEvent(NIL, 5, at, 0);
-    let down_ev = CGEventCreateMouseEvent(NIL, 1, at, 0);
-    let up_ev = CGEventCreateMouseEvent(NIL, 2, at, 0);
-    if move_ev.is_null() || down_ev.is_null() || up_ev.is_null() {
-        return Err("无法生成鼠标移动事件".into());
-    }
-    let move_ev = Owned(move_ev);
-    let down_ev = Owned(down_ev);
-    let up_ev = Owned(up_ev);
-    CGEventSetIntegerValueField(move_ev.0, 42, EVENT_TAG);
+    verify()?;
+    let event = |kind| {
+        let event = CGEventCreateMouseEvent(NIL, kind, at, 0);
+        (!event.is_null())
+            .then(|| Owned(event))
+            .ok_or("无法生成鼠标事件")
+    };
+    let move_ev = event(5)?;
+    let down_ev = event(1)?;
+    let up_ev = event(2)?;
     CGEventSetIntegerValueField(down_ev.0, 1, 1);
-    CGEventSetIntegerValueField(down_ev.0, 42, EVENT_TAG);
     CGEventSetIntegerValueField(up_ev.0, 1, 1);
-    CGEventSetIntegerValueField(up_ev.0, 42, EVENT_TAG);
     // One irreversible boundary covers the complete gesture. No native event
     // reaches the session until this exact ticket has been accepted.
+    require_event_permission()?;
     cancel.mark_dispatched(lease)?;
-    let moved = post_raw(pid, move_ev.0, 0, cancel);
-    let downed = if moved.is_ok() {
-        post_raw(pid, down_ev.0, 0, cancel)
-    } else {
-        Ok(())
-    };
-    // Always attempt the paired release even if cancellation or a foreground
-    // race interrupted the preceding step.
-    let released = post_raw(pid, up_ev.0, 0, cancel);
-    moved.and(downed).and(released)
+    post_session(pid, &move_ev, 0, None)?;
+    cancel.check()?;
+    if active() != pid {
+        return Err("鼠标已移动，目标已变化，未按下鼠标".into());
+    }
+    verify()?;
+    post_session(pid, &down_ev, 0, None)?;
+    // A posted down needs its matching release even after cancellation.
+    post_session(pid, &up_ev, 0, None)
 }
 unsafe fn scroll_session(
     pid: i32,
@@ -1232,8 +1230,6 @@ unsafe fn scroll_session(
     }
     let wheel = Owned(wheel);
     CGEventSetLocation(wheel.0, at);
-    CGEventSetFlags(wheel.0, 0);
-    CGEventSetIntegerValueField(wheel.0, 42, EVENT_TAG);
     // Chrome may ignore process-directed wheel events until the pointer is
     // inside the window. Move visibly using our tagged synthetic event.
     let pointer = CGEventCreateMouseEvent(NIL, 5, at, 0);
@@ -1241,14 +1237,11 @@ unsafe fn scroll_session(
         return Err("无法生成鼠标移动事件".into());
     }
     let pointer = Owned(pointer);
-    CGEventSetIntegerValueField(pointer.0, 42, EVENT_TAG);
+    require_event_permission()?;
     cancel.mark_dispatched(lease)?;
-    let moved = post_raw(pid, pointer.0, 0, cancel);
-    if moved.is_ok() {
-        post_raw(pid, wheel.0, 0, cancel)
-    } else {
-        moved
-    }
+    post_session(pid, &pointer, 0, Some(at))?;
+    cancel.check()?;
+    post_session(pid, &wheel, 0, Some(at))
 }
 unsafe fn mouse(
     pid: i32,
@@ -1974,8 +1967,13 @@ unsafe fn step(
     task::await_permission(rx, deadline, cancel)?;
     let now = resolved_target(pid)?;
     if !same_element(resolved.ax_window.as_ref(), now.ax_window.as_ref())
-        || resolved.cg != now.cg
-        || geometry.is_some_and(|frame| now.frame != frame)
+        || !same_window_geometry(
+            resolved.cg,
+            geometry.unwrap_or(resolved.frame),
+            now.cg,
+            now.frame,
+            resolved.ax_window.is_some(),
+        )
     {
         return Err("窗口已变化，请重新发起任务".into());
     }
@@ -2085,7 +2083,8 @@ unsafe fn verify_action_receipt(
     let mut receipt = video::ActionReceipt::default();
     let after = resolved_target(pid).ok();
     let window_changed = after.as_ref().is_some_and(|now| {
-        !same_element(before.ax_window.as_ref(), now.ax_window.as_ref()) || before.cg != now.cg
+        !same_element(before.ax_window.as_ref(), now.ax_window.as_ref())
+            || before.cg.id != now.cg.id
     });
     let frame_changed = after.as_ref().is_some_and(|now| before.frame != now.frame);
     receipt.window_changed = window_changed;
@@ -2360,16 +2359,13 @@ impl WindowRead {
         })
     }
     fn matches_window(&self, ax_window: Option<&Owned>, cg: CgWindow, frame: NSRect) -> bool {
-        self.cg == cg
-            && self.frame == frame
+        same_window_geometry(self.cg, self.frame, cg, frame, self.ax_window.is_some())
             && unsafe { same_element(self.ax_window.as_ref(), ax_window) }
     }
     pub(in crate::native) fn same_target(&self, other: &Self) -> bool {
         self.pid == other.pid
             && self.capture == other.capture
-            && self.cg == other.cg
             && self.matches_window(other.ax_window.as_ref(), other.cg, other.frame)
-            && self.ax_window.is_some() == other.ax_window.is_some()
             && self.matches_region(other.web_area.as_ref(), other.region)
     }
     fn matches_region(&self, area: Option<&Owned>, region: NSRect) -> bool {
@@ -2380,6 +2376,9 @@ impl WindowRead {
     }
     pub(in crate::native) fn actual_content_only(&self) -> bool {
         self.actual_content_only
+    }
+    pub(in crate::native) fn snapshot(&self) -> crate::coordinator::ObservationSnapshot {
+        self.snapshot
     }
     pub(in crate::native) fn still_current(
         &self,
@@ -2757,10 +2756,25 @@ pub(in crate::native) fn read_screen(
         (format_screen_text(&data)?, reference, false)
     };
     let now = unsafe { resolved_target(pid)? };
-    if !unsafe { same_element(resolved.ax_window.as_ref(), now.ax_window.as_ref()) }
-        || resolved.cg != now.cg
-        || now.frame != frame
+    let ax_changed = !unsafe { same_element(resolved.ax_window.as_ref(), now.ax_window.as_ref()) };
+    if ax_changed
+        || !same_window_geometry(
+            resolved.cg,
+            frame,
+            now.cg,
+            now.frame,
+            resolved.ax_window.is_some(),
+        )
     {
+        timing.record(
+            "target_changed",
+            serde_json::json!({
+                "ax_window_changed":ax_changed,
+                "cg_id_changed":resolved.cg.id != now.cg.id,
+                "cg_frame_changed":resolved.cg.frame != now.cg.frame,
+                "frame_changed":now.frame != frame,
+            }),
+        );
         return Err("读取时目标窗口变化，请重新观察".into());
     }
     if content_only && let Some(now_window) = now.ax_window.as_ref() {
@@ -3171,13 +3185,13 @@ pub(in crate::native) unsafe fn verify_editor(pid: i32, file: &std::path::Path) 
         {
             println!("TextEdit AXDocument and editor contents match temporary file");
             let token = Cancel::default();
-            let prior = observe::read(pid, &token, true).unwrap();
+            let lease = token.begin_action().unwrap();
             let mut approved = false;
             let result = drive(
                 pid,
                 screen_frame().size,
-                &Cancel::default(),
-                Cancel::default().begin_action().unwrap(),
+                &token,
+                lease,
                 Mode::default(),
                 &mut |n| {
                     if let Notice::Confirm(_, _, tx, _) = n {
@@ -3202,8 +3216,14 @@ pub(in crate::native) unsafe fn verify_editor(pid: i32, file: &std::path::Path) 
                     assert!(after.is_some());
                     assert_eq!(history.len(), 1);
                     assert!(history[0].contains("cmd+a"));
-                    let (view, _) = observe::after(pid, &token, Some(&prior), true, None).unwrap();
-                    assert!(view.matches_text(crate::document::SAMPLE));
+                    let (current_app, current_window) = target(pid).unwrap();
+                    assert!(CFEqual(window.0, current_window.0));
+                    let current_field = attr(current_app.0, "AXFocusedUIElement").unwrap();
+                    assert!(CFEqual(field.0, current_field.0));
+                    assert_eq!(
+                        string_value(current_field.0, "AXValue").as_deref(),
+                        Some(crate::document::SAMPLE)
+                    );
                     assert_eq!(
                         string_value(field.0, "AXSelectedText").as_deref(),
                         Some(crate::document::SAMPLE)
@@ -3217,6 +3237,9 @@ pub(in crate::native) unsafe fn verify_editor(pid: i32, file: &std::path::Path) 
                 },
             )
             .unwrap();
+            token
+                .finish_action(lease, crate::coordinator::ActionOutcome::Succeeded)
+                .unwrap();
             assert!(approved && result.message.contains("选区核验通过"));
             println!(
                 "Two-round agent fixture: confirmed Cmd+A, re-observed and verified selected text in temporary document"
@@ -3233,6 +3256,38 @@ mod tests {
 
     fn frame(x: f64, y: f64, width: f64, height: f64) -> NSRect {
         NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
+    }
+
+    #[test]
+    fn matching_ax_window_still_requires_the_same_window_id_and_geometry() {
+        let bounds = frame(10., 20., 900., 700.);
+        let window = CgWindow {
+            id: 1,
+            frame: bounds,
+        };
+        let compositor_bounds = frame(10., 20., 900., 698.);
+        let changed = CgWindow {
+            id: 1,
+            frame: compositor_bounds,
+        };
+        assert!(same_window_geometry(window, bounds, changed, bounds, true));
+        assert!(!same_window_geometry(
+            window, bounds, changed, bounds, false
+        ));
+        assert!(!same_window_geometry(
+            window,
+            bounds,
+            changed,
+            compositor_bounds,
+            true
+        ));
+        assert!(!same_window_geometry(
+            window,
+            bounds,
+            CgWindow { id: 2, ..changed },
+            bounds,
+            true
+        ));
     }
 
     #[test]

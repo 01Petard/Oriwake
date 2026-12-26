@@ -142,7 +142,7 @@ impl App {
             self.transcript.borrow_mut().parallel_delta(index, delta);
         }
         if self.settings.speak_enabled {
-            self.playback.feed(delta, false);
+            self.feed_reply(delta, false);
         }
     }
 
@@ -188,7 +188,7 @@ impl App {
                 self.last_reply = Some(answer.clone());
                 self.remember_item(Item::Line("WaLi · 对话".into(), answer));
                 if self.settings.speak_enabled {
-                    self.playback.feed("", true);
+                    self.feed_reply("", true);
                 }
             }
             Err(error) => {

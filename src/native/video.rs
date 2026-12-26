@@ -2,7 +2,7 @@
 use super::*;
 mod feedback;
 pub(in crate::native) use feedback::{
-    ActionReceipt, ActionVerification, Reference, WindowPixels, tooltip,
+    ActionReceipt, ActionVerification, PixelSamples, Reference, WindowPixels, tooltip,
 };
 use std::sync::{
     Mutex,

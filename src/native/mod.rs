@@ -26,6 +26,7 @@ mod navigation;
 mod permissions;
 use events::UiSender;
 mod practice;
+mod tracking;
 mod video;
 mod vision_bench;
 mod voice;
@@ -160,6 +161,7 @@ struct App {
     island: island::Island,
     resume_voice: Option<Instant>,
     playback: crate::dialogue::Playback,
+    duplex: crate::realtime::Duplex,
     restart_after_read: bool,
     echo_tail: Option<Instant>,
     final_utterance: bool,
@@ -187,7 +189,7 @@ struct App {
     agent_capture: Option<(crate::task::Cancel, navigation::Reply)>,
     marker: Option<Instant>,
     esc: Option<Instant>,
-    speaker: Obj,
+    reader: voice::Reader,
     query: Option<Instant>,
     agent_steps: usize,
     run_prompt: u64,
@@ -378,10 +380,22 @@ impl App {
     // Barge-in stops the spoken/streamed front-end answer only. The session
     // and any background task keep running, matching the two execution paths.
     unsafe fn interrupt_playback(&mut self) {
+        if self.duplex.active_reply().is_some() {
+            self.duplex.barge_in();
+        }
         self.playback = crate::dialogue::Playback::default();
         self.resume_voice = None;
         self.restart_after_read = false;
-        let _: () = msg_send![self.speaker, stopSpeaking];
+        self.reader.stop();
+    }
+    // The single entry point for spoken replies, keeping the duplex seam in
+    // sync: whenever playback has speakable work (buffered or queued) the
+    // answering side holds an active reply the recognizer can interrupt.
+    unsafe fn feed_reply(&mut self, text: &str, done: bool) {
+        self.playback.feed(text, done);
+        if self.playback.has_pending() || self.resume_voice.is_some() {
+            self.duplex.reply(text);
+        }
     }
     unsafe fn stop(&mut self) {
         self.pause();
@@ -916,6 +930,9 @@ impl App {
             return self.show_access(None);
         }
         if !self.demo.active {
+            if let Some(count) = tracking::requested(goal) {
+                return tracking::start(self, goal, count);
+            }
             match goal.trim_end_matches(['。', '！']) {
                 "开启屏幕感知" | "打开屏幕感知" => {
                     if self.capture.is_requested() {
@@ -1099,7 +1116,7 @@ impl App {
         self.add("WaLi", answer);
         self.last_reply = Some(answer.to_string());
         if self.settings.speak_enabled {
-            self.playback.feed(answer, true)
+            self.feed_reply(answer, true)
         }
         set(self.status, "已回答 · 可以继续追问");
     }
@@ -1181,7 +1198,7 @@ impl App {
                 if self.mic_on {
                     self.attention.open(self.attention_clock.elapsed());
                     self.last_input = Instant::now();
-                    let _: () = msg_send![self.speaker, stopSpeaking];
+                    self.reader.stop();
                     set(self.status, "开启中文听写…");
                     voice::authorize(self.tx.clone(), self.mic)
                 } else {
@@ -1328,7 +1345,7 @@ impl App {
                     self.notice(n)
                 }
                 Event::VerifiedCalculation(id, token, value)
-                    if id == self.session.revision && token.check().is_ok() =>
+                    if id == self.session.revision && token.accepts_verified_result() =>
                 {
                     if let Some(job) = self.job.as_mut() {
                         job.verified_calculation = Some(value);
@@ -1365,7 +1382,7 @@ impl App {
                     self.append(&d);
                     self.transcript.borrow_mut().stream(&d);
                     if self.settings.speak_enabled {
-                        self.playback.feed(&d, false);
+                        self.feed_reply(&d, false);
                     }
                 }
                 Event::Escape => {
@@ -1542,13 +1559,16 @@ impl App {
                         s
                     };
                     // Two parallel paths: live dialogue (listen, recognize,
-                    // speak) never cancels a background task. Real user
-                    // speech stops spoken playback at once (barge-in), while
-                    // only a committed utterance in tick() replaces work.
+                    // speak) never cancels a background task. The committed
+                    // utterance goes through the duplex seam: an active reply
+                    // pauses at once, anything else enters the work queue.
                     if self.conversation.session.busy {
                         self.cancel_conversation();
                     }
-                    if self.resume_voice.is_some() || self.playback.has_pending() {
+                    let utterance = self.duplex.open(&s);
+                    if self.duplex.admit(&utterance, false)
+                        == crate::realtime::Decision::PauseReply
+                    {
                         self.interrupt_playback();
                     }
                     self.last_input = Instant::now();
@@ -1689,6 +1709,17 @@ pub fn run() {
                 let expected = cli.get(3).expect("预期中文指令");
                 return voice::check_command(path, Some(expected));
             }
+            if arg(1) == Some("--vad-check") {
+                return voice::vad::check(cli.get(2).expect("48 kHz mono f32le"), true);
+            }
+            if arg(1) == Some("--vad-silence") {
+                return voice::vad::check(cli.get(2).expect("48 kHz mono f32le"), false);
+            }
+            if arg(1) == Some("--tts-check") {
+                let text = cli.get(2).expect("合成文本");
+                let out = cli.get(3).expect("输出 wav 路径");
+                return voice::tts::check(text, out);
+            }
             if cli.iter().any(|s| s == "--vision-bench") {
                 return vision_bench::bench();
             }
@@ -1708,10 +1739,14 @@ pub fn run() {
                 return a.check_task_presentation();
             }
             if arg(1) == Some("--check-screen-read") {
-                return workflow::check_ui_loop(&mut a, cli.get(2).cloned());
+                return workflow::check_ui_loop(&mut a, cli.get(2).cloned(), false);
+            }
+            if arg(1) == Some("--check-focus-observation") {
+                let fixture = cli.get(2).expect("需要本地测试页面地址");
+                return workflow::check_ui_loop(&mut a, Some(fixture.clone()), true);
             }
             if arg(1) == Some("--check-ui-loop") {
-                return workflow::check_ui_loop(&mut a, None);
+                return workflow::check_ui_loop(&mut a, None, false);
             }
             if arg(1) == Some("--run") {
                 let out = std::path::PathBuf::from(cli.get(2).expect("输出文件路径"));

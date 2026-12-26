@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,9 +12,16 @@ from urllib.parse import parse_qs, urlparse
 
 
 def main():
+    focus_check = sys.argv[1:] == ["--focus"]
+    if sys.argv[1:] and not focus_check:
+        raise SystemExit("Usage: check-screen-read.py [--focus]")
     app = Path(__file__).resolve().parent.parent / "dist/WaLi-Skydive.app/Contents/MacOS/wali-skydive"
     positions = []
     phase = threading.Event()
+    focus_events = []
+    tabs = []
+    tab_seen = threading.Event()
+    requested_focus = 0
     rows = "".join(
         f'<p style="height:96px">WALI FIXTURE ALPHA ROW {index:03}</p>'
         for index in range(1, 100)
@@ -28,10 +36,62 @@ def main():
         'if(await response.text()==="beta"){document.getElementById("live").textContent="WALI LIVE BETA";clearInterval(poll)}},120);'
         '</script></body></html>'
     ).encode("utf-8")
+    focus_fixture = b"""<!doctype html><meta charset="utf-8"><title>WaLi focus fixture</title>
+<button id="first" autofocus>First fixture button</button>
+<button id="second">Second fixture button</button>
+<script>
+let applied = 0;
+const targets = ['first', 'second', 'first'];
+document.addEventListener('keydown', event => {
+    if (event.key === 'Tab') fetch('/tab?step=' + applied);
+});
+async function poll() {
+    const response = await fetch('/focus-request');
+    const step = Number(await response.text());
+    if (step > applied) {
+        const target = document.getElementById(targets[step - 1]);
+        target.focus({preventScroll: true});
+        if (document.activeElement === target) {
+            applied = step;
+            await fetch('/focus-event?step=' + step + '&id=' + target.id);
+        }
+    }
+    setTimeout(poll, 40);
+}
+poll();
+</script>"""
 
     class Fixture(BaseHTTPRequestHandler):
         def do_GET(self):
+            nonlocal requested_focus
             url = urlparse(self.path)
+            if focus_check:
+                params = parse_qs(url.query)
+                if url.path == "/focus":
+                    step = int(params["step"][0])
+                    requested_focus = max(requested_focus, step)
+                    self.send_response(204 if len(focus_events) >= step else 409)
+                    self.end_headers()
+                    return
+                if url.path == "/focus-request":
+                    value = str(requested_focus).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(value)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(value)
+                    return
+                if url.path == "/focus-event":
+                    focus_events.append((int(params["step"][0]), params["id"][0]))
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                if url.path == "/tab":
+                    tabs.append(int(params["step"][0]))
+                    tab_seen.set()
+                    self.send_response(204)
+                    self.end_headers()
+                    return
             if url.path == "/advance":
                 phase.set()
                 self.send_response(204)
@@ -50,11 +110,12 @@ def main():
                 self.send_response(204)
                 self.end_headers()
                 return
+            page = focus_fixture if focus_check else fixture
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(fixture)))
+            self.send_header("Content-Length", str(len(page)))
             self.end_headers()
-            self.wfile.write(fixture)
+            self.wfile.write(page)
 
         def log_message(self, *_args):
             pass
@@ -65,22 +126,39 @@ def main():
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             result = subprocess.run(
-                [str(app), "--check-screen-read", f"http://127.0.0.1:{server.server_port}/"],
+                [
+                    str(app),
+                    "--check-focus-observation" if focus_check else "--check-screen-read",
+                    f"http://127.0.0.1:{server.server_port}/",
+                ],
                 timeout=75,
                 env=dict(os.environ, WALI_PERF_LOG=str(performance)),
                 check=False,
             )
+            if focus_check and result.returncode == 0:
+                tab_seen.wait(2)
         finally:
             server.shutdown()
             server.server_close()
-        print("Fixture scroll positions:", positions)
+        if focus_check:
+            print("Fixture focus changes:", focus_events, "Tab events:", tabs)
+        else:
+            print("Fixture scroll positions:", positions)
         if performance.exists():
+            kinds = (
+                {"desktop_observation", "desktop_tool"} if focus_check else
+                {"screen_read", "window_ocr", "screen_snapshot", "ocr_warmup", "ocr_prefetch"}
+            )
             for line in performance.read_text().splitlines():
                 record = json.loads(line)
-                if record["kind"] in {"screen_read", "window_ocr", "screen_snapshot", "ocr_warmup", "ocr_prefetch"} and record["phase"] != "end":
+                if record["kind"] in kinds and record["phase"] != "end":
                     print(record["kind"], record["phase"], record["elapsed_ms"], "ms", record["metrics"])
         if result.returncode:
             return result.returncode
+        if focus_check:
+            assert focus_events == [(1, "first"), (2, "second"), (3, "first")]
+            assert tabs == [3], "Expected exactly one Tab, from the fresh model observation"
+            return 0
         if not phase.is_set():
             raise AssertionError("The controlled webpage update was not exercised.")
         if len(positions) < 3 or positions[-1] <= positions[0] or positions[0] <= 0:

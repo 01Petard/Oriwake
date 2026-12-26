@@ -1,4 +1,6 @@
 pub(super) mod input;
+pub(super) mod tts;
+pub(super) mod vad;
 mod offline;
 use super::*;
 pub(super) use offline::check_command;
@@ -57,6 +59,7 @@ pub struct Listener {
     heard: bool,
     hint: &'static str,
     onset: Arc<AtomicBool>,
+    gate: Option<vad::Gate>,
 }
 impl Drop for Listener {
     fn drop(&mut self) {
@@ -138,6 +141,9 @@ impl Listener {
         let mut s = self.sink.lock().unwrap();
         s.onset = crate::onset::Onset::default();
         self.onset.store(false, Ordering::Release);
+        if let Some(gate) = &self.gate {
+            gate.reset();
+        }
         match &mut s.destination {
             Destination::Offline(stream) => stream.id = id,
             Destination::Apple(old) => {
@@ -208,9 +214,13 @@ pub unsafe fn listen(tx: UiSender, id: u64, duplex: bool) -> Result<Listener, &'
     let onset = Arc::new(AtomicBool::new(false));
     let signal = onset.clone();
     let detect = processed && !interleaved.as_bool();
+    // The gate only runs with voice processing: with AEC the detector sees
+    // echo-suppressed input, so speech during playback is a real interrupt.
+    let gate = if detect { vad::Gate::start(rate) } else { None };
     let level = Arc::new(input::Meter::default());
     let meter = level.clone();
     let writer = sink.clone();
+    let pusher = gate.clone();
     let tap = RcBlock::new(move |pcm: Obj, _: Obj| {
         let samples = if interleaved.as_bool() {
             &[][..]
@@ -218,6 +228,9 @@ pub unsafe fn listen(tx: UiSender, id: u64, duplex: bool) -> Result<Listener, &'
             channel(&*pcm)
         };
         meter.measure(samples);
+        if let Some(gate) = &pusher {
+            gate.push(samples);
+        }
         if let Ok(mut s) = writer.try_lock() {
             if detect && s.onset.feed(samples, rate) {
                 signal.store(true, Ordering::Release)
@@ -251,6 +264,7 @@ pub unsafe fn listen(tx: UiSender, id: u64, duplex: bool) -> Result<Listener, &'
         heard: false,
         hint: "",
         onset,
+        gate,
     })
 }
 // Rerank only equivalent single-command alternatives. Never turn a question,
@@ -316,6 +330,130 @@ pub(super) fn speech_fragment(s: &str) -> bool {
 // complete spoken request so the recognized command actually executes.
 pub(super) fn draft_timed_out(offline: bool, since_partial_ms: u128) -> bool {
     since_partial_ms > if offline { 1300 } else { 650 }
+}
+// The spoken-reply output path. Neural generation (MeloTTS via sherpa-onnx)
+// runs off-thread and the finished waveform is promoted to an AVAudioPlayer
+// on the main thread; the system synthesizer remains the fallback when the
+// model is missing. `speak` never blocks the main thread.
+use std::{ffi::CString, sync::mpsc, sync::OnceLock};
+pub(super) struct Reader {
+    speaker: Obj,
+    engine: OnceLock<Option<Arc<tts::Engine>>>,
+    player: Option<Retained<AnyObject>>,
+    chunks: Option<mpsc::Receiver<Vec<u8>>>,
+    cancel: Arc<AtomicBool>,
+}
+impl Reader {
+    pub unsafe fn new(speaker: Obj) -> Self {
+        Self {
+            speaker,
+            engine: OnceLock::new(),
+            player: None,
+            chunks: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+    // Returns true while a reply is being synthesized or played. Finished
+    // generations are promoted to the player here.
+    pub unsafe fn busy(&mut self) -> bool {
+        if let Some(rx) = &self.chunks {
+            match rx.try_recv() {
+                Ok(data) => {
+                    self.chunks = None;
+                    let bytes: Obj = msg_send![class!(NSData),
+                        dataWithBytes: data.as_ptr(), length: data.len()];
+                    let alloc: Allocated<AnyObject> = msg_send![class!(AVAudioPlayer), alloc];
+                    let player: Option<Retained<AnyObject>> = msg_send![alloc,
+                        initWithData: &*bytes, error: std::ptr::null_mut::<Obj>()];
+                    if let Some(player) = player {
+                        let ok: Bool = msg_send![&player, play];
+                        if ok.as_bool() {
+                            self.player = Some(player);
+                            return true;
+                        }
+                        return false;
+                    }
+                    return false;
+                }
+                Err(mpsc::TryRecvError::Empty) => return true,
+                Err(mpsc::TryRecvError::Disconnected) => self.chunks = None,
+            }
+        }
+        if let Some(player) = &self.player {
+            let playing: Bool = msg_send![player, isPlaying];
+            if playing.as_bool() {
+                return true;
+            }
+            self.player = None;
+        }
+        let speaking: Bool = msg_send![self.speaker, isSpeaking];
+        speaking.as_bool()
+    }
+    // Start rendering `part`. Returns false only when nothing can speak it.
+    pub unsafe fn speak(&mut self, part: &str) -> bool {
+        self.cancel.store(false, Ordering::Release);
+        self.player = None;
+        let engine = self.engine.get_or_init(|| {
+            let opened = tts::Engine::open().map(Arc::new);
+            eprintln!(
+                "TTS: {}",
+                if opened.is_some() {
+                    "neural (MeloTTS zh-en)"
+                } else {
+                    "system voice"
+                }
+            );
+            opened
+        });
+        let Some(engine) = engine else {
+            let ok: Bool = msg_send![self.speaker, startSpeakingString:&*ns(part)];
+            return ok.as_bool();
+        };
+        let Ok(text) = CString::new(part) else {
+            return false;
+        };
+        let text = text.to_str().expect("CString 来自 &str").to_owned();
+        let (tx, rx) = mpsc::channel();
+        let cancel = self.cancel.clone();
+        let engine = engine.clone();
+        let spawned = std::thread::Builder::new()
+            .name("wali-tts".into())
+            .spawn(move || {
+                let rate = engine.sample_rate();
+                let mut buf: Vec<f32> = Vec::new();
+                let mut aborted = false;
+                engine.speak(&text, tts::RATE, |pcm| {
+                    if cancel.load(Ordering::Relaxed) {
+                        aborted = true;
+                        return false;
+                    }
+                    buf.extend_from_slice(pcm);
+                    true
+                });
+                if !aborted && !buf.is_empty() {
+                    let _ = tx.send(tts::wav(&buf, rate));
+                }
+            });
+        if spawned.is_err() {
+            return false;
+        }
+        self.chunks = Some(rx);
+        true
+    }
+    pub unsafe fn stop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.chunks = None;
+        if let Some(player) = &self.player {
+            let _: () = msg_send![player, stop];
+        }
+        self.player = None;
+        let _: () = msg_send![self.speaker, stopSpeaking];
+    }
+}
+impl Drop for Reader {
+    fn drop(&mut self) {
+        unsafe { self.stop() };
+    }
 }
 impl App {
     pub(super) unsafe fn input_tick(&mut self) {
@@ -577,18 +715,19 @@ impl App {
             authorize(self.tx.clone(), self.mic);
         }
     }
+
     pub(super) unsafe fn playback_tick(&mut self) {
         // An energy spike is not evidence of addressing the assistant. Only
         // accepted speech, the interruption button or shortcut stops playback.
         if let Some(voice) = &self.voice {
             voice.onset.store(false, Ordering::Release);
         }
+        self.reader.busy();
         if let Some(start) = self.resume_voice {
             if start.elapsed().as_millis() < 180 {
                 return;
             }
-            let speaking: Bool = msg_send![self.speaker, isSpeaking];
-            if speaking.as_bool() {
+            if self.reader.busy() {
                 return;
             }
             self.resume_voice = None;
@@ -607,6 +746,18 @@ impl App {
         }
         if let Some(part) = self.playback.next() {
             let live = self.voice.as_ref().is_some_and(|l| l.processed);
+            let interjected = self
+                .voice
+                .as_ref()
+                .is_some_and(|l| l.gate.as_ref().is_some_and(|g| g.speaking()));
+            if live && interjected {
+                // Voice processing removed our own reply from the mic input,
+                // so the detector only fires on an actual interjection.
+                // Stop this spoken reply at once and keep listening.
+                self.interrupt_playback();
+                set(self.status, "已听到插话 · 停止朗读");
+                return;
+            }
             if self.mic_on && !live && self.voice.is_some() {
                 if self.utterance.is_some() {
                     // Never drop the microphone mid-utterance to read aloud:
@@ -619,10 +770,10 @@ impl App {
                 self.restart_after_read = true;
                 self.voice = None;
             }
-            let ok: Bool = msg_send![self.speaker,startSpeakingString:&*ns(&part)];
+            let ok = self.reader.speak(&part);
             self.resume_voice = Some(Instant::now());
-            if !ok.as_bool() {
-                return set(self.status, "系统朗读不可用");
+            if !ok {
+                return set(self.status, "朗读不可用");
             }
             if self.mic_on {
                 set(
@@ -634,14 +785,22 @@ impl App {
                     },
                 );
             }
-        } else if !self.session.busy
-            && !self.conversation.session.busy
-            && self.mic_on
-            && self.voice.is_none()
-            && self.restart_after_read
-        {
-            self.restart_after_read = false;
-            self.resume_mic();
+        } else {
+            // The queue is drained: if the last sentence has finished reading
+            // (resume_voice cleared in the branch above) the answering side
+            // is done with this reply.
+            if self.duplex.active_reply().is_some() && self.resume_voice.is_none() {
+                self.duplex.reply_done();
+            }
+            if !self.session.busy
+                && !self.conversation.session.busy
+                && self.mic_on
+                && self.voice.is_none()
+                && self.restart_after_read
+            {
+                self.restart_after_read = false;
+                self.resume_mic();
+            }
         }
     }
 }

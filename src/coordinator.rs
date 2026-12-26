@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
@@ -92,6 +93,76 @@ impl ObservationSnapshot {
             && self.task.is_valid()
             && self.intent.is_valid()
             && self.revision != 0
+    }
+}
+
+pub(crate) const STALE_OBSERVATION: &str =
+    "[STALE_OBSERVATION] 窗口或焦点观察已失效，本步未提交。请重新观察后再决定动作";
+
+#[derive(Clone, Copy)]
+pub(crate) struct ObservationChange {
+    pub reason: &'static str,
+    pub at: Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct ObservationChanges(Mutex<(u64, Option<ObservationChange>)>);
+
+impl ObservationChanges {
+    fn current(&self) -> MutexGuard<'_, (u64, Option<ObservationChange>)> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub fn invalidate(&self, reason: &'static str) {
+        let mut current = self.current();
+        current.0 += 1;
+        current.1 = Some(ObservationChange {
+            reason,
+            at: Instant::now(),
+        });
+    }
+
+    pub fn permit(
+        self: &Arc<Self>,
+        snapshot: ObservationSnapshot,
+        sampled_at: Instant,
+    ) -> ObservationPermit {
+        let current = self.current();
+        // A new model request can reuse a snapshot only if it predates no
+        // invalidation. Never re-arm the same snapshot after a focus round trip.
+        let generation = if current.1.is_some_and(|change| change.at >= sampled_at) {
+            current.0 - 1
+        } else {
+            current.0
+        };
+        ObservationPermit {
+            snapshot,
+            changes: self.clone(),
+            generation,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ObservationPermit {
+    pub snapshot: ObservationSnapshot,
+    changes: Arc<ObservationChanges>,
+    generation: u64,
+}
+
+impl ObservationPermit {
+    pub fn invalidated_by(&self) -> Option<ObservationChange> {
+        let current = self.changes.current();
+        (current.0 != self.generation)
+            .then_some(current.1)
+            .flatten()
+    }
+
+    fn check(&self, snapshot: Option<ObservationSnapshot>) -> Result<(), String> {
+        if snapshot != Some(self.snapshot) || self.invalidated_by().is_some() {
+            return Err(STALE_OBSERVATION.into());
+        }
+        Ok(())
     }
 }
 
@@ -231,6 +302,7 @@ struct GateState {
     unknown: bool,
     snapshot: Option<ObservationSnapshot>,
     current: Option<ActiveAction>,
+    observation_permit: Option<ObservationPermit>,
     // Every issued-but-not-terminal action ticket. Entries for unsubmitted
     // actions survive stop/revise so a native boundary that was already in
     // flight can still report the irreversible dispatch fact before returning.
@@ -238,9 +310,9 @@ struct GateState {
     last_action: Option<ActionId>,
     last_receipt: Option<ActionReceipt>,
     last_dispatched: bool,
-    // Monotonic count of irreversible native submissions. Callers compare a
-    // checkpoint taken before a tool call with the sequence after it, so one
-    // read-only call can never inherit an earlier action's dispatch report.
+    // Monotonic count of native dispatch boundaries. A compound action keeps
+    // one ticket and receipt but may cross multiple boundaries. Per-step
+    // checkpoints distinguish each boundary from the preceding one.
     dispatch_seq: u64,
 }
 
@@ -258,6 +330,7 @@ impl GateState {
             unknown: false,
             snapshot: None,
             current: None,
+            observation_permit: None,
             pending: HashMap::new(),
             last_action: None,
             last_receipt: None,
@@ -303,6 +376,7 @@ impl GateState {
         // The observation that authorized an unresolved native boundary is no
         // longer safe to reuse, whether or not that boundary was committed.
         self.snapshot = None;
+        self.observation_permit = None;
         let Some(active) = self.current.as_mut() else {
             return;
         };
@@ -575,6 +649,11 @@ impl CommitGate {
         Self::lifecycle_scope_error(&state, Some(expected_revision)).map_or(Ok(()), Err)
     }
 
+    pub(crate) fn accepts_verified_result(&self, expected_revision: u64) -> bool {
+        let state = self.lock();
+        !state.stopped && state.revision == expected_revision
+    }
+
     pub fn check_scoped_open(&self, expected_revision: Option<u64>) -> Result<(), String> {
         let state = self.lock();
         Self::write_scope_error(&state, expected_revision).map_or(Ok(()), Err)
@@ -597,16 +676,28 @@ impl CommitGate {
         expected_revision: Option<u64>,
         confirm: impl FnOnce() -> Result<(), String>,
     ) -> Result<ActionLease, String> {
+        self.acquire_scoped_observation_with(expected_revision, None, confirm)
+    }
+
+    pub(crate) fn acquire_scoped_observation_with(
+        &self,
+        expected_revision: Option<u64>,
+        observation: Option<ObservationPermit>,
+        confirm: impl FnOnce() -> Result<(), String>,
+    ) -> Result<ActionLease, String> {
         let mut state = self.lock();
         if let Some(error) = Self::write_scope_error(&state, expected_revision) {
             return Err(error);
         }
         if let Some(active) = state.current {
-            if !state.identity_matches(active.ticket) {
+            if observation.is_some() || !state.identity_matches(active.ticket) {
                 return Err("动作已失效".into());
             }
             confirm()?;
             return Ok(ActionLease::Borrowed(active.ticket));
+        }
+        if let Some(permit) = observation.as_ref() {
+            permit.check(state.snapshot)?;
         }
         confirm()?;
         let ticket = ActionTicket::new(
@@ -621,6 +712,7 @@ impl CommitGate {
             ticket,
             dispatched: false,
         });
+        state.observation_permit = observation;
         Ok(ActionLease::Owned(ticket))
     }
 
@@ -669,21 +761,22 @@ impl CommitGate {
         let was_current = state
             .current
             .is_some_and(|active| active.ticket.action == ticket.action);
+        if state
+            .current
+            .is_some_and(|active| active.ticket == ticket && !active.dispatched)
+            && let Some(permit) = state.observation_permit.as_ref()
+        {
+            permit.check(state.snapshot)?;
+        }
         // Crossing the native boundary is irreversible evidence. Never lose it
         // merely because cancellation or an intent update raced the write.
         let lifecycle_changed = state.stopped || state.finished || !state.identity_matches(ticket);
         let already_unknown = state.unknown;
         if was_current {
-            let mut newly_dispatched = false;
             if let Some(active) = state.current.as_mut() {
-                if !active.dispatched {
-                    active.dispatched = true;
-                    newly_dispatched = true;
-                }
+                active.dispatched = true;
             }
-            if newly_dispatched {
-                state.dispatch_seq = state.dispatch_seq.saturating_add(1);
-            }
+            state.dispatch_seq = state.dispatch_seq.saturating_add(1);
         }
         state.last_dispatched = true;
         // One committed write invalidates the observation it was based on as
@@ -694,6 +787,7 @@ impl CommitGate {
             state.unknown = true;
             if was_current {
                 state.current = None;
+                state.observation_permit = None;
             }
             state.pending.remove(&ticket.action);
             let receipt = ActionReceipt::unknown(ticket);
@@ -735,6 +829,16 @@ impl CommitGate {
         outcome: ActionOutcome,
         confirm: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
+        self.complete_with_observation(lease, outcome, None, confirm)
+    }
+
+    pub(crate) fn complete_with_observation(
+        &self,
+        lease: ActionLease,
+        outcome: ActionOutcome,
+        verified: Option<ObservationSnapshot>,
+        confirm: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         let ActionLease::Owned(ticket) = lease else {
             return Err("共享动作只能由发起者提交回执".into());
         };
@@ -763,9 +867,19 @@ impl CommitGate {
         // ticket, so a failed CAS never leaves a terminal receipt with a
         // stuck IN_FLIGHT plan step.
         confirm()?;
-        state.snapshot = None;
+        // A tool may explicitly hand off an observation verified after the
+        // last dispatch. Never preserve its original authorization snapshot
+        // or an observation from a failed or uncertain action.
+        state.snapshot = verified.filter(|snapshot| {
+            active.dispatched
+                && outcome == ActionOutcome::Succeeded
+                && Some(*snapshot) != ticket.snapshot
+                && state.snapshot == Some(*snapshot)
+                && state.snapshot_identity_matches(*snapshot)
+        });
         state.pending.remove(&active.ticket.action);
         state.current = None;
+        state.observation_permit = None;
         state.last_action = Some(active.ticket.action);
         state.last_dispatched = active.dispatched;
         if outcome == ActionOutcome::Unknown {
@@ -814,6 +928,7 @@ impl CommitGate {
         state.snapshot = None;
         state.pending.remove(&active.ticket.action);
         state.current = None;
+        state.observation_permit = None;
         state.last_action = Some(ticket.action);
         state.last_dispatched = false;
         state.last_receipt = Some(ActionReceipt::terminal(ticket, false));
@@ -900,6 +1015,7 @@ impl CommitGate {
         };
         state.pending.remove(&active.ticket.action);
         state.current = None;
+        state.observation_permit = None;
         state.last_action = Some(active.ticket.action);
         state.last_dispatched = active.dispatched;
         state.last_receipt = Some(ActionReceipt {
@@ -1031,6 +1147,95 @@ mod tests {
         assert!(!gate.snapshot_is_current(snapshot).unwrap());
         let next = gate.acquire_with(|| Ok(())).unwrap();
         assert_eq!(next.ticket().snapshot, None);
+    }
+
+    #[test]
+    fn only_successful_dispatch_can_handoff_the_verified_observation() {
+        for (dispatched, outcome, keeps_verified) in [
+            (true, ActionOutcome::Succeeded, true),
+            (false, ActionOutcome::Succeeded, false),
+            (true, ActionOutcome::Unknown, false),
+        ] {
+            let gate = CommitGate::default();
+            let observe = || {
+                ObservationSnapshot::new(
+                    gate.session_id(),
+                    gate.task_id(),
+                    gate.intent_id(),
+                    gate.revision(),
+                )
+            };
+            let before = observe();
+            gate.record_snapshot(before).unwrap();
+            let lease = acquire(&gate);
+            if dispatched {
+                gate.mark_dispatched(lease).unwrap();
+            }
+            let verified = observe();
+            gate.record_snapshot(verified).unwrap();
+            gate.complete_with_observation(lease, outcome, Some(verified), || Ok(()))
+                .unwrap();
+            assert!(!gate.snapshot_is_current(before).unwrap());
+            assert_eq!(gate.snapshot_is_current(verified).unwrap(), keeps_verified);
+        }
+    }
+
+    #[test]
+    fn replayed_desktop_changes_close_old_observation_before_reservation_and_dispatch() {
+        for reason in ["focus_changed", "window_changed", "application_changed"] {
+            let gate = CommitGate::default();
+            let snapshot = ObservationSnapshot::new(
+                gate.session_id(),
+                gate.task_id(),
+                gate.intent_id(),
+                gate.revision(),
+            );
+            gate.record_snapshot(snapshot).unwrap();
+            let changes = Arc::<ObservationChanges>::default();
+            let sampled_at = Instant::now();
+            let permit = changes.permit(snapshot, sampled_at);
+            let lease = gate
+                .acquire_scoped_observation_with(None, Some(permit.clone()), || Ok(()))
+                .unwrap();
+            let checkpoint = gate.dispatch_checkpoint();
+
+            // Replay leaving the target and returning to it. The same AX
+            // identity at the end does not reset the observation generation.
+            changes.invalidate(reason);
+            changes.invalidate(reason);
+            assert_eq!(gate.mark_dispatched(lease).unwrap_err(), STALE_OBSERVATION);
+            assert!(!gate.dispatched_since(checkpoint));
+            gate.release_unsubmitted(lease).unwrap();
+            gate.record_snapshot(snapshot).unwrap();
+            assert_eq!(
+                gate.acquire_scoped_observation_with(
+                    None,
+                    Some(changes.permit(snapshot, sampled_at)),
+                    || Ok(()),
+                )
+                .unwrap_err(),
+                STALE_OBSERVATION,
+            );
+
+            let fresh = ObservationSnapshot::new(
+                gate.session_id(),
+                gate.task_id(),
+                gate.intent_id(),
+                gate.revision(),
+            );
+            gate.record_snapshot(fresh).unwrap();
+            let lease = gate
+                .acquire_scoped_observation_with(
+                    None,
+                    Some(changes.permit(fresh, Instant::now())),
+                    || Ok(()),
+                )
+                .unwrap();
+            gate.mark_dispatched(lease).unwrap();
+            changes.invalidate(reason);
+            gate.complete(lease, ActionOutcome::Succeeded).unwrap();
+            assert_eq!(gate.dispatch_checkpoint(), checkpoint + 1);
+        }
     }
 
     #[test]

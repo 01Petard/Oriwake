@@ -12,6 +12,7 @@ mod model;
 mod native;
 mod navigation;
 mod onset;
+mod realtime;
 mod performance;
 mod research;
 mod scene;

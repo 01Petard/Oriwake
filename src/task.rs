@@ -807,6 +807,18 @@ impl Cancel {
             self.gate().check_lifecycle()
         }
     }
+    // A worker can finish the intent before the main thread drains its
+    // verified result. Completion closes execution, but the result still
+    // belongs to the same intent.
+    pub(crate) fn accepts_verified_result(&self) -> bool {
+        !self.local_cancelled()
+            && self
+                .scope_revision()
+                .is_some_and(|revision| self.gate().accepts_verified_result(revision))
+    }
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.gate().is_stopped()
+    }
     // Read-only observation stays open after UNKNOWN. Starting any new write
     // must use this stricter check and is rejected until a fresh task/session.
     pub fn check_write(&self) -> Result<(), String> {
@@ -862,6 +874,15 @@ impl Cancel {
     pub fn begin_action(&self) -> Result<ActionLease, String> {
         self.gate()
             .acquire_scoped_with(self.scope_revision(), || self.ensure_local_open())
+    }
+    pub(crate) fn begin_observed_action(
+        &self,
+        permit: crate::coordinator::ObservationPermit,
+    ) -> Result<ActionLease, String> {
+        self.gate()
+            .acquire_scoped_observation_with(self.scope_revision(), Some(permit), || {
+                self.ensure_local_open()
+            })
     }
     fn change(&self, from: usize, to: usize) -> Result<Option<ActionLease>, String> {
         let transition = || {
@@ -1192,6 +1213,7 @@ impl ActionGuard {
         &mut self,
         outcome: ActionOutcome,
         preserve_existing_terminal: bool,
+        observation: Option<crate::coordinator::ObservationSnapshot>,
     ) -> Result<(), String> {
         let lease = self.lease.ok_or_else(|| "动作票据已提交".to_owned())?;
         if self
@@ -1208,7 +1230,11 @@ impl ActionGuard {
             };
         }
         let result = match outcome {
-            ActionOutcome::Succeeded => self.cancel.finish_action(lease, outcome),
+            ActionOutcome::Succeeded => {
+                self.cancel
+                    .gate()
+                    .complete_with_observation(lease, outcome, observation, || Ok(()))
+            }
             ActionOutcome::Failed => {
                 let permit = match self.cancel.lease_is_current(lease) {
                     Ok(permit) => permit,
@@ -1273,7 +1299,7 @@ impl ActionGuard {
     }
 
     fn settle(&mut self, outcome: ActionOutcome) -> Result<(), String> {
-        self.settle_inner(outcome, false)
+        self.settle_inner(outcome, false, None)
     }
 
     pub fn succeed(&mut self) -> Result<(), String> {
@@ -1296,8 +1322,12 @@ impl ActionGuard {
     // correction or an unresolved native dispatch may already have produced
     // the one allowed terminal receipt; that receipt is authoritative and
     // must be preserved instead of overwritten by the workflow's summary.
-    pub fn finish_preserving_terminal(&mut self, outcome: ActionOutcome) -> Result<(), String> {
-        self.settle_inner(outcome, true)
+    pub fn finish_preserving_terminal(
+        &mut self,
+        outcome: ActionOutcome,
+        observation: Option<crate::coordinator::ObservationSnapshot>,
+    ) -> Result<(), String> {
+        self.settle_inner(outcome, true, observation)
     }
 }
 
@@ -2275,6 +2305,23 @@ mod tests {
         assert!(c.interrupt(&p).unwrap().is_some());
         assert!(c.change(0, IN_FLIGHT).is_err());
         assert!(c.interrupt(&p).is_err());
+    }
+
+    #[test]
+    fn verified_result_survives_finish_but_not_stop_or_correction() {
+        let task = Cancel::default();
+        let old = task.scoped();
+        assert!(task.revise());
+        assert!(!old.accepts_verified_result());
+
+        let current = task.scoped();
+        assert!(current.accepts_verified_result());
+        assert!(current.try_finish());
+        assert!(current.check().is_err());
+        assert!(current.accepts_verified_result());
+
+        task.stop();
+        assert!(!current.accepts_verified_result());
     }
 
     #[test]

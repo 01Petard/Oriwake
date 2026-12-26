@@ -287,6 +287,7 @@ pub unsafe fn build() -> App {
     let _: () = msg_send![layer,setCornerRadius:6f64];
     let speaker: Retained<AnyObject> = msg_send![class!(NSSpeechSynthesizer), new];
     let speaker = Retained::into_raw(speaker);
+    let reader = unsafe { voice::Reader::new(speaker) };
     let (tx, rx) = UiSender::channel();
     let lab = group(chat, rect(18., 328., 500., 73.));
     card(lab, rect(0., 0., 500., 73.), wash(), 14., false);
@@ -315,6 +316,7 @@ pub unsafe fn build() -> App {
         island,
         resume_voice: None,
         playback: crate::dialogue::Playback::default(),
+        duplex: crate::realtime::Duplex::default(),
         restart_after_read: false,
         echo_tail: None,
         final_utterance: false,
@@ -362,7 +364,7 @@ pub unsafe fn build() -> App {
         agent_capture: None,
         marker: None,
         esc: None,
-        speaker,
+        reader,
         query: None,
         agent_steps: 0,
         run_prompt: 0,

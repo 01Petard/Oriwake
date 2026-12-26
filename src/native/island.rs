@@ -989,6 +989,7 @@ impl App {
         self.refresh_surface();
         export(self.island.chat, &format!("{dir}/running.png"));
         self.job = None;
+        self.duplex.set_task(false);
         self.add("WaLi", "已在默认浏览器打开搜索「小傅哥」的结果页面。");
         self.transcript
             .borrow_mut()
