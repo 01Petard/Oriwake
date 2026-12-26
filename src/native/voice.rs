@@ -472,6 +472,7 @@ impl App {
             return;
         }
         if !v.ready
+            || self.attention.awaiting_invocation()
             || self.session.busy
             || self.conversation.session.busy
             || self.job.is_some()
@@ -711,7 +712,7 @@ impl App {
         self.final_utterance = false;
         if let Some(v) = &mut self.voice {
             v.renew(self.tx.clone(), self.mic)
-        } else {
+        } else if !self.headless {
             authorize(self.tx.clone(), self.mic);
         }
     }
@@ -732,7 +733,7 @@ impl App {
             }
             self.resume_voice = None;
             if self.mic_on {
-                self.attention.open(self.attention_clock.elapsed());
+                self.attention.refresh(self.attention_clock.elapsed());
                 self.last_input = Instant::now();
             }
             self.echo_tail = Some(Instant::now());
@@ -741,19 +742,28 @@ impl App {
                 && !self.conversation.session.busy
                 && self.job.is_none()
             {
-                set(self.status, "正在听 · 可以继续提问")
+                set(
+                    self.status,
+                    if self.attention.awaiting_invocation() {
+                        "正在听 · 请以「瓦力」开头继续"
+                    } else {
+                        "正在听 · 可以继续提问"
+                    },
+                )
             }
         }
         if let Some(part) = self.playback.next() {
             let live = self.voice.as_ref().is_some_and(|l| l.processed);
-            let interjected = self
-                .voice
-                .as_ref()
-                .is_some_and(|l| l.gate.as_ref().is_some_and(|g| g.speaking()));
+            let requires_invocation = self.job.is_some()
+                || self.suspended.is_some()
+                || self.attention.awaiting_invocation();
+            let interjected = !requires_invocation
+                && self
+                    .voice
+                    .as_ref()
+                    .is_some_and(|l| l.gate.as_ref().is_some_and(|g| g.speaking()));
             if live && interjected {
-                // Voice processing removed our own reply from the mic input,
-                // so the detector only fires on an actual interjection.
-                // Stop this spoken reply at once and keep listening.
+                // Open chat allows speech detection to interrupt playback.
                 self.interrupt_playback();
                 set(self.status, "已听到插话 · 停止朗读");
                 return;
@@ -778,7 +788,9 @@ impl App {
             if self.mic_on {
                 set(
                     self.status,
-                    if live {
+                    if live && requires_invocation {
+                        "边听边读 · 请以「瓦力」开头，或按 Cmd+D 打断"
+                    } else if live {
                         "边听边读 · 可直接插话或按 Cmd+D 打断"
                     } else {
                         "朗读中 · 语音打断受限，按 Cmd+D"

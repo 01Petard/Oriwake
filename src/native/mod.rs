@@ -93,6 +93,7 @@ enum Event {
     ScopedNotice(u64, crate::task::Cancel, crate::task::Notice),
     VerifiedCalculation(u64, crate::task::Cancel, String),
     Completed(u64, Result<String, String>),
+    AgentCompleted(u64, Result<crate::harness::TaskAnswer, String>),
     Delta(u64, String),
     AgentLog(u64, String, String),
     AgentCapture(u64, crate::task::Cancel, navigation::Reply),
@@ -466,9 +467,15 @@ impl App {
         if self.voice.is_none() {
             self.resume_mic();
         }
-        self.attention.open(self.attention_clock.elapsed());
         self.last_input = Instant::now();
-        set(self.status, "已停止任务 · 可以继续说");
+        set(
+            self.status,
+            if self.attention.awaiting_invocation() {
+                "已停止任务 · 请以「瓦力」开头继续"
+            } else {
+                "已停止任务 · 可以继续说"
+            },
+        );
     }
     // Classify an utterance against what is running and route it: noise is
     // dropped, follow-ups queue behind the active task, corrections replace it.
@@ -687,11 +694,13 @@ impl App {
                 }
                 self.start_conversation(&trimmed);
             }
-            Act::Chat(_)
-                if self
-                    .job
-                    .as_ref()
-                    .is_some_and(|job| job.supplement(&trimmed)) =>
+            ref act
+                if (matches!(act, Act::Chat(_))
+                    || matches!(act, Act::Task(core) if intent::task_delivery_follow_up(core)))
+                    && self
+                        .job
+                        .as_ref()
+                        .is_some_and(|job| job.supplement(&trimmed)) =>
             {
                 if !from_queue {
                     self.add("你", &trimmed);
@@ -1030,12 +1039,8 @@ impl App {
             .borrow_mut()
             .finish_answer(&model, prompt, completion, secs);
         self.remember_item(Item::Usage(model, prompt, completion, secs));
-        // The assistant just answered, so the next utterance continues the
-        // same dialogue and is addressed to WaLi. A 30s task otherwise leaves
-        // the 20s addressing window expired, and every follow-up is then
-        // silently swallowed and reported as "未听清 · 请再说一次".
         if self.mic_on {
-            self.attention.open(self.attention_clock.elapsed());
+            self.attention.refresh(self.attention_clock.elapsed());
             self.last_input = Instant::now();
         }
     }
@@ -1113,7 +1118,10 @@ impl App {
         self.remember_item(Item::Usage(model, 0, 0, secs));
     }
     unsafe fn show_answer(&mut self, answer: &str) {
-        self.add("WaLi", answer);
+        self.show_labeled_answer("WaLi", answer);
+    }
+    unsafe fn show_labeled_answer(&mut self, label: &str, answer: &str) {
+        self.add(label, answer);
         self.last_reply = Some(answer.to_string());
         if self.settings.speak_enabled {
             self.feed_reply(answer, true)
@@ -1366,6 +1374,7 @@ impl App {
                     self.run_completion = completion;
                 }
                 Event::Completed(id, r) if id == self.session.revision => self.complete(r),
+                Event::AgentCompleted(id, r) if id == self.session.revision => self.complete_agent(r),
                 Event::Delta(id, d) if self.session.busy && id == self.session.revision => {
                     if !self.streaming {
                         self.fragment("WaLi\n", true);
@@ -1461,6 +1470,21 @@ impl App {
                 }
                 Event::Speech(id, options, done) if id == self.mic && !self.final_utterance => {
                     let s = self.resolve_speech(&options);
+                    let desktop_task =
+                        self.mic_on && (self.job.is_some() || self.suspended.is_some());
+                    if desktop_task && !done {
+                        continue;
+                    }
+                    if self.mic_on
+                        && !desktop_task
+                        && self.attention.awaiting_invocation()
+                        && crate::attention::invocation(&s).is_none()
+                    {
+                        if done {
+                            self.resume_mic();
+                        }
+                        continue;
+                    }
                     if s.trim().is_empty() {
                         if done {
                             if self.utterance.is_some() {
@@ -1514,43 +1538,48 @@ impl App {
                         {
                             continue;
                         }
-                        if self.job.is_some() || self.session.busy || self.conversation.session.busy
-                        {
-                            self.attention.open(self.attention_clock.elapsed());
-                        }
                         if done && self.voice.as_ref().is_some_and(|v| v.processed) {
                             self.attention.end_utterance();
                         }
-                        match self.attention.hear(
-                            &s,
-                            self.attention_clock.elapsed(),
-                            (self.resume_voice.is_some() || self.playback.has_pending())
-                                && !(done && self.voice.as_ref().is_some_and(|v| v.processed)),
-                            done,
-                        ) {
+                        let speech = if desktop_task {
+                            crate::attention::hear_during_task(&s, done)
+                        } else {
+                            self.attention.hear(
+                                &s,
+                                self.attention_clock.elapsed(),
+                                (self.resume_voice.is_some() || self.playback.has_pending())
+                                    && !(done && self.voice.as_ref().is_some_and(|v| v.processed)),
+                                done,
+                            )
+                        };
+                        match speech {
                             crate::attention::Speech::Ignore => {
                                 if done {
                                     self.resume_mic();
-                                    // A swallowed utterance must not surface
-                                    // as "未听清": with the mic on and nothing
-                                    // being read, the gate expired — say so.
-                                    if self.mic_on
-                                        && self.resume_voice.is_none()
-                                        && !self.playback.has_pending()
-                                    {
-                                        set(self.status, "请说「瓦力」唤醒，或点麦克风重新开始");
-                                    }
                                 }
                                 continue;
                             }
-                            crate::attention::Speech::Wake | crate::attention::Speech::Silence => {
+                            command @ (crate::attention::Speech::Wake
+                            | crate::attention::Speech::Silence) => {
                                 self.last_input = Instant::now();
                                 self.cancel_conversation();
                                 self.interrupt_playback();
                                 if done {
                                     self.resume_mic();
                                 }
-                                set(self.status, "已停止朗读 · 任务状态保持，可以继续说");
+                                set(
+                                    self.status,
+                                    if desktop_task {
+                                        match command {
+                                            crate::attention::Speech::Wake => {
+                                                "请连同指令一起说，例如「瓦力，整理成 Excel」"
+                                            }
+                                            _ => "已停止朗读 · 当前任务继续执行",
+                                        }
+                                    } else {
+                                        "正在听 · 可以继续说"
+                                    },
+                                );
                                 continue;
                             }
                             crate::attention::Speech::Text(text) => text,
@@ -1566,8 +1595,7 @@ impl App {
                         self.cancel_conversation();
                     }
                     let utterance = self.duplex.open(&s);
-                    if self.duplex.admit(&utterance, false)
-                        == crate::realtime::Decision::PauseReply
+                    if self.duplex.admit(&utterance, false) == crate::realtime::Decision::PauseReply
                     {
                         self.interrupt_playback();
                     }
@@ -1691,6 +1719,11 @@ pub fn run() {
         objc2::rc::autoreleasepool(|_| {
             let cli = launch_args();
             let arg = |i: usize| cli.get(i).map(String::as_str);
+            if arg(1) == Some("--check-presentation") {
+                let root = navigation::test_dir();
+                std::fs::create_dir(&root).expect("无法创建演示文稿验证目录");
+                return crate::presentation::check(&root).expect("演示文稿写入核验失败");
+            }
             if arg(1) == Some("--ax-dump") {
                 let pid: i32 = cli.get(2).expect("pid").parse().expect("pid");
                 let limit: usize = cli.get(3).and_then(|s| s.parse().ok()).unwrap_or(3000);
@@ -1738,7 +1771,7 @@ pub fn run() {
             if arg(1) == Some("--check-task-presentation") {
                 return a.check_task_presentation();
             }
-            if arg(1) == Some("--check-screen-read") {
+            if matches!(arg(1), Some("--check-screen-read" | "--check-browser-excel")) {
                 return workflow::check_ui_loop(&mut a, cli.get(2).cloned(), false);
             }
             if arg(1) == Some("--check-focus-observation") {
@@ -1759,6 +1792,7 @@ pub fn run() {
             }
             if let Some(
                 kind @ ("--check-open-excel"
+                | "--check-open-powerpoint"
                 | "--check-open-waliapi"
                 | "--check-open-chrome"
                 | "--check-open-codex"

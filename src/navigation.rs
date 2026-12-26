@@ -477,6 +477,32 @@ pub fn app_key(name: &str) -> String {
     }
     key
 }
+pub(crate) fn opens_powerpoint_first(goal: &str) -> bool {
+    let goal = goal.trim().to_ascii_lowercase();
+    let Some(target) = ["请帮我打开", "帮我打开", "请打开", "打开"]
+        .into_iter()
+        .find_map(|prefix| goal.strip_prefix(prefix))
+    else {
+        return false;
+    };
+    let target = target.trim_start();
+    [
+        "microsoft powerpoint",
+        "微软powerpoint",
+        "微软演示",
+        "powerpoint",
+        "ppt",
+    ]
+    .into_iter()
+    .any(|name| {
+        target.strip_prefix(name).is_some_and(|rest| {
+            rest.chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        })
+    })
+}
+
 pub fn app_query(name: &str) -> Option<String> {
     if name.contains(['/', ':', '\\', '?', '？', ';', '|', '&', '$', '\u{60}'])
         || name.chars().any(char::is_control)
@@ -510,7 +536,12 @@ pub fn app_query(name: &str) -> Option<String> {
         "webstorm" => Some("com.jetbrains.webstorm".into()),
         "微软excel" | "微软表格" => Some("excel".into()),
         "微软word" => Some("word".into()),
-        "微软powerpoint" | "ppt" => Some("powerpoint".into()),
+        "powerpoint"
+        | "microsoftpowerpoint"
+        | "微软powerpoint"
+        | "微软演示"
+        | "ppt"
+        | "com.microsoft.powerpoint" => Some("com.microsoft.powerpoint".into()),
         "计算器" | "calculator" => Some("com.apple.calculator".into()),
         // On macOS the official Codex desktop app is shipped inside
         // ChatGPT.app. Its bundle identifier is the stable identity; the
@@ -550,6 +581,7 @@ pub(crate) fn known_bundle(query: &str) -> bool {
             | "com.apple.activitymonitor"
             | "com.apple.terminal"
             | "com.microsoft.vscode"
+            | "com.microsoft.powerpoint"
             | "com.jetbrains.webstorm"
             | "com.openai.codex"
     )

@@ -48,6 +48,33 @@ pub fn silence(raw: &str) -> bool {
     .contains(&key.as_str())
 }
 
+pub fn hear_during_task(raw: &str, done: bool) -> Speech {
+    if !done {
+        return Speech::Ignore;
+    }
+    if let Some(text) = invocation(raw) {
+        return if silence(text) {
+            Speech::Silence
+        } else if text.is_empty() {
+            Speech::Wake
+        } else if crate::intent::is_ignorable(text) {
+            Speech::Ignore
+        } else {
+            Speech::Text(text.to_owned())
+        };
+    }
+    let command = raw.trim_matches(|c: char| c.is_whitespace() || "，,。.!！?？".contains(c));
+    if matches!(command, "停" | "停止" | "停止任务" | "取消任务")
+        || command.eq_ignore_ascii_case("stop")
+    {
+        Speech::Text(command.to_owned())
+    } else if silence(command) {
+        Speech::Silence
+    } else {
+        Speech::Ignore
+    }
+}
+
 #[derive(Default)]
 pub struct Attention {
     until: Option<Duration>,
@@ -59,6 +86,14 @@ impl Attention {
         self.until = Some(now + Duration::from_secs(180));
         self.admitted = false;
         self.rejected = false;
+    }
+    pub fn refresh(&mut self, now: Duration) {
+        if self.until.is_some() {
+            self.open(now);
+        }
+    }
+    pub fn awaiting_invocation(&self) -> bool {
+        self.until.is_none()
     }
     pub fn end_utterance(&mut self) {
         self.admitted = false;
@@ -116,6 +151,48 @@ impl Attention {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_task_accepts_addressed_finals_and_explicit_stop() {
+        for words in [
+            "[BLANK_AUDIO]",
+            "你帮我打开微信",
+            "整理成 Excel",
+            "算了",
+            "停止播放电视",
+        ] {
+            assert_eq!(hear_during_task(words, true), Speech::Ignore);
+        }
+        assert_eq!(
+            hear_during_task("瓦力，整理成 Excel", false),
+            Speech::Ignore
+        );
+        assert_eq!(
+            hear_during_task("瓦力，整理成 Excel", true),
+            Speech::Text("整理成 Excel".into())
+        );
+        assert_eq!(hear_during_task("瓦力，嗯", true), Speech::Ignore);
+        assert_eq!(hear_during_task("停止任务", false), Speech::Ignore);
+        assert_eq!(
+            hear_during_task("停止任务。", true),
+            Speech::Text("停止任务".into())
+        );
+        assert_eq!(hear_during_task("别读了", true), Speech::Silence);
+    }
+
+    #[test]
+    fn completion_cannot_reopen_closed_attention() {
+        let mut attention = Attention::default();
+        attention.open(Duration::ZERO);
+        attention.reset();
+        attention.refresh(Duration::from_secs(1));
+        assert!(attention.awaiting_invocation());
+        assert_eq!(
+            attention.hear("瓦力，继续", Duration::from_secs(2), false, true),
+            Speech::Text("继续".into())
+        );
+        assert!(!attention.awaiting_invocation());
+    }
     #[test]
     fn background_speech_during_reading_never_opens_attention() {
         let mut gate = Attention::default();

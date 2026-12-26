@@ -825,6 +825,19 @@ pub fn concurrent_question(raw: &str) -> bool {
     matches!(classify(raw), Act::Chat(_)) && (is_question(raw) || dialogue_follow_up(raw))
 }
 
+pub fn task_delivery_follow_up(core: &str) -> bool {
+    let body = task_body(core).to_ascii_lowercase();
+    ["整理成", "汇总成", "输出为", "保存为", "做成"]
+        .iter()
+        .find_map(|prefix| body.strip_prefix(prefix))
+        .is_some_and(|format| {
+            matches!(
+                compact(format).as_str(),
+                "excel" | "excel表格" | "excel文件" | "表格" | "xlsx" | "markdown" | "md" | "csv"
+            )
+        })
+}
+
 // Questions about a completed, already recorded task can be answered from
 // conversation history without opening another desktop tool session.
 pub fn retrospective_question(raw: &str) -> bool {
@@ -1050,6 +1063,16 @@ mod tests {
             classify("停止打开浏览器"),
             Act::Chat("停止打开浏览器".into())
         );
+    }
+
+    #[test]
+    fn delivery_format_can_refine_the_current_task() {
+        for words in ["整理成 Excel", "汇总成 Excel 表格", "输出为 Markdown"] {
+            assert!(task_delivery_follow_up(words), "{words}");
+        }
+        for words in ["打开 Excel", "整理成 Excel 后打开微信", "整理桌面文件"] {
+            assert!(!task_delivery_follow_up(words), "{words}");
+        }
     }
 
     #[test]

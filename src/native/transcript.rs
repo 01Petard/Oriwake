@@ -743,6 +743,16 @@ fn tool_view(name: &str, args: &str) -> ToolView {
             "生成 Excel 图表".into(),
             clip(&arg(args, "title"), 20),
         ),
+        crate::presentation::TOOL => (
+            "rectangle.on.rectangle",
+            "生成 PowerPoint".into(),
+            clip(&arg(args, "title"), 20),
+        ),
+        crate::workbook::TABLE_TOOL => (
+            "tablecells",
+            "生成 Excel 表格".into(),
+            clip(&arg(args, "title"), 20),
+        ),
         "screen_read" => ("eye", "读取当前画面".into(), "直接识别文字".into()),
         "screen_task" => ("display", "看屏操作".into(), clip(&arg(args, "goal"), 24)),
         "ui_sequence" => (
@@ -1556,6 +1566,23 @@ impl Transcript {
                 self.relayout(true);
             }
             "WaLi" => {
+                self.finish_activity();
+                self.push_assistant(msg.to_owned(), false);
+            }
+            "WaLi · 部分完成" | "WaLi · 待核验" => {
+                self.push_step(
+                    ToolView {
+                        symbol: "exclamationmark.circle",
+                        action: if who == "WaLi · 部分完成" {
+                            "部分完成"
+                        } else {
+                            "等待核验"
+                        }
+                        .into(),
+                        detail: String::new(),
+                    },
+                    State::Failed,
+                );
                 self.finish_activity();
                 self.push_assistant(msg.to_owned(), false);
             }

@@ -360,6 +360,7 @@ fn validate_action(name: &str, args: &serde_json::Value) -> Result<(), String> {
 struct PreparedCall {
     calculator_args: Option<(String, Option<String>)>,
     screen_content_only: Option<bool>,
+    screen_window_fallback: bool,
     search_query: Option<String>,
     scroll_content_only: Option<Option<bool>>,
 }
@@ -425,6 +426,17 @@ fn prepare_call(
         None
     };
 
+    let screen_window_fallback = if name == "screen_read" {
+        match args.get("fallback_to_window") {
+            None => false,
+            Some(value) => value
+                .as_bool()
+                .ok_or("fallback_to_window 必须为布尔值，本步未执行")?,
+        }
+    } else {
+        false
+    };
+
     let search_query = if name == "browser_search" {
         let query = args["query"]
             .as_str()
@@ -449,6 +461,7 @@ fn prepare_call(
     Ok(PreparedCall {
         calculator_args,
         screen_content_only,
+        screen_window_fallback,
         search_query,
         scroll_content_only,
     })
@@ -556,6 +569,8 @@ fn controls_desktop(tool: &str) -> bool {
                 | "list_windows"
                 | "switch_window"
                 | crate::workbook::TOOL
+                | crate::workbook::TABLE_TOOL
+                | crate::presentation::TOOL
                 | "write_desktop_file"
         )
 }
@@ -598,6 +613,8 @@ fn desktop_tool_category(name: &str) -> &'static str {
         "list_windows" => "list_windows",
         "switch_window" => "switch_window",
         "create_excel_chart" => "create_excel_chart",
+        "create_excel_table" => "create_excel_table",
+        "create_powerpoint" => "create_powerpoint",
         "write_desktop_file" => "write_desktop_file",
         "type_text" => "type_text",
         "ui_type" => "ui_type",
@@ -686,7 +703,8 @@ impl App {
     pub(super) unsafe fn check_voice_continuation(&mut self) {
         self.headless = true;
         self.settings.speak_enabled = false;
-        self.mic_on = false;
+        self.mic_on = true;
+        self.attention.open(self.attention_clock.elapsed());
         self.clear_log();
         self.session.reset();
         self.begin_job();
@@ -706,30 +724,45 @@ impl App {
             assert!(self.job.is_some() && self.utterance.is_none());
             assert_eq!(self.session.revision, revision);
         }
-        // A real utterance stops spoken playback at once but leaves the
-        // background task running; recognition never cancels execution.
+        // Background speech can sound like a command, even during playback.
         self.resume_voice = Some(Instant::now());
-        self.tx
-            .send(Event::Speech(self.mic, vec!["天津".into()], false))
-            .unwrap();
-        self.tick();
-        assert!(self.resume_voice.is_none() && self.utterance.is_some());
+        for words in ["你帮我打开微信", "不是手玩的杂音", "算了"] {
+            for done in [false, true] {
+                self.tx
+                    .send(Event::Speech(self.mic, vec![words.into()], done))
+                    .unwrap();
+                self.tick();
+                assert!(self.resume_voice.is_some() && self.utterance.is_none());
+                assert!(text(self.entry).is_empty() && rx.try_recv().is_err());
+                assert_eq!(self.session.queued(), 0);
+            }
+        }
         assert!(self.job.is_some() && token.check().is_ok());
         // Pressing the mic button during playback is barge-in only.
         self.resume_voice = Some(Instant::now());
         self.handle(4);
         assert!(self.resume_voice.is_none() && self.job.is_some() && token.check().is_ok());
         self.tx
-            .send(Event::Speech(self.mic, vec!["天津".into()], false))
+            .send(Event::Speech(self.mic, vec!["你帮我打开微信".into()], true))
             .unwrap();
         self.tick();
-        assert!(self.job.is_some() && self.utterance.is_some());
+        assert!(self.job.is_some() && self.utterance.is_none());
+        assert!(rx.try_recv().is_err() && self.session.queued() == 0);
+        self.tx
+            .send(Event::Speech(self.mic, vec!["瓦力，整理成".into()], false))
+            .unwrap();
+        self.tick();
+        assert!(self.job.is_some() && self.utterance.is_none());
         assert!(rx.try_recv().is_err());
         self.tx
-            .send(Event::Speech(self.mic, vec!["天津".into()], true))
+            .send(Event::Speech(
+                self.mic,
+                vec!["瓦力，整理成 Excel".into()],
+                true,
+            ))
             .unwrap();
         self.tick();
-        assert_eq!(rx.try_recv().unwrap(), "天津");
+        assert_eq!(rx.try_recv().unwrap(), "整理成 Excel");
         assert!(self.job.is_some() && token.check().is_ok());
         assert_eq!(self.session.revision, revision);
         assert_eq!(self.start, started);
@@ -741,7 +774,7 @@ impl App {
         self.tx
             .send(Event::Speech(
                 self.mic,
-                vec!["不对，应该是北京".into()],
+                vec!["瓦力，不对，应该是北京".into()],
                 true,
             ))
             .unwrap();
@@ -761,11 +794,25 @@ impl App {
         self.submit("然后打开计算器".into());
         assert!(self.job.is_some() && self.session.queued() == 1);
         self.tx
-            .send(Event::Speech(self.mic, vec!["停止".into()], true))
+            .send(Event::Speech(self.mic, vec!["停止任务".into()], true))
             .unwrap();
         self.tick();
         assert!(self.job.is_none() && token.check().is_err());
         assert_eq!(self.session.queued(), 0);
+        for result in [Ok("测试任务完成".into()), Err("测试任务阻塞".into())] {
+            self.attention.open(self.attention_clock.elapsed());
+            self.begin_job();
+            self.complete(result);
+            let status = text(self.status);
+            self.tx
+                .send(Event::Speech(self.mic, vec!["不是手玩的杂音".into()], true))
+                .unwrap();
+            self.tick();
+            assert!(self.job.is_none() && self.utterance.is_none());
+            assert!(!self.session.busy && !self.conversation.session.busy);
+            assert!(self.attention.awaiting_invocation());
+            assert_eq!(text(self.status), status);
+        }
         // Real physical input takes priority while an agent owns the desktop.
         for kind in ["鼠标移动", "滚轮", "键盘"] {
             self.begin_job();
@@ -824,7 +871,7 @@ impl App {
         assert!(self.switching.is_none() && self.agent_capture.is_none());
         self.stop();
         println!(
-            "voice continuation verified: fragments ignored, partials previewed, city/correction delivered, new task queued, explicit stop cancels"
+            "voice continuation verified: ambient speech ignored, addressed input delivered, explicit stop cancels, completed tasks wait for invocation"
         );
     }
     pub(super) unsafe fn check_task_presentation(&mut self) {
@@ -890,6 +937,9 @@ impl App {
         self.cancel_execution();
     }
     pub(super) unsafe fn cancel_execution(&mut self) {
+        if self.job.is_some() || self.suspended.is_some() {
+            self.attention.reset();
+        }
         if let Some(job) = self.job.as_ref() {
             job.cancel.stop();
         }
@@ -1190,8 +1240,13 @@ impl App {
                 );
                 let outcome =
                     crate::harness::Tools::call(&mut bridge, "calculator_compute", &args, &scope);
-                if scope.try_finish() {
-                    result = Some(outcome);
+                // An unverified action may block completion while its error still belongs to this intent.
+                if scope.try_finish() || (outcome.is_err() && scope.check().is_ok()) {
+                    match &outcome {
+                        Ok(receipt) => log("智能体 · 结果", receipt),
+                        Err(error) => log("智能体 · 结果", &format!("工具执行失败：{error}")),
+                    }
+                    result = Some(outcome.map(crate::harness::TaskAnswer::completed));
                 } else if scope.superseded() && cancel.check().is_ok() {
                     crate::harness::Tools::intent_changed(&mut bridge, true);
                     context.push_str(
@@ -1205,7 +1260,7 @@ impl App {
                 }
             }
             let result = result.unwrap_or_else(|| {
-                crate::harness::run(
+                crate::harness::run_report(
                     &mut brain,
                     &mut bridge,
                     &goal,
@@ -1215,12 +1270,24 @@ impl App {
                     &mut log,
                 )
             });
-            timing.record("complete", serde_json::json!({"task_id":id, "ok":result.is_ok(),"cancelled":cancel.is_stopped()}));
+            let cancelled = cancel.is_stopped();
+            let status = result
+                .as_ref()
+                .map_or(if cancelled { "cancelled" } else { "failed" }, |answer| {
+                    answer.status.code()
+                });
+            timing.record(
+                "complete",
+                serde_json::json!({
+                    "task_id": id, "status": status, "ok": status == "completed",
+                    "partial": status == "partial", "cancelled": cancelled
+                }),
+            );
             bridge.desktop_active.store(false, Ordering::Release);
             if let Ok(total) = usage.lock() {
                 let _ = tx.send(Event::Usage(id, total.prompt, total.completion));
             }
-            let _ = tx.send(Event::Completed(id, result));
+            let _ = tx.send(Event::AgentCompleted(id, result));
         });
     }
     pub(super) unsafe fn literal(&mut self, op: Op, label: String) {
@@ -1497,16 +1564,27 @@ impl App {
         }
     }
     pub(super) unsafe fn complete(&mut self, result: Result<String, String>) {
+        self.complete_agent(result.map(crate::harness::TaskAnswer::completed));
+    }
+
+    pub(super) unsafe fn complete_agent(
+        &mut self,
+        result: Result<crate::harness::TaskAnswer, String>,
+    ) {
+        use crate::harness::TaskStatus;
+        let status = result.as_ref().ok().map(|answer| answer.status);
+        let result = result.map(|answer| answer.text);
         self.clear_confirm();
         self.end_task_capture();
         let Some(mut job) = self.job.take() else {
             return;
         };
+        self.attention.reset();
         // A finished turn cannot be the first half of a split voice command.
         // Keeping it here joined a later "继续..." request to the old goal.
         self.last_utterance = None;
         self.last_turn_was_conversation = false;
-        self.last_calculation = if result.is_ok() {
+        self.last_calculation = if status == Some(TaskStatus::Completed) {
             job.verified_calculation.clone()
         } else {
             None
@@ -1532,6 +1610,12 @@ impl App {
             }
             if let Some(goal) = job.goal.clone() {
                 let outcome = match &result {
+                    Ok(s) if status == Some(TaskStatus::Partial) => {
+                        format!("[桌面任务] 部分完成：{s}")
+                    }
+                    Ok(s) if status == Some(TaskStatus::NeedsReview) => {
+                        format!("[桌面任务] 待核验：{s}")
+                    }
                     Ok(s) => match job.plan.as_ref() {
                         Some(plan) => format!("[桌面任务] 计划：{}；结果：{s}", plan.summary()),
                         None => format!("[桌面任务] 结果：{s}"),
@@ -1543,6 +1627,17 @@ impl App {
         }
         let fallback = job.fallback.take();
         match result {
+            Ok(s) if status != Some(TaskStatus::Completed) => {
+                let (label, progress) = if status == Some(TaskStatus::Partial) {
+                    ("WaLi · 部分完成", "部分完成 · 可继续处理")
+                } else {
+                    ("WaLi · 待核验", "等待核验 · 可补充指令")
+                };
+                self.last_action = Some(format!("{progress}。{s}"));
+                self.clear_target();
+                self.show_labeled_answer(label, &s);
+                set(self.status, progress);
+            }
             Ok(s) => {
                 if job.agent {
                     self.last_action = Some(format!("上次任务已完成。{s}"));
@@ -1564,7 +1659,14 @@ impl App {
                     }
                 }
                 if job.agent || job.plan.as_ref().is_some_and(Plan::pilot) {
-                    set(self.status, "");
+                    set(
+                        self.status,
+                        if self.mic_on {
+                            "已完成 · 请以「瓦力」开头继续"
+                        } else {
+                            ""
+                        },
+                    );
                 } else {
                     set(self.status, &s);
                 }
@@ -1773,6 +1875,8 @@ pub(super) fn agent_activity(kind: &str, detail: &str, steps: &mut usize) -> Str
                 "screen_read" => "读取当前画面".into(),
                 "screen_task" => format!("看屏操作「{}」", clip(&arg(args, "goal"), 14)),
                 crate::workbook::TOOL => "生成 Excel 图表".into(),
+                crate::workbook::TABLE_TOOL => "生成 Excel 表格".into(),
+                crate::presentation::TOOL => "生成 PowerPoint".into(),
                 "write_desktop_file" => {
                     let ext = if arg(args, "ext") == "md" { ".md" } else { "" };
                     format!("保存桌面文件「{}{ext}」", clip(&arg(args, "title"), 10))
@@ -2476,6 +2580,22 @@ impl AgentBridge {
             self.screen_reads += 1;
             self.capture()?;
             let result = self.read_visible(content_only, cancel);
+            let result = if content_only
+                && prepared.screen_window_fallback
+                && self.scroll_after.is_none()
+                && result
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with(controls::pilot::WEB_REGION_UNAVAILABLE))
+            {
+                cancel.check()?;
+                self.read_visible(false, cancel).map(|text| {
+                    format!(
+                        "{text}\n网页正文区域无法唯一确认，本次读取的是同一目标窗口的可见文字。"
+                    )
+                })
+            } else {
+                result
+            };
             return self.protect_result(result);
         }
         if let Some(query) = prepared.search_query {
@@ -3597,6 +3717,27 @@ impl AgentBridge {
                 controls::pilot::key_step(self.pid, screen, &key, cancel, lease, &mut notify)
             }
             "screen_task" => Err("screen_task 必须通过独立视觉执行链路运行".into()),
+            crate::presentation::TOOL => {
+                let desktop =
+                    std::path::PathBuf::from(std::env::var_os("HOME").ok_or("找不到用户主目录")?)
+                        .join("Desktop");
+                let (path, pages) =
+                    crate::presentation::create_for_action(args, &desktop, cancel, lease)?;
+                Ok(format!(
+                    "PowerPoint 已保存并核对：{}（{pages} 页）",
+                    path.display()
+                ))
+            }
+            crate::workbook::TABLE_TOOL => {
+                let desktop = if navigation::excel_delivery_check() {
+                    navigation::test_dir()
+                } else {
+                    std::path::PathBuf::from(std::env::var_os("HOME").ok_or("找不到用户主目录")?)
+                        .join("Desktop")
+                };
+                let path = crate::workbook::create_table_for_action(args, &desktop, cancel, lease)?;
+                Ok(format!("Excel 表格已保存并核对：{}", path.display()))
+            }
             crate::workbook::TOOL => {
                 let desktop = if navigation::chart_check() {
                     navigation::test_dir()
@@ -3863,6 +4004,7 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>, focus_c
     let tx = a.tx.clone();
     let profile = a.profile.clone();
     let screen = screen_frame().size;
+    let excel_check = navigation::excel_delivery_check();
     let worker = std::thread::spawn(move || {
         let mut bridge = AgentBridge {
             usage: Default::default(),
@@ -3895,7 +4037,7 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>, focus_c
             profile,
         };
         if let Some(url) = fixture {
-            if focus_check {
+            if focus_check || excel_check {
                 assert!(reqwest::Url::parse(&url).is_ok_and(|url| crate::connection::local(&url)));
             }
             bridge
@@ -3904,12 +4046,22 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>, focus_c
             if focus_check {
                 return check_focus_observation(&mut bridge, &url, &cancel);
             }
+            let expected = if excel_check {
+                "WALI EXCEL 42"
+            } else {
+                "WALI FIXTURE ALPHA"
+            };
+            let read_args = json!({"content_only":true, "fallback_to_window":excel_check});
             let mut first = String::new();
             for _ in 0..8 {
-                match bridge.call("screen_read", &json!({"content_only":true}), &cancel) {
+                match bridge.call("screen_read", &read_args, &cancel) {
                     Ok(content)
-                        if content.contains("WALI FIXTURE ALPHA")
-                            && bridge.last_screen.as_ref().is_some_and(|read| read.ax_text) =>
+                        if content.contains(expected)
+                            && (excel_check
+                                || bridge
+                                    .last_screen
+                                    .as_ref()
+                                    .is_some_and(|read| read.ax_text)) =>
                     {
                         first = content;
                         break;
@@ -3926,6 +4078,24 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>, focus_c
                 !first.is_empty(),
                 "fixture marker missing from screen observation"
             );
+            if excel_check {
+                let row = first
+                    .lines()
+                    .find(|line| line.contains(expected))
+                    .expect("verified browser row missing");
+                let dir = navigation::test_dir();
+                std::fs::create_dir(&dir).unwrap();
+                let receipt = bridge.call(
+                    crate::workbook::TABLE_TOOL,
+                    &json!({"title":"桌面交付验证", "headers":["网页内容","来源"], "rows":[[row, url]]}),
+                    &cancel,
+                ).unwrap();
+                let file = dir.join("桌面交付验证.xlsx");
+                assert!(receipt.contains(file.to_str().unwrap()));
+                assert!(file.is_file() && !bridge.pending);
+                println!("WALI_EXCEL_FILE {}", json!(file));
+                return;
+            }
             let repeat_start = Instant::now();
             let repeated = bridge
                 .call("screen_read", &json!({"content_only":true}), &cancel)
@@ -4954,6 +5124,27 @@ mod reliability_tests {
         assert_eq!(b.screen_reads, 8);
         assert_eq!(b.screen_tasks, 4);
         assert!(!b.last_call_dispatched);
+    }
+
+    #[test]
+    fn window_fallback_requires_an_explicit_boolean() {
+        let strict = prepare_call("screen_read", &json!({"content_only":true}), None).unwrap();
+        assert!(!strict.screen_window_fallback);
+        let opted_in = prepare_call(
+            "screen_read",
+            &json!({"content_only":true,"fallback_to_window":true}),
+            None,
+        )
+        .unwrap();
+        assert!(opted_in.screen_window_fallback);
+        assert!(
+            prepare_call(
+                "screen_read",
+                &json!({"content_only":true,"fallback_to_window":"true"}),
+                None,
+            )
+            .is_err()
+        );
     }
 
     #[test]

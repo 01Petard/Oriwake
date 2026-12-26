@@ -4,6 +4,196 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 pub const TOOL: &str = "create_excel_chart";
+pub const TABLE_TOOL: &str = "create_excel_table";
+
+pub fn table_requested(goal: &str) -> bool {
+    let goal = goal.to_ascii_lowercase();
+    let any = |words: &[&str]| words.iter().any(|word| goal.contains(word));
+    !requested(&goal)
+        && any(&["excel", ".xlsx"])
+        && any(&[
+            "写入",
+            "写到",
+            "写进",
+            "保存",
+            "导出",
+            "整理成",
+            "生成",
+            "新建",
+            "做成",
+        ])
+        && !any(&[
+            "这张",
+            "这个excel",
+            "这个 excel",
+            "这个文件",
+            "这份",
+            "这本",
+            "已有",
+            "现有",
+            "当前",
+            "原有",
+            "选区",
+            "选中",
+            "覆盖",
+            "修改",
+            "追加",
+            "插入",
+            "刚才",
+            "工作表里",
+            "不要",
+            "不用",
+            "不需要",
+            "禁止",
+            "别",
+            "如何",
+            "怎么",
+            "能否",
+            "能不能",
+            "？",
+            "?",
+        ])
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TableSpec {
+    title: String,
+    headers: Vec<String>,
+    rows: Vec<Vec<TableCell>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TableCell {
+    Text(String),
+    Number(f64),
+    Boolean(bool),
+    Empty,
+}
+
+fn render_table(args: &Value, cancel: &crate::task::Cancel) -> Result<(String, Vec<u8>), String> {
+    cancel.check()?;
+    let table: TableSpec =
+        serde_json::from_value(args.clone()).map_err(|e| format!("表格参数无效 · {e}"))?;
+    let title = crate::document::Draft {
+        title: table.title.trim_end_matches(".xlsx").into(),
+        content: String::new(),
+        ext: String::new(),
+    }
+    .validate()?
+    .title;
+    let cols = table.headers.len();
+    if !(1..=32).contains(&cols)
+        || !(1..=500).contains(&table.rows.len())
+        || table
+            .headers
+            .iter()
+            .any(|h| h.trim().is_empty() || h.chars().count() > 80)
+        || table.rows.iter().any(|row| row.len() != cols)
+    {
+        return Err("请提供 1 至 32 列、1 至 500 行的数据，每行与表头等长".into());
+    }
+
+    let mut book = Workbook::new();
+    let sheet = book.add_worksheet();
+    let heading = Format::new()
+        .set_bold()
+        .set_font_color(0xFFFFFF)
+        .set_background_color(0x175E68)
+        .set_align(FormatAlign::VerticalCenter);
+    let plain = Format::new()
+        .set_font_color(0x243B53)
+        .set_text_wrap()
+        .set_align(FormatAlign::Top);
+    let striped = plain.clone().set_background_color(0xEDF6F7);
+    let display_width = |text: &str| {
+        text.lines()
+            .map(|line| {
+                line.chars()
+                    .map(|c| if c.is_ascii() { 1 } else { 2 })
+                    .sum::<usize>()
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let widths: Vec<usize> = table
+        .headers
+        .iter()
+        .enumerate()
+        .map(|(col, header)| {
+            table
+                .rows
+                .iter()
+                .filter_map(|row| match &row[col] {
+                    TableCell::Text(text) => Some(display_width(text)),
+                    _ => None,
+                })
+                .fold(display_width(header), usize::max)
+                .saturating_add(4)
+                .clamp(20, 52)
+        })
+        .collect();
+
+    let render = (|| -> Result<(), XlsxError> {
+        sheet
+            .set_name("资料")?
+            .set_screen_gridlines(false)
+            .set_freeze_panes(1, 0)?;
+        sheet.set_row_height(0, 27)?;
+        sheet.autofilter(0, 0, table.rows.len() as u32, cols as u16 - 1)?;
+        for (col, header) in table.headers.iter().enumerate() {
+            sheet.set_column_width(col as u16, widths[col] as f64)?;
+            sheet.write_string_with_format(0, col as u16, header, &heading)?;
+        }
+        for (row, values) in table.rows.iter().enumerate() {
+            let format = if row % 2 == 0 { &striped } else { &plain };
+            let mut lines = 1;
+            for (col, value) in values.iter().enumerate() {
+                let row_number = row as u32 + 1;
+                match value {
+                    TableCell::Text(text) => {
+                        let wrapped_lines = text
+                            .split('\n')
+                            .map(|line| display_width(line).div_ceil(widths[col] - 4).max(1))
+                            .sum::<usize>();
+                        lines = lines.max(wrapped_lines.min(8));
+                        sheet.write_string_with_format(row_number, col as u16, text, format)?;
+                    }
+                    TableCell::Number(value) => {
+                        sheet.write_number_with_format(row_number, col as u16, *value, format)?;
+                    }
+                    TableCell::Boolean(value) => {
+                        sheet.write_boolean_with_format(row_number, col as u16, *value, format)?;
+                    }
+                    TableCell::Empty => {
+                        sheet.write_blank(row_number, col as u16, format)?;
+                    }
+                }
+            }
+            sheet.set_row_height(row as u32 + 1, (lines * 15 + 6) as f64)?;
+        }
+        Ok(())
+    })();
+    render.map_err(|e| format!("无法写入表格 · {e}"))?;
+    let bytes = book
+        .save_to_buffer()
+        .map_err(|e| format!("无法生成工作簿 · {e}"))?;
+    Ok((title, bytes))
+}
+
+pub fn create_table_for_action(
+    args: &Value,
+    root: &Path,
+    cancel: &crate::task::Cancel,
+    lease: crate::coordinator::ActionLease,
+) -> Result<PathBuf, String> {
+    let (title, bytes) = render_table(args, cancel)?;
+    cancel.check()?;
+    cancel.mark_dispatched(lease)?;
+    crate::document::create_verified(root, &title, "xlsx", &bytes)
+}
+
 pub fn requested(goal: &str) -> bool {
     let s = goal.to_ascii_lowercase();
     let any = |words: &[&str]| words.iter().any(|w| s.contains(w));
@@ -350,6 +540,40 @@ mod tests {
         ));
         fs::create_dir(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn new_table_routes_only_new_artifacts_and_writes_verified_cells() {
+        assert!(table_requested(
+            "打开浏览器，搜索小技术up主小傅哥，写入到 excel 里。"
+        ));
+        assert!(!table_requested("把结果写入已有的 Excel 工作簿"));
+        assert!(!table_requested("不要生成 Excel 文件"));
+        let args = json!({"title":"资料", "headers":["项目", "数量", "状态", "备注"],
+            "rows":[["=1+1", 3, true, null]]});
+        let root = test_dir("table");
+        let cancel = Cancel::default();
+        let lease = cancel.begin_action().unwrap();
+        let file = create_table_for_action(&args, &root, &cancel, lease).unwrap();
+        assert!(cancel.current_dispatched());
+        let mut zip = zip::ZipArchive::new(fs::File::open(file).unwrap()).unwrap();
+        let mut worksheet = String::new();
+        zip.by_name("xl/worksheets/sheet1.xml")
+            .unwrap()
+            .read_to_string(&mut worksheet)
+            .unwrap();
+        assert!(!worksheet.contains("<f>"));
+        assert!(worksheet.contains("<autoFilter ref=\"A1:D2\""));
+        assert!(worksheet.contains("state=\"frozen\""));
+        assert!(worksheet.contains("<v>3</v>"));
+        let mut strings = String::new();
+        zip.by_name("xl/sharedStrings.xml")
+            .unwrap()
+            .read_to_string(&mut strings)
+            .unwrap();
+        assert!(strings.contains("=1+1"));
+        assert!(strings.contains("项目"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

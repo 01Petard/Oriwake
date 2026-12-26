@@ -202,7 +202,7 @@ impl App {
         }
         self.conversation.text.clear();
         if self.mic_on {
-            self.attention.open(self.attention_clock.elapsed());
+            self.attention.refresh(self.attention_clock.elapsed());
             self.last_input = Instant::now();
         }
         if self.job.is_some() || self.suspended.is_some() {
@@ -320,6 +320,11 @@ impl App {
         assert!(self.job.is_some() && next_token.check().is_ok());
         self.tx
             .send(Event::Speech(self.mic, vec!["瓦力".into()], false))
+            .unwrap();
+        self.tick();
+        assert!(self.resume_voice.is_some() && self.utterance.is_none());
+        self.tx
+            .send(Event::Speech(self.mic, vec!["瓦力".into()], true))
             .unwrap();
         self.tick();
         assert!(self.resume_voice.is_none() && self.utterance.is_none());

@@ -267,7 +267,10 @@ impl App {
         for item in &record.items {
             match item {
                 Item::Line(who, msg) => {
-                    pending = who != "WaLi" && who != "已停止";
+                    pending = !matches!(
+                        who.as_str(),
+                        "WaLi" | "WaLi · 部分完成" | "WaLi · 待核验" | "已停止"
+                    );
                     if who == "智能体 · 调用"
                         && let Some(query) = crate::research::logged_query(msg)
                     {

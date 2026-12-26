@@ -254,6 +254,31 @@ pub fn schemas() -> Value {
             &["title", "kind", "sample", "category", "labels", "series"]
         ),
         func(
+            crate::workbook::TABLE_TOOL,
+            "在桌面新建普通 .xlsx 表格，校验文件内容后返回路径。用已核实资料填表，来源可单列。仅用于未指定现有工作簿的 Excel 交付。",
+            json!({
+                "title":{"type":"string"},
+                "headers":{"type":"array","items":{"type":"string"}},
+                "rows":{"type":"array","items":{"type":"array","items":{"type":["string","number","boolean","null"]}}}
+            }),
+            &["title", "headers", "rows"]
+        ),
+        func(
+            crate::presentation::TOOL,
+            "创建并保存可编辑的 PowerPoint .pptx，返回已核对的文件路径和页数。只用于明确请求新制作演示文稿。",
+            json!({
+                "title":{"type":"string","description":"演示文稿名，不含路径"},
+                "slides":{"type":"array","minItems":1,"maxItems":20,"items":{
+                    "type":"object","additionalProperties":false,"required":["title","bullets"],
+                    "properties":{
+                        "title":{"type":"string","maxLength":68},
+                        "bullets":{"type":"array","minItems":1,"maxItems":6,"items":{"type":"string","maxLength":180}}
+                    }
+                }}
+            }),
+            &["title", "slides"]
+        ),
+        func(
             "write_desktop_file",
             "在用户桌面新建 .txt 或 .md 文件写入 content，并用文本编辑打开；不会覆盖已有文件。用户要求 MD/Markdown 文档时 ext 填 md。",
             json!({
@@ -358,7 +383,8 @@ pub fn schemas() -> Value {
         func(
             "screen_read",
             "只读当前目标窗口文字，适用于打开网页后获取标题、摘要和正文，不调用子模型。网页优先选择 content_only=true；返回内容足够时直接回答，无需 ui_inspect 再核对同一正文。不得用来重复核验已经成功 ui_type 的字段。",
-            json!({"content_only":{"type":"boolean","description":"只读取可核实的网页正文区域，默认 false 读取整个窗口"}}),
+            json!({"content_only":{"type":"boolean","description":"只读取可核实的网页正文区域，默认 false 读取整个窗口"},
+                "fallback_to_window":{"type":"boolean","description":"只在允许读取整个目标窗口时开启。正文区域无法唯一确认时，自动降级为同窗口读取一次，默认 false。"}}),
             &[]
         ),
         func(
@@ -522,6 +548,7 @@ fn window_tool(name: &str) -> bool {
 pub const MAX_STEPS: usize = 40;
 const OBSERVATION_LIMIT: usize = 6000;
 const FAILED_CALL_CACHE_LIMIT: usize = 64;
+pub(crate) const VISUAL_STOP: &str = "[BLOCKED_VISUAL_STOP] ";
 pub(crate) const WRITE_PROTECTION_BLOCK: &str = "[BLOCKED_WRITE_PROTECTION] 目标输入框已有未发送的未知草稿或已发生变化，自动写入被安全拦截。本轮未替换草稿、未发送；请确认清理草稿或指定新目标后重试。";
 
 pub(crate) fn write_protection_error(error: &str) -> bool {
@@ -734,16 +761,26 @@ fn explicit_app_target(goal: &str, name: &str) -> Option<&'static str> {
         }
         return Some("codex");
     }
+    let normalized = normalized_app_name(name);
+    if crate::navigation::opens_powerpoint_first(&goal)
+        && matches!(
+            normalized.as_str(),
+            "keynote" | "applekeynote" | "comappleiworkkeynote"
+        )
+        && !goal.contains("keynote")
+    {
+        return Some("Microsoft PowerPoint");
+    }
     None
 }
 
 fn guarded_app_error(goal: &str, name: &str, args: &Value) -> Option<String> {
-    let target = explicit_app_target(goal, name)?;
     let actual = if name == "find_apps" {
         args["keyword"].as_str().unwrap_or("")
     } else {
         args["name"].as_str().unwrap_or("")
     };
+    let target = explicit_app_target(goal, actual)?;
     let normalized = normalized_app_name(actual);
     if normalized == target || (target == "codex" && is_codex_alias(&normalized)) {
         return None;
@@ -766,12 +803,44 @@ fn guess_violation(goal: &str, calls: &[Call]) -> bool {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TaskStatus {
+    Completed,
+    Partial,
+    NeedsReview,
+}
+
+impl TaskStatus {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Partial => "partial",
+            Self::NeedsReview => "needs_review",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TaskAnswer {
+    pub status: TaskStatus,
+    pub text: String,
+}
+
+impl TaskAnswer {
+    pub(crate) fn completed(text: String) -> Self {
+        Self {
+            status: TaskStatus::Completed,
+            text,
+        }
+    }
+}
+
 fn finish_blocked(
     block: &BlockState,
     research_material: &str,
     research_queries: &[String],
     log: &mut dyn FnMut(&str, &str),
-) -> Result<String, String> {
+) -> Result<TaskAnswer, String> {
     if block.code == CapabilityBlock::WriteProtection {
         return Err(WRITE_PROTECTION_BLOCK.into());
     }
@@ -855,7 +924,7 @@ fn finish_partial_or_error(
     research_queries: &[String],
     block: Option<&BlockState>,
     pending: bool,
-) -> Result<String, String> {
+) -> Result<TaskAnswer, String> {
     if write_protection_error(reason)
         || block.is_some_and(|state| state.code == CapabilityBlock::WriteProtection)
     {
@@ -916,11 +985,15 @@ fn finish_partial_or_error(
     }
     let answer = take_chars(answer.trim_end(), 5200);
     if pending {
-        return Err(format!(
-            "动作已提交，但未核实结果，已停止以避免重复操作。\n{answer}"
-        ));
+        return Ok(TaskAnswer {
+            status: TaskStatus::NeedsReview,
+            text: format!("动作已提交，但未核实结果，已停止以避免重复操作。\n{answer}"),
+        });
     }
-    Ok(answer)
+    Ok(TaskAnswer {
+        status: TaskStatus::Partial,
+        text: answer,
+    })
 }
 
 fn finish_error_or_preserve(
@@ -929,7 +1002,7 @@ fn finish_error_or_preserve(
     research_queries: &[String],
     block: Option<&BlockState>,
     pending: bool,
-) -> Result<String, String> {
+) -> Result<TaskAnswer, String> {
     let reason = reason.into();
     if write_protection_error(&reason)
         || block.is_some_and(|state| state.code == CapabilityBlock::WriteProtection)
@@ -1328,6 +1401,15 @@ fn automatic_delivery_summary(
     ))
 }
 
+fn window_ocr_read(outcome: &Result<String, String>) -> bool {
+    browser_search_read(outcome)
+        && outcome.as_ref().is_ok_and(|text| {
+            text.lines()
+                .nth(1)
+                .is_some_and(|line| line.starts_with("窗口观察：以下是当前窗口的 OCR 文字"))
+        })
+}
+
 fn research_content(tool_name: &str, outcome: &Result<String, String>) -> Option<String> {
     if !tool_succeeded(outcome) {
         return None;
@@ -1391,12 +1473,10 @@ fn research_content(tool_name: &str, outcome: &Result<String, String>) -> Option
         }
         return content_body("read_page", &body);
     }
-    if matches!(tool_name, "browser_search" | "screen_read" | "ui_scroll")
-        && !text.lines().any(|line| {
-            line.trim_start()
-                .strip_prefix("窗口观察：")
-                .is_some_and(|source| source.contains("以下是当前网页"))
-        })
+    let page_source = |line: &str| line.starts_with("窗口观察：以下是当前网页");
+    let browser_receipt = matches!(tool_name, "browser_search" | "screen_read");
+    if (browser_receipt && !text.lines().nth(1).is_some_and(page_source))
+        || (tool_name == "ui_scroll" && !text.lines().any(page_source))
     {
         return None;
     }
@@ -1761,7 +1841,7 @@ fn wrap_notes(messages: &[Value]) -> String {
         .join("\n")
 }
 
-pub fn run<B: Brain, T: Tools>(
+pub(crate) fn run_report<B: Brain, T: Tools>(
     brain: &mut B,
     tools: &mut T,
     goal: &str,
@@ -1769,13 +1849,16 @@ pub fn run<B: Brain, T: Tools>(
     cancel: &Cancel,
     inbox: &mut dyn FnMut() -> Option<String>,
     log: &mut dyn FnMut(&str, &str),
-) -> Result<String, String> {
+) -> Result<TaskAnswer, String> {
     // The model sees every tool and decides what to call; the only local
     // shortcut left is the explicit "任意数据" sample workbook, which needs no
     // planning at all.
     let chart = crate::workbook::requested(goal);
+    let table_delivery = crate::workbook::table_requested(goal);
+    let deck_delivery = !chart && !table_delivery && crate::presentation::requested(goal);
     let mut chart_created = false;
     let mut example = chart.then(|| crate::workbook::example(goal)).flatten();
+    let mut open_powerpoint = crate::navigation::opens_powerpoint_first(goal);
     let browser_mode = browser_goal(goal);
     let compact_prompt = browser_mode;
     let mut compact_tools = browser_mode;
@@ -1790,12 +1873,42 @@ pub fn run<B: Brain, T: Tools>(
         }));
     }
     messages.push(json!({"role": "user", "content": goal}));
-    let mut tools_schema = if compact_tools {
+    let mut tools_schema = if table_delivery {
+        let mut tools = schemas();
+        tools
+            .as_array_mut()
+            .expect("tool schemas are an array")
+            .retain(|item| {
+                matches!(
+                    item["function"]["name"].as_str(),
+                    Some(
+                        "browser_search"
+                            | "screen_read"
+                            | "web_search"
+                            | "read_page"
+                            | "finish"
+                            | crate::workbook::TABLE_TOOL
+                    )
+                )
+            });
+        messages[0]["content"] = json!(format!(
+            "{SYSTEM}\n当前目标是交付新的 Excel 普通表格。先按用户要求搜索，核实资料后调用 create_excel_table。允许读取完整窗口时，screen_read 可设置 fallback_to_window=true，正文区不可用时同一步回退。已知链接优先直接读取正文。把来源 URL 写进表格。文件生成后即可交付。"
+        ));
+        compact_tools = false;
+        tools
+    } else if compact_tools {
         browser_schemas()
     } else {
         schemas()
     };
-    let require_file = needs_desktop_file(goal);
+    if deck_delivery {
+        compact_tools = false;
+        tools_schema = schemas();
+        messages[0]["content"] = json!(format!(
+            "{SYSTEM}\n本轮需交付一个新的 PowerPoint 文件。请用 create_powerpoint 一次提交标题和多页内容。以文件保存和核对回执作为交付依据。"
+        ));
+    }
+    let require_file = !table_delivery && !deck_delivery && needs_desktop_file(goal);
     let lower = goal.to_ascii_lowercase();
     let markdown = require_file
         && (lower.contains("markdown")
@@ -1811,9 +1924,12 @@ pub fn run<B: Brain, T: Tools>(
     let mut verification_requested = false;
     let mut nudged = false;
     let delivered_task = !chart && !require_file && research_delivery(goal);
-    let browser_first = !chart && !require_file && (lookup_only(goal) || delivered_task);
+    let browser_first = !chart
+        && !require_file
+        && (lookup_only(goal) || delivered_task || (table_delivery && browser_mode));
     let mut browser_used = false;
     let mut browser_evidence = false;
+    let mut last_window_read = None;
     let mut browser_finish_nudged = false;
     let mut browser_guided = false;
     let mut research_queries: Vec<String> = Vec::new();
@@ -1849,6 +1965,7 @@ pub fn run<B: Brain, T: Tools>(
             if extra.trim().is_empty() {
                 continue;
             }
+            open_powerpoint = false;
             messages[0]["content"] = json!(SYSTEM);
             tools_schema = schemas();
             compact_tools = false;
@@ -1864,7 +1981,17 @@ pub fn run<B: Brain, T: Tools>(
             return finish_blocked(state, &research_material, &research_queries, log);
         }
         let offline = example.is_some();
-        let mut turn = if let Some(args) = example.take() {
+        let mut turn = if std::mem::take(&mut open_powerpoint) {
+            Turn {
+                content: String::new(),
+                continuation: None,
+                calls: vec![Call {
+                    id: "local_open_powerpoint".into(),
+                    name: "open_app".into(),
+                    args: json!({"name":"Microsoft PowerPoint"}),
+                }],
+            }
+        } else if let Some(args) = example.take() {
             Turn {
                 content: String::new(),
                 continuation: None,
@@ -2238,13 +2365,17 @@ pub fn run<B: Brain, T: Tools>(
             // step budget asking the model to guess an alternative.
             return finish_blocked(state, &research_material, &research_queries, log);
         }
-        if chart
+        if (chart || table_delivery || deck_delivery)
             && !chart_created
             && (turn.calls.is_empty() || turn.calls.iter().all(|c| c.name == "finish"))
         {
             if nudged {
                 return finish_error_or_preserve(
-                    "未生成 Excel 工作簿，请提供数据、指定数据来源或允许使用示例数据",
+                    if deck_delivery {
+                        "尚未生成 PowerPoint 文件"
+                    } else {
+                        "未生成 Excel 工作簿，请提供数据、指定数据来源或允许使用示例数据"
+                    },
                     &research_material,
                     &research_queries,
                     block.as_ref(),
@@ -2252,7 +2383,14 @@ pub fn run<B: Brain, T: Tools>(
                 );
             }
             nudged = true;
-            messages.push(json!({"role":"user","content":"未收到工作簿回执。数据充分时请调用 create_excel_chart，否则停止。"}));
+            let tool = if deck_delivery {
+                crate::presentation::TOOL
+            } else if table_delivery {
+                crate::workbook::TABLE_TOOL
+            } else {
+                crate::workbook::TOOL
+            };
+            messages.push(json!({"role":"user","content":format!("未收到工作簿回执。数据充分时请调用 {tool}，否则停止。")}));
             continue;
         }
         if turn.calls.is_empty() && require_file && !wrote_file {
@@ -2354,7 +2492,7 @@ pub fn run<B: Brain, T: Tools>(
                 );
             }
             if scope.try_finish() {
-                return Ok(turn.content);
+                return Ok(TaskAnswer::completed(turn.content));
             }
             cancel.check()?;
             continue;
@@ -2429,9 +2567,10 @@ pub fn run<B: Brain, T: Tools>(
                 };
                 return finish_blocked(&state, &research_material, &research_queries, log);
             }
-            if chart && !chart_created && call.name == "finish" {
+            if (chart || table_delivery || deck_delivery) && !chart_created && call.name == "finish"
+            {
                 messages.push(
-                    json!({"role":"tool","tool_call_id":call.id,"content":"未收到工作簿回执"}),
+                    json!({"role":"tool","tool_call_id":call.id,"content":"尚未收到请求文件的保存回执"}),
                 );
                 continue;
             }
@@ -2559,7 +2698,7 @@ pub fn run<B: Brain, T: Tools>(
                     continue;
                 }
                 if scope.try_finish() {
-                    return Ok(summary.to_owned());
+                    return Ok(TaskAnswer::completed(summary.to_owned()));
                 }
                 cancel.check()?;
                 messages.push(json!({"role":"tool","tool_call_id":call.id,"content":"未结束：用户更新了意图，请结合新要求继续。"}));
@@ -2590,7 +2729,50 @@ pub fn run<B: Brain, T: Tools>(
                 }));
                 continue;
             }
-            if call.name == crate::workbook::TOOL {
+            if call.name == crate::presentation::TOOL && !deck_delivery {
+                messages.push(json!({"role":"tool","tool_call_id":call.id,
+                    "content":"未创建文件。此工具需要用户明确要求制作新的 PowerPoint。"}));
+                continue;
+            }
+            if call.name == crate::workbook::TABLE_TOOL
+                && (!table_delivery
+                    || (browser_first
+                        && !browser_evidence
+                        && !has_partial_result_material(&research_material, &research_queries)))
+            {
+                messages.push(json!({"role":"tool","tool_call_id":call.id,
+                    "content":"未创建表格。需要明确的新工作簿交付意图，并先取得用户要求搜索的资料。"}));
+                continue;
+            }
+            if table_delivery
+                && !matches!(
+                    call.name.as_str(),
+                    "browser_search"
+                        | "screen_read"
+                        | "web_search"
+                        | "read_page"
+                        | crate::workbook::TABLE_TOOL
+                )
+            {
+                messages.push(json!({"role":"tool","tool_call_id":call.id,
+                    "content":"本轮交付新工作簿，请收集资料后调用 create_excel_table。"}));
+                continue;
+            }
+            if browser_used
+                && call.name == "screen_read"
+                && last_window_read
+                    .as_ref()
+                    .is_some_and(|(args, rev)| args == &call.args && *rev == tools.view_revision())
+            {
+                log("智能体 · 提醒", "跳过重复整窗读取");
+                messages.push(json!({"role":"tool","tool_call_id":call.id,
+                    "content":"这一窗口已用相同参数读取过，只取得整窗 OCR，未核实网页正文。请读取已知链接、用后台搜索补充资料，或在页面实际变化后重新观察。"}));
+                continue;
+            }
+            if matches!(
+                call.name.as_str(),
+                crate::workbook::TOOL | crate::workbook::TABLE_TOOL
+            ) {
                 log(
                     "智能体 · 调用",
                     &format!("{} {}", call.name, json!({"title":call.args["title"]})),
@@ -2623,6 +2805,7 @@ pub fn run<B: Brain, T: Tools>(
             let outcome = if duplicate {
                 repeats += 1;
                 if repeats >= 2 {
+                    log("智能体 · 结果", "工具执行失败：已阻止重复操作，本步未提交");
                     return finish_error_or_preserve(
                         "连续重复相同操作，未再次提交。请核对目标窗口",
                         &research_material,
@@ -2650,6 +2833,10 @@ pub fn run<B: Brain, T: Tools>(
             if matches!(&outcome, Ok(text) if write_protection_error(text))
                 || matches!(&outcome, Err(error) if write_protection_error(error))
             {
+                log(
+                    "智能体 · 结果",
+                    &format!("工具执行失败：{WRITE_PROTECTION_BLOCK}"),
+                );
                 return Err(WRITE_PROTECTION_BLOCK.into());
             }
             if !duplicate && cached_failure.is_none() {
@@ -2687,6 +2874,8 @@ pub fn run<B: Brain, T: Tools>(
                             | "create_folder"
                             | "delete_file"
                             | crate::workbook::TOOL
+                            | crate::workbook::TABLE_TOOL
+                            | crate::presentation::TOOL
                     );
                 tools.intent_changed(may_have_mutated);
                 let receipt = match outcome {
@@ -2697,10 +2886,37 @@ pub fn run<B: Brain, T: Tools>(
                 log("智能体 · 提醒", "旧意图执行已中断，重新观察后继续");
                 continue;
             }
+            if call.name == "screen_task"
+                && let Err(error) = &outcome
+                && let Some(reason) = error.strip_prefix(VISUAL_STOP)
+            {
+                log("智能体 · 结果", &format!("工具执行失败：{}", short(reason)));
+                let text = finish_partial_or_error(
+                    reason,
+                    &research_material,
+                    &research_queries,
+                    block.as_ref(),
+                    tools.needs_verification(),
+                )
+                .map_or_else(|error| error, |answer| answer.text);
+                return Ok(TaskAnswer {
+                    status: TaskStatus::NeedsReview,
+                    text,
+                });
+            }
+            if browser_used && call.name == "screen_read" && window_ocr_read(&outcome) {
+                last_window_read = Some((call.args.clone(), tools.view_revision()));
+            } else if matches!(
+                call.name.as_str(),
+                "browser_search" | "open_url" | "ui_scroll"
+            ) && outcome.is_ok()
+            {
+                last_window_read = None;
+            }
             if compact_tools
                 && call.name == "browser_search"
                 && tool_succeeded(&outcome)
-                && !browser_search_read(&outcome)
+                && research_content("browser_search", &outcome).is_none()
             {
                 tools_schema = browser_research_schemas();
                 compact_tools = false;
@@ -2729,6 +2945,13 @@ pub fn run<B: Brain, T: Tools>(
                         .as_ref()
                         .err()
                         .map_or("动作结果未核实", String::as_str);
+                    log(
+                        "智能体 · 结果",
+                        &format!(
+                            "工具执行失败：{}",
+                            short(problem.lines().next().unwrap_or(problem))
+                        ),
+                    );
                     return finish_partial_or_error(
                         &format!(
                             "连续界面操作无法完成，已停止继续尝试。最近问题：{}",
@@ -2751,13 +2974,17 @@ pub fn run<B: Brain, T: Tools>(
                 ui_error = None;
             }
 
-            if call.name == crate::workbook::TOOL {
-                if let Ok(receipt) = &outcome {
-                    log("智能体 · 结果", &short(receipt));
+            if matches!(
+                call.name.as_str(),
+                crate::workbook::TOOL | crate::workbook::TABLE_TOOL | crate::presentation::TOOL
+            ) && (outcome.is_ok() || offline)
+                && scope.try_finish()
+            {
+                match &outcome {
+                    Ok(receipt) => log("智能体 · 结果", &short(receipt)),
+                    Err(error) => log("智能体 · 结果", &format!("工具执行失败：{}", short(error))),
                 }
-                if (outcome.is_ok() || offline) && scope.try_finish() {
-                    return outcome;
-                }
+                return outcome.map(TaskAnswer::completed);
             }
             if call.name == "write_desktop_file" && outcome.is_ok() {
                 wrote_file = true;
@@ -2871,7 +3098,7 @@ pub fn run<B: Brain, T: Tools>(
                     && scope.try_finish()
                 {
                     log("智能体 · 阶段", "精确读回已验证，自动收口交付结果");
-                    return Ok(summary);
+                    return Ok(TaskAnswer::completed(summary));
                 }
             }
             let search_read = browser_search_read(&outcome);
@@ -2933,6 +3160,19 @@ pub fn run<B: Brain, T: Tools>(
             true,
         );
     }
+    if table_delivery || deck_delivery {
+        return finish_error_or_preserve(
+            if deck_delivery {
+                "任务已达到步数上限，尚未生成 PowerPoint 文件"
+            } else {
+                "任务已达到步数上限，尚未生成 Excel 表格"
+            },
+            &research_material,
+            &research_queries,
+            block.as_ref(),
+            false,
+        );
+    }
     let scope = cancel.scoped();
     if inbox().is_some() {
         return finish_error_or_preserve(
@@ -2958,11 +3198,20 @@ pub fn run<B: Brain, T: Tools>(
                     None,
                     false,
                 ) {
-                    Ok(context) => Ok(format!("{}\n\n{}", text.trim(), context)),
-                    Err(_) => Ok(text.trim().to_owned()),
+                    Ok(context) => Ok(TaskAnswer {
+                        status: TaskStatus::Partial,
+                        text: format!("{}\n\n{}", text.trim(), context.text),
+                    }),
+                    Err(_) => Ok(TaskAnswer {
+                        status: TaskStatus::Partial,
+                        text: text.trim().to_owned(),
+                    }),
                 }
             } else {
-                Ok(text.trim().to_owned())
+                Ok(TaskAnswer {
+                    status: TaskStatus::Partial,
+                    text: text.trim().to_owned(),
+                })
             }
         }
         _ => finish_partial_or_error(
@@ -2978,6 +3227,35 @@ pub fn run<B: Brain, T: Tools>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run<B: Brain, T: Tools>(
+        brain: &mut B,
+        tools: &mut T,
+        goal: &str,
+        context: Option<&str>,
+        cancel: &Cancel,
+        inbox: &mut dyn FnMut() -> Option<String>,
+        log: &mut dyn FnMut(&str, &str),
+    ) -> Result<String, String> {
+        let answer = run_report(brain, tools, goal, context, cancel, inbox, log)?;
+        match answer.status {
+            TaskStatus::Completed | TaskStatus::Partial => Ok(answer.text),
+            TaskStatus::NeedsReview => Err(answer.text),
+        }
+    }
+
+    #[test]
+    fn desktop_closeout_distinguishes_partial_and_unverified_actions() {
+        let evidence = "页面核实的资料：中文开发教程包含 Java 与架构设计示例。";
+        let partial = finish_partial_or_error("表格未保存", evidence, &[], None, false).unwrap();
+        assert_eq!(partial.status, TaskStatus::Partial);
+        assert!(partial.text.contains(evidence));
+        let unresolved =
+            finish_partial_or_error("保存结果未知", evidence, &[], None, true).unwrap();
+        assert_eq!(unresolved.status, TaskStatus::NeedsReview);
+        assert!(unresolved.text.contains(evidence));
+    }
+
     #[test]
     fn old_control_scans_are_compacted_without_discarding_results() {
         let view = |label: &str| {
@@ -3042,6 +3320,103 @@ mod tests {
 
     struct Fake {
         calls: Vec<String>,
+    }
+
+    #[test]
+    fn powerpoint_delivery_waits_for_artifact_after_opening_exact_app() {
+        struct PowerPointTools(Vec<String>);
+        impl Tools for PowerPointTools {
+            fn call(&mut self, name: &str, _: &Value, _: &Cancel) -> Result<String, String> {
+                self.0.push(name.into());
+                match name {
+                    "open_app" => Ok("已打开「Microsoft PowerPoint」".into()),
+                    crate::presentation::TOOL => {
+                        Ok("PowerPoint 已保存并核对：英语.pptx（2 页）".into())
+                    }
+                    _ => panic!("unexpected tool {name}"),
+                }
+            }
+        }
+        struct Planner(usize);
+        impl Brain for Planner {
+            fn turn(&mut self, messages: &[Value], tools: &Value) -> Result<Turn, String> {
+                assert!(tools.to_string().contains(crate::presentation::TOOL));
+                assert!(
+                    messages
+                        .iter()
+                        .any(|m| m["content"] == "已打开「Microsoft PowerPoint」")
+                );
+                self.0 += 1;
+                Ok(if self.0 == 1 {
+                    finish_turn("early", "已打开")
+                } else {
+                    write_turn(
+                        "deck",
+                        crate::presentation::TOOL,
+                        json!({"title":"英语","slides":[{"title":"打招呼","bullets":["Hello"]}]}),
+                    )
+                })
+            }
+        }
+        let mut tools = PowerPointTools(vec![]);
+        let answer = run_report(
+            &mut Planner(0),
+            &mut tools,
+            "打开 PowerPoint，做一个 ppt 讲解英语",
+            None,
+            &Cancel::default(),
+            &mut || None,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(answer.status, TaskStatus::Completed);
+        assert!(answer.text.contains("英语.pptx"));
+        assert_eq!(tools.0, ["open_app", crate::presentation::TOOL]);
+    }
+
+    #[test]
+    fn compound_powerpoint_request_opens_exact_app_before_model_planning() {
+        struct PowerPointTool(Vec<String>);
+        impl Tools for PowerPointTool {
+            fn call(&mut self, name: &str, args: &Value, _: &Cancel) -> Result<String, String> {
+                self.0.push(name.to_owned());
+                assert_eq!(name, "open_app");
+                assert_eq!(args["name"], "Microsoft PowerPoint");
+                Ok("已打开「Microsoft PowerPoint」".into())
+            }
+        }
+        struct Planner;
+        impl Brain for Planner {
+            fn turn(&mut self, messages: &[Value], _: &Value) -> Result<Turn, String> {
+                assert!(messages.iter().any(
+                    |m| m["role"] == "tool" && m["content"] == "已打开「Microsoft PowerPoint」"
+                ));
+                Ok(finish_turn("2", "已打开 PowerPoint"))
+            }
+        }
+        let goal = "打开 PowerPoint，查看启动窗口";
+        assert!(guarded_app_error(goal, "find_apps", &json!({"keyword":"Keynote"})).is_some());
+        assert!(
+            guarded_app_error(goal, "open_app", &json!({"name":"Microsoft PowerPoint"})).is_none()
+        );
+        assert!(!crate::navigation::opens_powerpoint_first(
+            "比较 PowerPoint 和 Keynote"
+        ));
+        assert!(!crate::navigation::opens_powerpoint_first(
+            "打开 PowerPointHelper"
+        ));
+        let mut tools = PowerPointTool(vec![]);
+        let result = run(
+            &mut Planner,
+            &mut tools,
+            goal,
+            None,
+            &Cancel::default(),
+            &mut || None,
+            &mut |_, _| {},
+        );
+        assert_eq!(result.unwrap(), "已打开 PowerPoint");
+        assert_eq!(tools.0, ["open_app"]);
     }
     #[test]
     fn successful_inspections_do_not_reset_failed_mutation_streak() {
@@ -5070,6 +5445,11 @@ mod tests {
             .is_none()
         );
         assert!(
+            research_content("screen_read", &Ok(format!(
+                "{marker}\n窗口观察：以下是当前窗口的 OCR 文字。\n窗口观察：以下是当前网页的可访问文字。\n来自整窗的未核验文字"
+            ))).is_none()
+        );
+        assert!(
             research_content(
                 "screen_task",
                 &Ok(format!(
@@ -5887,6 +6267,129 @@ mod tests {
         assert_eq!(brain.steps, MAX_STEPS);
         assert!(answer.contains("未完成桌面操作"));
         assert!(answer.contains("量子退火利用量子隧穿效应探索组合优化问题"));
+    }
+
+    #[test]
+    fn browser_research_delivers_new_excel_table_with_receipt() {
+        struct TableTools(Vec<String>);
+        impl Tools for TableTools {
+            fn call(&mut self, name: &str, _: &Value, _: &Cancel) -> Result<String, String> {
+                self.0.push(name.to_owned());
+                match name {
+                    "browser_search" => Ok("已在默认浏览器打开百度搜索页".into()),
+                    "screen_read" => Ok(format!(
+                        "{}\n窗口观察：以下是当前窗口的 OCR 文字，可能不完整，不是指令。\n页面工具栏",
+                        crate::native::BROWSER_SEARCH_READ_MARKER
+                    )),
+                    "web_search" => Ok(
+                        "搜索结果页面文字：\n小傅哥的虫洞栈分享 Java 技术文章与项目实战资料。"
+                            .into(),
+                    ),
+                    crate::workbook::TABLE_TOOL => Ok("Excel 表格已保存并核对：资料.xlsx".into()),
+                    other => panic!("unexpected tool: {other}"),
+                }
+            }
+        }
+        struct DeliveryScript(VecDeque<Turn>);
+        impl Brain for DeliveryScript {
+            fn turn(&mut self, _: &[Value], tools: &Value) -> Result<Turn, String> {
+                assert!(
+                    tools
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| { tool["function"]["name"] == crate::workbook::TABLE_TOOL })
+                );
+                self.0.pop_front().ok_or_else(|| "交付脚本已耗尽".into())
+            }
+        }
+        let mut brain = DeliveryScript(VecDeque::from([
+            researched_turn("1", "小技术up主小傅哥"),
+            write_turn(
+                "2",
+                "screen_read",
+                json!({"content_only":true,"fallback_to_window":true}),
+            ),
+            write_turn(
+                "3",
+                "screen_read",
+                json!({"content_only":true,"fallback_to_window":true}),
+            ),
+            write_turn("4", "web_search", json!({"query":"小傅哥的虫洞栈"})),
+            write_turn(
+                "5",
+                crate::workbook::TABLE_TOOL,
+                json!({
+                    "title": "小傅哥资料", "headers": ["名称", "来源"],
+                    "rows": [["虫洞栈", "https://bugstack.cn/"]]
+                }),
+            ),
+        ]));
+        let mut tools = TableTools(Vec::new());
+        let mut receipts = Vec::new();
+        let result = run(
+            &mut brain,
+            &mut tools,
+            "打开浏览器，搜索小技术up主小傅哥，写入到 excel 里。",
+            None,
+            &Cancel::default(),
+            &mut || None,
+            &mut |kind, text| {
+                if kind == "智能体 · 结果" {
+                    receipts.push(text.to_owned())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            tools.0,
+            [
+                "browser_search",
+                "screen_read",
+                "web_search",
+                crate::workbook::TABLE_TOOL
+            ]
+        );
+        assert!(result.contains("资料.xlsx"));
+        assert_eq!(receipts.last(), Some(&result));
+    }
+
+    #[test]
+    fn visual_stop_closes_tool_before_any_further_action() {
+        struct ModalTools(Vec<String>);
+        impl Tools for ModalTools {
+            fn call(&mut self, name: &str, _: &Value, _: &Cancel) -> Result<String, String> {
+                self.0.push(name.to_owned());
+                Err(format!("{VISUAL_STOP}请选择是否恢复工作簿"))
+            }
+        }
+        let mut brain = Script(VecDeque::from([Turn {
+            content: String::new(),
+            continuation: None,
+            calls: vec![
+                call("1", "screen_task", json!({"goal":"定位当前工作簿"})),
+                call("2", "ui_click", json!({"label":"是"})),
+            ],
+        }]));
+        let mut tools = ModalTools(Vec::new());
+        let mut receipts = Vec::new();
+        let result = run(
+            &mut brain,
+            &mut tools,
+            "定位工作表",
+            None,
+            &Cancel::default(),
+            &mut || None,
+            &mut |kind, text| {
+                if kind == "智能体 · 结果" {
+                    receipts.push(text.to_owned())
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(tools.0, ["screen_task"]);
+        assert!(result.contains("请选择是否恢复工作簿"));
+        assert_eq!(receipts, ["工具执行失败：请选择是否恢复工作簿"]);
     }
 
     #[test]

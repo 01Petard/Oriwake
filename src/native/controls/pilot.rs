@@ -422,7 +422,7 @@ unsafe fn calculator_editor(window: &Owned, cancel: &Cancel) -> Result<Owned, St
             let name = string(node.0, "AXDescription");
             if matches!(
                 name.to_ascii_lowercase().as_str(),
-                "编辑字段" | "edit field" | "entry field"
+                "输入" | "编辑字段" | "edit field" | "entry field"
             ) {
                 if found.is_some() {
                     return Err("计算器存在多个编辑显示区".into());
@@ -2414,6 +2414,8 @@ impl WindowRead {
 }
 // Only a unique top-level, visible AXWebArea with geometry contained in the
 // target window can define a webpage crop. Do not guess browser toolbar sizes.
+pub(in crate::native) const WEB_REGION_UNAVAILABLE: &str = "[WEB_REGION_UNAVAILABLE] ";
+
 fn read_region(
     app: &Owned,
     window: &Owned,
@@ -2473,7 +2475,9 @@ fn read_region(
                     frame_of(node.0).and_then(|region| visible_web_region(frame, region))
                 {
                     if found.is_some() {
-                        return Err("当前窗口有多个可见网页区域，请改为读取整个窗口".into());
+                        return Err(format!(
+                            "{WEB_REGION_UNAVAILABLE}当前窗口有多个可见网页区域，请改为读取整个窗口"
+                        ));
                     }
                     found = Some((Some(node), region));
                 }
@@ -2510,7 +2514,11 @@ fn read_region(
                 }
             }
         }
-        found.ok_or("当前窗口没有唯一可核实的网页正文区域，请改为读取整个窗口".into())
+        found.ok_or_else(|| {
+            format!(
+                "{WEB_REGION_UNAVAILABLE}当前窗口没有唯一可核实的网页正文区域，请改为读取整个窗口"
+            )
+        })
     })
 }
 
@@ -3049,7 +3057,9 @@ fn drive(
                     receipt,
                 });
             }
-            Decision::Stop { note } => return Err(note),
+            Decision::Stop { note } => {
+                return Err(format!("{}{note}", crate::harness::VISUAL_STOP));
+            }
             Decision::Point { x, y, note } => {
                 let at = point(size, x, y)?;
                 if let Some(reference) = &reference {

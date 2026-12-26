@@ -785,6 +785,10 @@ fn window_problem_action(error: &str) -> WindowProblem {
 pub(super) fn chart_check() -> bool {
     std::env::args().nth(1).as_deref() == Some("--check-excel-chart")
 }
+pub(super) fn excel_delivery_check() -> bool {
+    std::env::args().nth(1).as_deref() == Some("--check-browser-excel")
+}
+
 pub(super) fn test_dir() -> PathBuf {
     std::env::temp_dir().join(format!("wali-doc-check-{}", std::process::id()))
 }
@@ -905,6 +909,11 @@ pub(super) unsafe fn check_open(a: &mut App, kind: &str) {
             }
             ("打开 excel", "Excel", Some("com.microsoft.excel"))
         }
+        "--check-open-powerpoint" => (
+            "打开 PowerPoint",
+            "PowerPoint",
+            Some("com.microsoft.powerpoint"),
+        ),
         "--check-open-chrome" => (
             "打开 Google 浏览器",
             "Google 浏览器",

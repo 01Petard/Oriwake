@@ -7,14 +7,16 @@ import subprocess
 import sys
 import tempfile
 import threading
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 
 def main():
     focus_check = sys.argv[1:] == ["--focus"]
-    if sys.argv[1:] and not focus_check:
-        raise SystemExit("Usage: check-screen-read.py [--focus]")
+    excel_check = sys.argv[1:] == ["--excel"]
+    if sys.argv[1:] and not (focus_check or excel_check):
+        raise SystemExit("Usage: check-screen-read.py [--focus | --excel]")
     app = Path(__file__).resolve().parent.parent / "dist/WaLi-Skydive.app/Contents/MacOS/wali-skydive"
     positions = []
     phase = threading.Event()
@@ -110,7 +112,13 @@ poll();
                 self.send_response(204)
                 self.end_headers()
                 return
-            page = focus_fixture if focus_check else fixture
+            page = fixture
+            if excel_check:
+                page = b"""<!doctype html><meta charset="utf-8"><title>Browser delivery fixture</title>
+                <body style="font:bold 48px Arial;color:black;background:white;margin:60px">
+                <p>WALI EXCEL 42</p><p>WALI EXCEL 42</p></body>"""
+            elif focus_check:
+                page = focus_fixture
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(page)))
@@ -125,15 +133,20 @@ poll();
         server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
+            mode = "--check-focus-observation" if focus_check else "--check-screen-read"
+            if excel_check:
+                mode = "--check-browser-excel"
             result = subprocess.run(
                 [
                     str(app),
-                    "--check-focus-observation" if focus_check else "--check-screen-read",
+                    mode,
                     f"http://127.0.0.1:{server.server_port}/",
                 ],
                 timeout=75,
                 env=dict(os.environ, WALI_PERF_LOG=str(performance)),
                 check=False,
+                text=True,
+                stdout=subprocess.PIPE if excel_check else None,
             )
             if focus_check and result.returncode == 0:
                 tab_seen.wait(2)
@@ -153,8 +166,29 @@ poll();
                 record = json.loads(line)
                 if record["kind"] in kinds and record["phase"] != "end":
                     print(record["kind"], record["phase"], record["elapsed_ms"], "ms", record["metrics"])
+        if excel_check:
+            print(result.stdout, end="")
         if result.returncode:
             return result.returncode
+        if excel_check:
+            prefix = "WALI_EXCEL_FILE "
+            file = Path(json.loads(next(
+                line[len(prefix):] for line in result.stdout.splitlines() if line.startswith(prefix)
+            )))
+            assert file.parent.parent.resolve() == Path(tempfile.gettempdir()).resolve()
+            assert file.parent.name.startswith("wali-doc-check-") and file.name == "桌面交付验证.xlsx"
+            try:
+                with zipfile.ZipFile(file) as workbook:
+                    strings = workbook.read("xl/sharedStrings.xml").decode()
+                    sheet = workbook.read("xl/worksheets/sheet1.xml").decode()
+                assert "WALI EXCEL 42" in strings
+                assert f"http://127.0.0.1:{server.server_port}/" in strings
+                assert 'r="A2"' in sheet and 'r="B2"' in sheet
+                print("Browser-to-Excel verified: observed text and source URL in the saved workbook")
+            finally:
+                file.unlink()
+                file.parent.rmdir()
+            return 0
         if focus_check:
             assert focus_events == [(1, "first"), (2, "second"), (3, "first")]
             assert tabs == [3], "Expected exactly one Tab, from the fresh model observation"
