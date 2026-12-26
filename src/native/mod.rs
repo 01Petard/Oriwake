@@ -1893,6 +1893,15 @@ pub fn run() {
             if matches!(arg(1), Some("--check-screen-read" | "--check-browser-excel")) {
                 return workflow::check_ui_loop(&mut a, cli.get(2).cloned(), false);
             }
+            if arg(1) == Some("--check-vision-targets") {
+                let fixture = cli.get(2).cloned().unwrap_or_default();
+                let mode = cli.get(3).cloned().unwrap_or_else(|| "standard".into());
+                workflow::check_vision_targets(&fixture, &mode);
+                return;
+            }
+            if arg(1) == Some("--check-browser-sources") {
+                return workflow::check_browser_sources(&mut a, cli.get(2).cloned());
+            }
             if arg(1) == Some("--check-focus-observation") {
                 let fixture = cli.get(2).expect("需要本地测试页面地址");
                 return workflow::check_ui_loop(&mut a, Some(fixture.clone()), true);

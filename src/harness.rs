@@ -155,6 +155,12 @@ pub fn schemas() -> Value {
             &["query"]
         ),
         func(
+            "browser_tabs",
+            "管理默认浏览器窗口的标签页：list 列出当前标签页；open 新建标签页；switch 按标题关键字切换到唯一匹配的标签页；close 关闭当前标签页。操作后核对窗口标题。",
+            json!({"action": {"type": "string", "enum": ["list", "open", "switch", "close"]}, "title": {"type": "string", "description": "switch 时的标签页标题关键字"}}),
+            &["action"]
+        ),
+        func(
             "open_url",
             "在默认浏览器打开一个 http 或 https 网址。",
             json!({"url": {"type": "string", "description": "完整网址"}}),
@@ -475,6 +481,7 @@ fn browser_schemas_for(include_research: bool) -> Value {
                     "open_app"
                         | "find_apps"
                         | "browser_search"
+                        | "browser_tabs"
                         | "open_url"
                         | "web_search"
                         | "read_page"
@@ -577,6 +584,7 @@ fn window_tool(name: &str) -> bool {
                 | "switch_window"
                 | "open_app"
                 | "browser_search"
+                | "browser_tabs"
                 | "open_url"
                 | "open_file"
                 | "open_folder"
@@ -729,7 +737,7 @@ fn tool_blocked_capabilities(name: &str) -> &'static [CapabilityBlock] {
             &[Accessibility, Window, ScreenLocked, ObservationIncomplete]
         }
         "open_app" => &[Window, AppResolution, ScreenLocked, ObservationIncomplete],
-        "browser_search" | "open_url" | "open_file" | "open_folder" => {
+        "browser_search" | "browser_tabs" | "open_url" | "open_file" | "open_folder" => {
             &[Window, Accessibility, ScreenLocked, ObservationIncomplete]
         }
         "find_apps" => &[AppResolution],

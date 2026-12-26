@@ -410,6 +410,34 @@ unsafe fn read_text(handler: &AnyObject, query: &str) -> Option<Vec<crate::scene
     }
     Some(zones)
 }
+// Run the local Vision text recognizer over a PNG/JPEG file produced by the
+// system screenshot tool. Regions are normalized to the image (origin
+// bottom-left); no pixels leave this process.
+pub(in crate::native) unsafe fn ocr_image_file(path: &str) -> Result<Vec<crate::scene::Region>, String> {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let file: Obj = msg_send![class!(NSString), stringWithUTF8String: path.as_ptr() as *const i8];
+        if file.is_null() {
+            return Err("截图路径无效".into());
+        }
+        // Build the URL from a Rust string so no interior NUL can leak in.
+        let path_str = path.replace('\0', "");
+        let cpath = std::ffi::CString::new(path_str).map_err(|_| "截图路径无效")?;
+        let file: Obj = msg_send![class!(NSString), stringWithUTF8String: cpath.as_ptr()];
+        let url: Obj = msg_send![class!(NSURL), fileURLWithPath: file];
+        if url.is_null() {
+            return Err("无法生成截图文件地址".into());
+        }
+        let image: Obj = msg_send![class!(CIImage), imageWithContentsOfURL: url];
+        if image.is_null() {
+            return Err("无法读取截图图像".into());
+        }
+        let handler: Allocated<AnyObject> = msg_send![class!(VNImageRequestHandler), alloc];
+        let options: Obj = msg_send![class!(NSDictionary), dictionary];
+        let handler: Retained<AnyObject> = msg_send![handler, initWithCIImage: image, options: options];
+        read_text(&handler, "目标").ok_or_else(|| "本地文字识别未返回结果".into())
+    })
+}
+
 pub unsafe fn register() {
     let mut b = ClassBuilder::new(c"WaliOutput", class!(NSObject)).unwrap();
     if let Some(proto) = AnyProtocol::get(c"SCStreamOutput") {

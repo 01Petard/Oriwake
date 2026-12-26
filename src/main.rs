@@ -3,6 +3,7 @@ mod agent;
 mod approval;
 mod artifacts;
 mod binding;
+mod browser_research;
 mod attention;
 mod calculator;
 mod connection;
@@ -28,6 +29,7 @@ mod stream;
 mod task;
 mod workbook;
 mod workbook_edit;
+mod vision_targets;
 mod word;
 fn main() {
     native::run()

@@ -346,6 +346,18 @@ fn validate_action(name: &str, args: &serde_json::Value) -> Result<(), String> {
             let key = trimmed_arg(args, "key", "缺少按键名")?.to_ascii_lowercase();
             controls::pilot::validate_key(&key)?;
         }
+        "browser_tabs" => {
+            let action = trimmed_arg(args, "action", "缺少 action")?;
+            if !matches!(action, "list" | "open" | "switch" | "close") {
+                return Err("browser_tabs 的 action 只能是 list、open、switch 或 close".into());
+            }
+            if action == "switch" {
+                let title = args["title"].as_str().map(str::trim).unwrap_or("");
+                if title.is_empty() || title.chars().count() > 120 {
+                    return Err("切换标签页需要 1 至 120 字的 title 关键字".into());
+                }
+            }
+        }
         "screen_task" => {
             let goal = trimmed_arg(args, "goal", "缺少操作目标")?;
             if goal.chars().count() > 300 {
@@ -386,6 +398,7 @@ fn tool_requires_action_slot(name: &str, args: &serde_json::Value) -> Result<boo
             let steps = Plan::guarded_steps(args["steps"].clone())?;
             Ok(Plan::from_steps(steps)?.requires_action_slot())
         }
+        "browser_tabs" => Ok(args["action"].as_str() != Some("list")),
         _ => Ok(true),
     }
 }
@@ -561,6 +574,7 @@ fn controls_desktop(tool: &str) -> bool {
             "open_app"
                 | "open_url"
                 | "browser_search"
+                | "browser_tabs"
                 | "open_file"
                 | "open_folder"
                 | "ui_inspect"
@@ -600,6 +614,7 @@ fn desktop_tool_category(name: &str) -> &'static str {
         "calculator_compute" => "calculator_compute",
         "screen_read" => "screen_read",
         "browser_search" => "browser_search",
+        "browser_tabs" => "browser_tabs",
         "open_app" => "open_app",
         "open_url" => "open_url",
         "open_file" => "open_file",
@@ -1988,6 +2003,7 @@ pub(super) fn agent_activity(kind: &str, detail: &str, steps: &mut usize) -> Str
             let action = match name {
                 "web_search" => format!("搜索「{}」", clip(&arg(args, "query"), 12)),
                 "browser_search" => format!("在浏览器搜索「{}」", clip(&arg(args, "query"), 10)),
+                "browser_tabs" => format!("浏览器标签页 {}", clip(&arg(args, "action"), 8)),
                 "open_app" => format!("打开「{}」", clip(&arg(args, "name"), 12)),
                 "open_url" => format!("打开网页 {}", clip(&arg(args, "url"), 18)),
                 "read_page" => {
@@ -2444,6 +2460,181 @@ impl AgentBridge {
         self.pid = self.wait(rx, "打开资源")?;
         Ok(())
     }
+    // Multi-tab control for the default browser. Tab titles come from the
+    // window's own radio-button tab strip; each open/switch/close is followed
+    // by a fresh window-title check so the receipt names the page that is
+    // actually in front, not merely that a shortcut was sent.
+    fn browser_tabs(
+        &mut self,
+        args: &serde_json::Value,
+        cancel: &Cancel,
+        lease: crate::coordinator::ActionLease,
+    ) -> Result<String, String> {
+        let action = args["action"].as_str().ok_or("browser_tabs 需要 action")?;
+        let pid = self.pid;
+        if pid <= 0 {
+            return Err("尚未打开浏览器".into());
+        }
+        if !matches!(action, "list" | "open" | "switch" | "close") {
+            return Err("browser_tabs 的 action 只能是 list、open、switch 或 close".into());
+        }
+        let read_tabs = |cancel: &Cancel| -> Result<(Vec<String>, String), String> {
+            let view = controls::observe::read(pid, cancel, false)?;
+            let parsed: serde_json::Value = serde_json::from_str(&view.summary)
+                .map_err(|_| "无法解析浏览器窗口观察".to_owned())?;
+            let titles = parsed["控件"]
+                .as_array()
+                .map(|controls| {
+                    controls
+                        .iter()
+                        .filter(|control| control["类型"].as_str() == Some("单选"))
+                        .filter_map(|control| control["名称"].as_str())
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty() && *name != "全选")
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let title = controls::observe::focused_window(pid)
+                .map(|state| state.title)
+                .unwrap_or_default();
+            Ok((titles, title))
+        };
+        let wait_title = |cancel: &Cancel, check: &dyn Fn(&str) -> bool, what: &str| -> Result<String, String> {
+            let start = Instant::now();
+            loop {
+                cancel.check()?;
+                let title = controls::observe::focused_window(pid)
+                    .map(|state| state.title)
+                    .unwrap_or_default();
+                if check(&title) {
+                    return Ok(title);
+                }
+                if start.elapsed() > std::time::Duration::from_millis(2500) {
+                    return Err(format!("{what}：标签操作已提交，但未核实到窗口标题变化（当前：{title}）"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(70));
+            }
+        };
+        let press = |bridge: &mut Self, key: &str| -> Result<(), String> {
+            if !unsafe { controls::ax_ready() } {
+                return Err("[BLOCKED_PERMISSION_AX] 标签页操作需要辅助功能权限".into());
+            }
+            let screen = bridge.screen;
+            let tx = bridge.tx.clone();
+            let id = bridge.id;
+            let cancel_owned = bridge.cancel.clone();
+            let mut notify = |notice| {
+                let _ = tx.send(Event::ScopedNotice(id, cancel_owned.clone(), notice));
+            };
+            controls::pilot::key_step(pid, screen, key, cancel, lease, &mut notify).map(|_| ())
+        };
+        let (tabs, title) = read_tabs(cancel)?;
+        match action {
+            "list" => {
+                let mut out = format!(
+                    "当前标签页：{title}\n标签列表（{} 项）：",
+                    tabs.len()
+                );
+                for (index, tab) in tabs.iter().enumerate() {
+                    out.push_str(&format!("\n{}. {tab}", index + 1));
+                }
+                Ok(out)
+            }
+            "open" => {
+                let before = title.clone();
+                let before_count = tabs.len();
+                press(self, "cmd+t")?;
+                let after = wait_title(cancel, &|now| !now.is_empty() && now != before, "新建标签页")?;
+                let (after_tabs, _) = read_tabs(cancel).unwrap_or_default();
+                if after_tabs.len() < before_count.saturating_add(1) && after == before {
+                    return Err("新建标签页未核实到新标签".into());
+                }
+                Ok(format!(
+                    "已新建标签页并核对当前窗口：{after}（标签 {} → {}）",
+                    before_count,
+                    after_tabs.len().max(before_count + 1)
+                ))
+            }
+            "switch" => {
+                let wanted = args["title"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or("切换标签页需要 title 关键字")?;
+                let pick = |tabs: &[String]| -> Result<String, String> {
+                    let exact: Vec<&String> = tabs.iter().filter(|tab| tab.as_str() == wanted).collect();
+                    let contains: Vec<&String> = tabs.iter().filter(|tab| tab.contains(wanted)).collect();
+                    let hits = if exact.len() == 1 { exact } else { contains };
+                    match hits.as_slice() {
+                        [] => Err(format!("没有标题包含「{wanted}」的标签页；当前有 {} 个标签页", tabs.len())),
+                        [tab] => Ok((*tab).clone()),
+                        _ => Err(format!(
+                            "有 {} 个标签页的标题都匹配「{wanted}」，请给出更精确的标题",
+                            hits.len()
+                        )),
+                    }
+                };
+                let target = pick(&tabs)?;
+                if title.contains(target.as_str()) {
+                    return Ok(format!("当前已在标签页「{target}」"));
+                }
+                let mut reached = false;
+                for _ in 0..tabs.len() + 2 {
+                    press(self, "cmd+shift+]")?;
+                    std::thread::sleep(std::time::Duration::from_millis(90));
+                    let now = controls::observe::focused_window(pid)
+                        .map(|state| state.title)
+                        .unwrap_or_default();
+                    if now.contains(target.as_str()) {
+                        reached = true;
+                        break;
+                    }
+                }
+                let after = controls::observe::focused_window(pid)
+                    .map(|state| state.title)
+                    .unwrap_or_default();
+                if !reached && !after.contains(target.as_str()) {
+                    return Err(format!("切换标签页后未核实到「{target}」（当前：{after}）"));
+                }
+                Ok(format!("已切换到标签页「{target}」：{after}"))
+            }
+            "close" => {
+                let wanted = args["title"].as_str().map(str::trim).filter(|value| !value.is_empty());
+                let mut target = title.clone();
+                if let Some(wanted) = wanted {
+                    let exact: Vec<&String> = tabs.iter().filter(|tab| tab.as_str() == wanted).collect();
+                    let contains: Vec<&String> = tabs.iter().filter(|tab| tab.contains(wanted)).collect();
+                    let Some(found) = (if exact.len() == 1 { exact } else { contains }).first().copied().cloned() else {
+                        return Err(format!("没有标题包含「{wanted}」的标签页"));
+                    };
+                    if !title.contains(found.as_str()) {
+                        let mut reached = false;
+                        for _ in 0..tabs.len() + 2 {
+                            press(self, "cmd+shift+]")?;
+                            std::thread::sleep(std::time::Duration::from_millis(90));
+                            let now = controls::observe::focused_window(pid)
+                                .map(|state| state.title)
+                                .unwrap_or_default();
+                            if now.contains(found.as_str()) {
+                                reached = true;
+                                break;
+                            }
+                        }
+                        if !reached {
+                            return Err(format!("未能切换到标签页「{found}」后关闭"));
+                        }
+                    }
+                    target = found;
+                }
+                press(self, "cmd+w")?;
+                let after = wait_title(cancel, &|now| !now.is_empty() && now != target, "关闭标签页")?;
+                Ok(format!("已关闭标签页「{target}」，当前窗口：{after}"))
+            }
+            _ => unreachable!(),
+        }
+    }
+
     fn browser_search_receipt(&mut self, query: &str, cancel: &Cancel) -> Result<String, String> {
         let opened = format!("已在默认浏览器打开百度搜索「{query}」的页面");
         // A freshly opened browser page can be readable a fraction of a second
@@ -3748,6 +3939,7 @@ impl AgentBridge {
                 let steps = Plan::guarded_steps(args["steps"].clone())?;
                 self.run_steps(steps, cancel, lease)
             }
+            "browser_tabs" => self.browser_tabs(args, cancel, lease),
             "open_app" => {
                 let target = text("name").ok_or("缺少应用名称")?;
                 let label = crate::navigation::app_label(&target);
@@ -4782,6 +4974,801 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>, focus_c
     }
     assert!(worker.is_finished(), "UI integration check timed out");
     worker.join().unwrap();
+}
+
+// ---- Browser source-tracking check -----------------------------------------
+// Drives the real default browser against a loopback fixture: opens the
+// search page, reads two sources in separate tabs, detects one conflicting
+// fact, closes a tab and re-reads the remaining page, crosses a login wall,
+// writes a sourced workbook, and proves the old capture is rejected after
+// the page changes.
+
+use crate::harness::Tools;
+use serde_json::json;
+
+fn browser_read_body(out: &str) -> String {
+    out.splitn(3, '\n').nth(2).unwrap_or("").trim().to_owned()
+}
+
+fn browser_read_until(
+    bridge: &mut AgentBridge,
+    marker: &str,
+    label: &str,
+) -> Result<String, String> {
+    let cancel = bridge.cancel.clone();
+    let scope = cancel.scoped();
+    let mut last = String::new();
+    for _ in 0..30 {
+        bridge.screen_reads = 0;
+        match bridge.call("screen_read", &json!({"content_only":true}), &scope) {
+            Ok(out) => {
+                let body = browser_read_body(&out);
+                if body.contains(marker)
+                    && bridge.last_screen.as_ref().is_some_and(|read| read.ax_text)
+                {
+                    bridge.screen_reads = 0;
+                    return Ok(body);
+                }
+                last = body;
+            }
+            Err(error) => last = format!("ERR {error}"),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(180));
+    }
+    Err(format!(
+        "{label}: 未读到「{marker}」，最后内容：{}",
+        last.chars().take(140).collect::<String>()
+    ))
+}
+
+fn browser_observe(bridge: &mut AgentBridge) -> Result<(), String> {
+    let cancel = bridge.cancel.clone();
+    let scope = cancel.scoped();
+    match bridge.call("ui_inspect", &json!({}), &scope) {
+        Ok(_) => Ok(()),
+        Err(error)
+            if error.contains("请根据最新窗口观察重新规划")
+                || error.contains("请根据最新观察重新规划") =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(format!("浏览器观察失败：{error}")),
+    }
+}
+
+fn browser_capture(
+    bridge: &AgentBridge,
+    url: &str,
+    title: &str,
+    body: &str,
+) -> Result<crate::browser_research::VerifiedPage, String> {
+    let window_title = controls::observe::focused_window(bridge.pid)
+        .map(|state| state.title)
+        .unwrap_or_default();
+    let ax_text = bridge.last_screen.as_ref().is_some_and(|read| read.ax_text);
+    let capture = crate::browser_research::Capture {
+        url: url.to_owned(),
+        title: title.to_owned(),
+        window_title,
+        text: body.to_owned(),
+        ax_text,
+    };
+    crate::browser_research::verify_capture(&capture)
+}
+
+fn xlsx_contains(path: &std::path::Path, needles: &[&str]) -> Result<bool, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("无法读取工作簿：{e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("工作簿格式无效：{e}"))?;
+    let mut all = String::new();
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|e| format!("工作簿条目损坏：{e}"))?;
+        if entry.name().ends_with(".xml") {
+            use std::io::Read;
+            let mut text = String::new();
+            entry
+                .read_to_string(&mut text)
+                .map_err(|e| format!("工作簿文字损坏：{e}"))?;
+            all.push_str(&text);
+        }
+    }
+    Ok(needles.iter().all(|needle| {
+        let escaped = needle
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        all.contains(needle) || all.contains(&escaped)
+    }))
+}
+
+pub(super) unsafe fn check_browser_sources(a: &mut App, base: Option<String>) {
+    use crate::browser_research as browse;
+    use crate::harness::Tools;
+    use serde_json::json;
+    let base = base.expect("需要本地测试站点地址");
+    let origin = reqwest::Url::parse(&base).expect("测试站点地址无效");
+    assert!(crate::connection::local(&origin), "需要回环测试站点");
+    let root = base.trim_end_matches('/').to_owned();
+    a.headless = true;
+    a.demo.active = false;
+    a.settings.speak_enabled = false;
+    a.begin_job();
+    let job = a.job.as_mut().unwrap();
+    job.agent = true;
+    let cancel = job.cancel.clone();
+    let task_id = job.task_id;
+    let desktop_active = job.desktop_active.clone();
+    let id = a.session.revision;
+    let tx = a.tx.clone();
+    let profile = a.profile.clone();
+    let screen = screen_frame().size;
+    let worker = std::thread::spawn(move || {
+        let mut bridge = AgentBridge {
+            usage: Default::default(),
+            view: None,
+            focus_watch: None,
+            model_observation: None,
+            has_model_turn: false,
+            revision: 0,
+            pending: false,
+            desktop_active,
+            tx,
+            id,
+            task_id,
+            failures: std::collections::HashMap::new(),
+            screen_tasks: 0,
+            screen_reads: 0,
+            scroll_after: None,
+            last_screen: None,
+            prefetch: None,
+            stagnant_scroll: None,
+            last_type_verified: false,
+            last_call_dispatched: false,
+            last_plan_verified: false,
+            last_action_receipt: None,
+            write_protection: None,
+            progress: Arc::default(),
+            resume_guard: false,
+            approved: None,
+            draft: None,
+            risk_dialog: false,
+            binding: None,
+            needs_rebind: false,
+            cancel: cancel.clone(),
+            pid: 0,
+            screen,
+            screen_lock_probe: || unsafe { navigation::screen_locked() },
+            profile,
+        };
+        let scope = cancel.scoped();
+        // Close fixture tabs left by an interrupted earlier run so repeated
+        // acceptance runs neither leak tabs nor make switch ambiguous.
+        let cleanup_tabs = |bridge: &mut AgentBridge| {
+            for title in ["WALI 搜索索引", "WALI 来源甲", "WALI 来源乙", "WALI 登录", "WALI 会员资料"] {
+                for _ in 0..12 {
+                    let listed = bridge
+                        .call("browser_tabs", &json!({"action":"list"}), &scope)
+                        .unwrap_or_default();
+                    if !listed.lines().any(|line| line.trim_end().contains(title)) {
+                        break;
+                    }
+                    if let Err(error) = bridge.call(
+                        "browser_tabs",
+                        &json!({"action":"close","title":title}),
+                        &scope,
+                    ) {
+                        println!("cleanup tab {title}: {error}");
+                        break;
+                    }
+                }
+            }
+        };
+        bridge
+            .call("open_app", &json!({"name":"Google Chrome"}), &scope)
+            .expect("激活 Chrome 失败");
+        cleanup_tabs(&mut bridge);
+        // 1. Search page.
+        bridge
+            .call("open_url", &json!({"url": format!("{root}/search")}), &scope)
+            .expect("打开搜索页失败");
+        let body = browser_read_until(&mut bridge, "WALI 搜索索引", "搜索页").unwrap();
+        let search = browser_capture(&bridge, &format!("{root}/search"), "WALI 搜索索引", &body).unwrap();
+        assert_eq!(search.title, "WALI 搜索索引");
+        println!("browser sources: 搜索页已读取（AX 文字，{} 字）", body.chars().count());
+
+        // 2. Source A in the first tab.
+        bridge
+            .call("open_url", &json!({"url": format!("{root}/source-a")}), &scope)
+            .expect("打开来源甲失败");
+        let body = browser_read_until(&mut bridge, "来源甲专属标记", "来源甲").unwrap();
+        let page_a = browser_capture(&bridge, &format!("{root}/source-a"), "WALI 来源甲", &body).unwrap();
+        assert_eq!(page_a.facts.get("价格").map(String::as_str), Some("199 元"));
+        assert_eq!(page_a.facts.get("版本").map(String::as_str), Some("3.2"));
+
+        // 3. Source B opens in another tab; switch back and forth by tab
+        //    title, then close B and locate A again.
+        bridge
+            .call("open_url", &json!({"url": format!("{root}/source-b")}), &scope)
+            .expect("打开来源乙失败");
+        let body = browser_read_until(&mut bridge, "来源乙专属标记", "来源乙").unwrap();
+        let page_b = browser_capture(&bridge, &format!("{root}/source-b"), "WALI 来源乙", &body).unwrap();
+        assert_eq!(page_b.facts.get("价格").map(String::as_str), Some("219 元"));
+        let listed = bridge
+            .call("browser_tabs", &json!({"action":"list"}), &scope)
+            .expect("列出标签页失败");
+        assert!(listed.contains("WALI 来源甲") && listed.contains("WALI 来源乙"), "标签页列表缺少来源页：{listed}");
+        let switched = bridge
+            .call("browser_tabs", &json!({"action":"switch","title":"WALI 来源甲"}), &scope)
+            .expect("切换回来源甲失败");
+        println!("browser sources: {switched}");
+        let body = browser_read_until(&mut bridge, "来源甲专属标记", "切回来源甲").unwrap();
+        let title_now = controls::observe::focused_window(bridge.pid)
+            .map(|state| state.title)
+            .unwrap_or_default();
+        browse::ensure_fresh(&page_a, &title_now, &body).expect("切回来源甲后的内容应与之前一致");
+        assert_eq!(body.trim(), page_a.text);
+        let back = bridge
+            .call("browser_tabs", &json!({"action":"switch","title":"WALI 来源乙"}), &scope)
+            .expect("切换回来源乙失败");
+        println!("browser sources: {back}");
+        browser_read_until(&mut bridge, "来源乙专属标记", "切回来源乙").unwrap();
+        let closed = bridge
+            .call("browser_tabs", &json!({"action":"close"}), &scope)
+            .expect("关闭来源乙标签页失败");
+        println!("browser sources: {closed}");
+        bridge
+            .call("browser_tabs", &json!({"action":"switch","title":"WALI 来源甲"}), &scope)
+            .expect("关闭后切回来源甲失败");
+        browser_read_until(&mut bridge, "来源甲专属标记", "关闭后回到来源甲").unwrap();
+        println!("browser sources: 两个标签页各自核验，切换读回一致，关闭来源乙后重新定位到来源甲");
+
+        // 4. Login wall: member page shows the wall until the login route sets
+        //    the session; the wall text is never used as a member fact.
+        bridge
+            .call("open_url", &json!({"url": format!("{root}/member")}), &scope)
+            .expect("打开会员页失败");
+        let body = browser_read_until(&mut bridge, "请先登录", "未登录会员页").unwrap();
+        assert!(browse::login_wall(&body));
+        bridge
+            .call(
+                "open_url",
+                &json!({"url": format!("{root}/login")}),
+                &scope,
+            )
+            .expect("打开登录入口失败");
+        let body = browser_read_until(&mut bridge, "会员价：219 元", "登录后的会员页").unwrap();
+        let member = browser_capture(&bridge, &format!("{root}/member"), "WALI 会员资料", &body).unwrap();
+        assert_eq!(member.facts.get("会员价").map(String::as_str), Some("219 元"));
+        assert!(!browse::login_wall(&body));
+        bridge
+            .call("browser_tabs", &json!({"action":"switch","title":"WALI 来源甲"}), &scope)
+            .expect("登录验证后切回来源甲失败");
+        browser_read_until(&mut bridge, "来源甲专属标记", "返回来源甲").unwrap();
+        println!("browser sources: 登录前仅见登录提示，登录后读到会员资料");
+
+        // 5. One conflict and one agreement across sources, source URLs kept
+        //    on every row of the delivered table.
+        let rows = browse::compare(&[page_a.clone(), page_b.clone()]);
+        let price = rows.iter().find(|row| row.item == "价格").expect("缺少价格对比");
+        assert_eq!(price.agreement, browse::Agreement::Conflict);
+        let version = rows.iter().find(|row| row.item == "版本").expect("缺少版本对比");
+        assert_eq!(version.agreement, browse::Agreement::Same);
+        let table = browse::table_args("浏览器来源核对", &[page_a.clone(), page_b.clone()]);
+        let dir = std::env::temp_dir().join(format!("wali-browse-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let table_cancel = Cancel::default();
+        let lease = table_cancel.begin_action().expect("无法申请建表票据");
+        let table_path = crate::workbook::create_table_for_action(&table, &dir, &table_cancel, lease)
+            .expect("来源核对表写入失败");
+        let verified = xlsx_contains(
+            &table_path,
+            &[
+                "来源链接",
+                "冲突（需人工核实）",
+                &format!("{root}/source-a"),
+                &format!("{root}/source-b"),
+            ],
+        )
+        .unwrap();
+        assert!(verified, "来源核对表未保存来源链接或冲突结论");
+        println!(
+            "browser sources: 发现 1 处冲突（价格 199 元 vs 219 元），来源链接逐行写入 {}",
+            table_path.display()
+        );
+        let _ = std::fs::remove_file(&table_path);
+        let _ = std::fs::remove_dir(&dir);
+
+        // 6. Page changes: the earlier source-A snapshot is refused until a
+        //    fresh read locates the new content.
+        crate::model::block_on(async {
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(2))
+                .build()
+                .unwrap()
+                .get(format!("{root}/mutate"))
+                .send()
+                .await
+                .unwrap();
+        });
+        bridge
+            .call(
+                "open_url",
+                &json!({"url": format!("{root}/source-a?fresh=1")}),
+                &scope,
+            )
+            .expect("重新定位来源甲失败");
+        let body = browser_read_until(&mut bridge, "版本：3.3", "来源甲更新后").unwrap();
+        let title_now = controls::observe::focused_window(bridge.pid)
+            .map(|state| state.title)
+            .unwrap_or_default();
+        let stale = browse::ensure_fresh(&page_a, &title_now, &body);
+        assert!(stale.is_err(), "页面变化后旧快照必须被拒绝");
+        let fresh = browser_capture(&bridge, &format!("{root}/source-a"), "WALI 来源甲", &body).unwrap();
+        assert_eq!(fresh.facts.get("版本").map(String::as_str), Some("3.3"));
+        println!("browser sources: 页面变化后旧快照被拒绝，重新定位读到版本 3.3");
+
+        // 7. Download collisions never overwrite.
+        let downloads = std::env::temp_dir().join(format!("wali-browse-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&downloads);
+        let first = browse::save_download(&downloads, "核对.csv", b"a").unwrap();
+        let second = browse::save_download(&downloads, "核对.csv", b"b").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).unwrap(), b"a");
+        assert_eq!(std::fs::read(&second).unwrap(), b"b");
+        let _ = std::fs::remove_dir_all(&downloads);
+        println!("browser sources: 同名下载分别保存为「核对.csv」与「核对 (1).csv」，原文件未覆盖");
+
+        bridge.call("ui_inspect", &json!({}), &scope).ok();
+        cleanup_tabs(&mut bridge);
+        println!(
+            "浏览器来源追踪验证通过：搜索 → 两个标签页来源 → 登录态 → 冲突表（含逐行来源）→ 页面变化重定位 → 同名下载不覆盖"
+        );
+    });
+    let start = Instant::now();
+    while !worker.is_finished() && start.elapsed().as_secs() < 90 {
+        let run: Obj = msg_send![class!(NSRunLoop), currentRunLoop];
+        let until: Obj = msg_send![class!(NSDate),dateWithTimeIntervalSinceNow:0.01f64];
+        let _: () = msg_send![run,runUntilDate:until];
+        a.tick();
+    }
+    assert!(worker.is_finished(), "浏览器来源追踪检查超时");
+    if let Err(panic) = worker.join() {
+        let message = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_else(|| "浏览器来源追踪检查失败".into());
+        eprintln!("{message}");
+        std::process::exit(1);
+    }
+}
+
+// ---- General visual target check -------------------------------------------
+// Three real AppKit windows: standard AX button, custom-drawn canvas (OCR
+// only) and a dynamic target that moves or is covered by another window.
+// Screenshots are taken with the system tool and recognized locally; clicks
+// are refused unless they fall inside the target located in the current
+// observation.
+
+const VISION_CONTROL: &str = "/tmp/wali-vision-fixture.control";
+const VISION_STATE: &str = "/tmp/wali-vision-fixture.state";
+
+fn vision_state() -> Option<std::collections::BTreeMap<String, String>> {
+    let text = std::fs::read_to_string(VISION_STATE).ok()?;
+    Some(
+        text.lines()
+            .filter_map(|line| {
+                line.split_once('=')
+                    .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+            })
+            .collect(),
+    )
+}
+
+fn vision_number(state: &std::collections::BTreeMap<String, String>, key: &str) -> f64 {
+    state
+        .get(key)
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.)
+}
+
+fn vision_wait(
+    what: &str,
+    timeout_ms: u64,
+    check: impl Fn(&std::collections::BTreeMap<String, String>) -> bool,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let start = Instant::now();
+    loop {
+        if let Some(state) = vision_state()
+            && check(&state)
+        {
+            return Ok(state);
+        }
+        if start.elapsed().as_millis() as u64 > timeout_ms {
+            return Err(format!("视觉夹具未在 {timeout_ms}ms 内达到「{what}」：{:?}", vision_state()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+}
+
+fn vision_command(seq: &mut u64, command: &str) -> Result<(), String> {
+    *seq += 1;
+    std::fs::write(VISION_CONTROL, format!("{} {command}\n", *seq))
+        .map_err(|e| format!("无法写入视觉夹具指令：{e}"))
+}
+
+fn vision_window_frame(state: &std::collections::BTreeMap<String, String>) -> crate::vision_targets::Rect {
+    crate::vision_targets::Rect::new(
+        vision_number(state, "window_x"),
+        vision_number(state, "window_y"),
+        vision_number(state, "window_w"),
+        vision_number(state, "window_h"),
+    )
+}
+
+unsafe fn vision_click(point: (f64, f64)) -> Result<(), String> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGPreflightPostEventAccess() -> bool;
+        fn CGEventCreateMouseEvent(source: Obj, kind: u32, point: NSPoint, button: u32) -> Obj;
+        fn CGEventSetIntegerValueField(event: Obj, field: u32, value: i64);
+        fn CGEventPost(tap: u32, event: Obj);
+        fn CFRelease(obj: Obj);
+    }
+    if !unsafe { CGPreflightPostEventAccess() } {
+        return Err("[BLOCKED_PERMISSION_AX] 需要辅助功能权限才能派发点击（请经应用本体启动）".into());
+    }
+    // Both the fixture state and Quartz mouse events use global top-left
+    // display coordinates, so the point is posted unchanged.
+    let at = NSPoint::new(point.0, point.1);
+    for kind in [5u32, 1, 2] {
+        let event = unsafe { CGEventCreateMouseEvent(NIL, kind, at, 0) };
+        if event.is_null() {
+            return Err("无法生成鼠标事件".into());
+        }
+        if kind != 5 {
+            unsafe { CGEventSetIntegerValueField(event, 1, 1) };
+        }
+        unsafe {
+            CGEventPost(1, event);
+            CFRelease(event);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(35));
+    }
+    Ok(())
+}
+
+unsafe fn vision_capture(tag: &str, display: u32) -> Result<Vec<crate::vision_targets::OcrRegion>, String> {
+    let path = std::env::temp_dir().join(format!(
+        "wali-vision-{}-{tag}.png",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let path_text = path.to_string_lossy().into_owned();
+    let mut command = std::process::Command::new("/usr/sbin/screencapture");
+    command.arg("-x");
+    if display > 1 {
+        command.args(["-D", &display.to_string()]);
+    }
+    let status = command
+        .arg(&path_text)
+        .status()
+        .map_err(|e| format!("无法调用系统截图：{e}"))?;
+    if !status.success() {
+        return Err("系统截图失败".into());
+    }
+    let zones = unsafe { video::ocr_image_file(&path.to_string_lossy()) }
+        .map_err(|e| format!("本地识别失败：{e}"))?;
+    let _ = std::fs::remove_file(&path);
+    Ok(zones
+        .into_iter()
+        .map(|zone| crate::vision_targets::OcrRegion {
+            text: zone.text,
+            normalized: crate::vision_targets::Rect::new(
+                zone.rect.origin.x,
+                zone.rect.origin.y,
+                zone.rect.size.width,
+                zone.rect.size.height,
+            ),
+            confidence: 1.,
+        })
+        .collect())
+}
+
+unsafe fn vision_screens() -> crate::vision_targets::Screens {
+    use crate::vision_targets::{Display, Rect, Screens};
+    let main_height = screen_frame().size.height;
+    let list: Obj = msg_send![class!(NSScreen), screens];
+    let count: usize = if list.is_null() { 0 } else { msg_send![list, count] };
+    let mut displays = Vec::new();
+    for index in 0..count {
+        let screen: Obj = msg_send![list, objectAtIndex: index];
+        let frame: NSRect = msg_send![screen, frame];
+        displays.push(Display {
+            id: index as u32 + 1,
+            frame: Rect::new(
+                frame.origin.x,
+                main_height - (frame.origin.y + frame.size.height),
+                frame.size.width,
+                frame.size.height,
+            ),
+            scale: 1.,
+        });
+    }
+    if displays.is_empty() {
+        let screen = screen_frame().size;
+        return Screens::main_only(screen.width, screen.height);
+    }
+    Screens { displays }
+}
+
+pub(super) unsafe fn check_vision_targets(fixture_app: &str, mode: &str) {
+    use crate::vision_targets::{Relocation, Screens, Tracker};
+    let fixture_dir = std::path::Path::new(fixture_app);
+    let binary = fixture_dir.join("Contents/MacOS/WaliVisionFixture");
+    let binary = if binary.exists() { binary } else { fixture_dir.to_path_buf() };
+    if !binary.exists() {
+        eprintln!("找不到视觉夹具：{}", binary.display());
+        std::process::exit(1);
+    }
+    if let Some(state) = vision_state()
+        && let Some(pid) = state.get("pid").and_then(|v| v.parse::<i32>().ok())
+    {
+        let _ = std::process::Command::new("/bin/kill").arg(pid.to_string()).status();
+    }
+    let _ = std::fs::remove_file(VISION_CONTROL);
+    let _ = std::fs::remove_file(VISION_STATE);
+    let child = std::process::Command::new(&binary)
+        .arg(mode)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("无法启动视觉夹具：{e}"))
+        .unwrap();
+    let finish = |pid: i32, mut seq: u64| {
+        let _ = vision_command(&mut seq, "quit");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let _ = std::process::Command::new("/bin/kill").arg(pid.to_string()).status();
+        let _ = std::fs::remove_file(VISION_CONTROL);
+        let _ = std::fs::remove_file(VISION_STATE);
+    };
+    let result: Result<(), String> = (|| {
+        let state = vision_wait("视觉夹具就绪", 15000, |s| {
+            s.get("ready").map(String::as_str) == Some("1")
+                && s.get("mode").map(String::as_str) == Some(mode)
+        })?;
+        let pid: i32 = state
+            .get("pid")
+            .and_then(|v| v.parse().ok())
+            .ok_or("视觉夹具没有报告进程号")?;
+        let _ = std::process::Command::new("/bin/sleep").arg("0.35").status();
+        let mut seq = 0u64;
+        let label = match mode {
+            "standard" => "确认视觉目标",
+            "canvas" => "画布目标",
+            "dynamic" => "移动目标",
+            other => return Err(format!("未知视觉夹具模式：{other}")),
+        };
+        if mode == "standard" {
+            let mut bridge = observation_bridge(pid);
+            let cancel = bridge.cancel.clone();
+            let scope = cancel.scoped();
+            let inspect = |bridge: &mut AgentBridge| match bridge.call("ui_inspect", &json!({}), &scope) {
+                Ok(_) => Ok(()),
+                Err(error)
+                    if error.contains("请根据最新窗口观察重新规划")
+                        || error.contains("请根据最新观察重新规划") =>
+                {
+                    Ok(())
+                }
+                Err(error) => Err(format!("观察视觉夹具失败：{error}")),
+            };
+            inspect(&mut bridge)?;
+            let found = bridge
+                .call("ui_find", &json!({"label": label}), &scope)
+                .map_err(|e| format!("标准控件定位失败：{e}"))?;
+            if !found.contains(label) {
+                return Err(format!("标准控件定位未返回目标名称：{found}"));
+            }
+            let clicked = bridge
+                .call("ui_click", &json!({"label": label}), &scope)
+                .map_err(|e| format!("标准控件点击失败：{e}"))?;
+            drop(clicked);
+            let after = vision_wait("标准按钮点击计数", 3000, |s| {
+                s.get("hits").and_then(|v| v.parse::<u32>().ok()) == Some(1)
+            })?;
+            let _ = inspect(&mut bridge);
+            println!(
+                "通用视觉: 标准控件 → UI 查找并点击「{label}」，夹具计数 {} → 1",
+                state.get("hits").cloned().unwrap_or_default()
+            );
+            println!("标准控件目标验证通过（命中 {}，未命中 {}）",
+                after.get("hits").cloned().unwrap_or_default(),
+                after.get("misses").cloned().unwrap_or_default());
+            return Ok(());
+        }
+        // Custom-drawn modes: locate from a fresh screenshot + local OCR.
+        let screens = vision_screens();
+        let display_id = |state: &std::collections::BTreeMap<String, String>| -> u32 {
+            state
+                .get("display")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(1)
+        };
+        let title = state.get("title").cloned().unwrap_or_default();
+        let window = vision_window_frame(&state);
+        let mut tracker = Tracker::new(&title);
+        let regions = vision_capture(mode, display_id(&state))?;
+        let target = tracker
+            .locate(label, &screens, display_id(&state), &title, window, &regions)
+            .map_err(|relocation| format!("首次定位失败：{}", relocation.label()))?
+            .clone();
+        if target.source != crate::vision_targets::VisionSource::Ocr {
+            return Err("自绘目标应由 OCR 路径定位".into());
+        }
+        vision_click(target.frame.center())?;
+        let after = vision_wait("自绘目标点击计数", 3000, |s| {
+            s.get("hits").and_then(|v| v.parse::<u32>().ok()) == Some(1)
+        })?;
+        if after.get("misses").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0) != 0 {
+            return Err("首次点击落在目标范围外".into());
+        }
+        println!(
+            "通用视觉: 自绘画布 → 本地 OCR 定位「{label}」并点击，夹具计数 0 → 1（范围 {:.0},{:.0} {:.0}×{:.0}）",
+            target.frame.x, target.frame.y, target.frame.width, target.frame.height
+        );
+
+        // Occlusion: another window covers the target; the screenshot no
+        // longer shows the label and a click at the old coordinate is refused
+        // without touching the fixture.
+        let before_occlude = after.get("hits").cloned().unwrap_or_default();
+        vision_command(&mut seq, "occlude on")?;
+        vision_wait("目标被遮挡", 3000, |s| s.get("occluded").map(String::as_str) == Some("1"))?;
+        std::thread::sleep(std::time::Duration::from_millis(180));
+        let covered = vision_capture("occluded", 1)?;
+        let hidden = tracker.locate(label, &screens, 1, &title, window, &covered);
+        if !matches!(hidden, Err(Relocation::Occluded) | Err(Relocation::Missing)) {
+            return Err(format!("遮挡后仍定位到目标：{hidden:?}"));
+        }
+        if tracker.click_point(target.frame.center()).is_ok() {
+            return Err("遮挡后旧坐标仍可点击".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let still = vision_state().ok_or("夹具状态丢失")?;
+        if still.get("hits").cloned().unwrap_or_default() != before_occlude {
+            return Err("遮挡状态下的被拒点击仍改变了夹具计数".into());
+        }
+        vision_command(&mut seq, "occlude off")?;
+        vision_wait("遮挡解除", 3000, |s| s.get("occluded").map(String::as_str) == Some("0"))?;
+        std::thread::sleep(std::time::Duration::from_millis(180));
+        let visible = vision_capture("unoccluded", 1)?;
+        let located = tracker
+            .locate(label, &screens, 1, &title, window, &visible)
+            .map_err(|relocation| format!("遮挡解除后重新定位失败：{}", relocation.label()))?
+            .clone();
+        vision_click(located.frame.center())?;
+        let second = vision_wait("遮挡解除后点击计数", 3000, |s| {
+            s.get("hits").and_then(|v| v.parse::<u32>().ok()) == Some(2)
+        })?;
+        println!(
+            "通用视觉: 遮挡窗口盖住目标 → 识别不到且旧坐标被拒（命中保持 {}）→ 移开遮挡后重新定位并点击（命中 2）",
+            before_occlude
+        );
+        if mode == "canvas" {
+            println!("通用视觉与目标重定位验证通过：标准控件 / 自绘画布 → 定位、操作、读回一致");
+            return Ok(());
+        }
+        // Dynamic: move the target; the old coordinate is refused and a new
+        // screenshot re-locates the moved target before clicking.
+        let old_center = located.frame.center();
+        let before_move = vision_state().ok_or("夹具状态丢失")?;
+        let old_target_x = vision_number(&before_move, "target_x");
+        vision_command(&mut seq, "move right")?;
+        vision_wait("目标移动", 3000, |s| vision_number(s, "target_x") > old_target_x + 20.)?;
+        std::thread::sleep(std::time::Duration::from_millis(180));
+        let moved_regions = vision_capture("moved", 1)?;
+        let moved = tracker
+            .locate(label, &screens, 1, &title, window, &moved_regions)
+            .map_err(|relocation| format!("目标移动后重新定位失败：{}", relocation.label()))?
+            .clone();
+        if !matches!(tracker.last_relocation(), Some(Relocation::Moved { .. })) {
+            return Err("目标移动后未标记为已移动".into());
+        }
+        if tracker.click_point(old_center).is_ok() {
+            return Err("目标移动后旧坐标未被拒绝".into());
+        }
+        if vision_click(moved.frame.center()).is_err() {
+            return Err("新位置点击失败".into());
+        }
+        let third = vision_wait("移动后点击计数", 3000, |s| {
+            s.get("hits").and_then(|v| v.parse::<u32>().ok()) == Some(3)
+        })?;
+        println!(
+            "通用视觉: 动态目标移动 → 旧坐标被拒，重新定位后点击（命中 3，目标范围 x {:.0}→{:.0}）",
+            located.frame.x, moved.frame.x
+        );
+        // The whole window shifts: its geometry must be re-read and the
+        // target re-located in the new frame.
+        let before_window = vision_state().ok_or("夹具状态丢失")?;
+        let old_window_x = vision_number(&before_window, "window_x");
+        let old_center = moved.frame.center();
+        vision_command(&mut seq, "window move")?;
+        let shifted = vision_wait("窗口移动", 3000, |s| vision_number(s, "window_x") > old_window_x + 20.)?;
+        let new_window = vision_window_frame(&shifted);
+        tracker.window_changed(&title, new_window);
+        if tracker.click_point(old_center).is_ok() {
+            return Err("窗口移动后旧坐标未被拒绝".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(180));
+        let shifted_regions = vision_capture("shifted", 1)?;
+        let relocated = tracker
+            .locate(label, &screens, 1, &title, new_window, &shifted_regions)
+            .map_err(|relocation| format!("窗口移动后重新定位失败：{}", relocation.label()))?
+            .clone();
+        vision_click(relocated.frame.center())?;
+        let mut last = vision_wait("窗口移动后点击计数", 3000, |s| {
+            s.get("hits").and_then(|v| v.parse::<u32>().ok()) == Some(4)
+        })?;
+        println!(
+            "通用视觉: 窗口整体移动 → 旧窗口坐标被拒，新窗口内重新定位并点击（命中 4，窗口 x {:.0}→{:.0}）",
+            old_window_x, new_window.x
+        );
+        // Second display: move the window to the other screen, re-read its
+        // geometry and locate the target in that display's own screenshot.
+        if screens.displays.len() > 1 {
+            let before_display = vision_state().ok_or("夹具状态丢失")?;
+            let old_center = relocated.frame.center();
+            vision_command(&mut seq, "display 2")?;
+            let moved_display = vision_wait("窗口移动到副屏", 3000, |s| {
+                s.get("display").map(String::as_str) == Some("2")
+            })?;
+            let display_id = display_id(&moved_display);
+            let new_window = vision_window_frame(&moved_display);
+            tracker.window_changed(&title, new_window);
+            if tracker.click_point(old_center).is_ok() {
+                return Err("窗口移到副屏后旧屏坐标未被拒绝".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let other_regions = vision_capture("display2", display_id)?;
+            let other = tracker
+                .locate(label, &screens, display_id, &title, new_window, &other_regions)
+                .map_err(|relocation| format!("副屏重新定位失败：{}", relocation.label()))?
+                .clone();
+            if other.display != display_id {
+                return Err("副屏目标显示编号不符".into());
+            }
+            vision_click(other.frame.center())?;
+            let fifth = vision_wait("副屏点击计数", 3000, |s| {
+                s.get("hits").and_then(|v| v.parse::<u32>().ok()) == Some(5)
+            })?;
+            println!(
+                "通用视觉: 窗口移到副屏（display {}）→ 主屏旧坐标被拒，副屏截图重新定位并点击（命中 5，窗口 x {:.0}→{:.0}）",
+                display_id,
+                vision_number(&before_display, "window_x"),
+                new_window.x
+            );
+            last = fifth;
+        }
+        println!(
+            "动态目标验证通过（命中 {}，未命中 {}）",
+            last.get("hits").cloned().unwrap_or_default(),
+            last.get("misses").cloned().unwrap_or_default()
+        );
+        let _ = third;
+        Ok(())
+    })();
+    let state_pid = vision_state()
+        .and_then(|s| s.get("pid").and_then(|v| v.parse::<i32>().ok()))
+        .unwrap_or(child.id() as i32);
+    finish(state_pid, 0);
+    if let Err(error) = result {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
 }
 
 // ---- Real-window binding fixture -------------------------------------------

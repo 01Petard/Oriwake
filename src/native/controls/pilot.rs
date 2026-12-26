@@ -126,6 +126,8 @@ fn chord(key: &str) -> Option<(u16, u64)> {
         "cmd+comma" | "cmd+," => (43, command),
         "cmd+plus" => (24, command),
         "cmd+minus" => (27, command),
+        "cmd+shift+]" => (30, command | (1 << 17)),
+        "cmd+shift+[" => (33, command | (1 << 17)),
         other => {
             // cmd+<digit> drives app modes (Calculator cmd+2 = 科学), and a
             // bare digit types itself into the focused control.

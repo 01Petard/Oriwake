@@ -129,6 +129,39 @@ SCENARIOS = [
         "timeout": 80,
     },
     {
+        "id": "vision-standard",
+        "title": "通用视觉：标准控件目标",
+        "mode": "command",
+        "args": ["--check-vision-targets", "{vision_fixture}", "standard"],
+        "expect": "标准控件目标验证通过",
+        "timeout": 100,
+    },
+    {
+        "id": "vision-canvas",
+        "title": "通用视觉：自绘画布 OCR 目标（含遮挡）",
+        "mode": "command",
+        "args": ["--check-vision-targets", "{vision_fixture}", "canvas"],
+        "expect": "通用视觉与目标重定位验证通过",
+        "timeout": 100,
+    },
+    {
+        "id": "vision-dynamic",
+        "title": "通用视觉：动态目标移动/遮挡/窗口移动后重定位",
+        "mode": "command",
+        "args": ["--check-vision-targets", "{vision_fixture}", "dynamic"],
+        "expect": "动态目标验证通过",
+        "timeout": 120,
+    },
+    {
+        "id": "browser-sources",
+        "title": "浏览器来源追踪（多标签/登录态/冲突/重定位/下载同名）",
+        "mode": "fixture",
+        "fixture": "sources",
+        "args": ["--check-browser-sources", "{url}"],
+        "expect": "浏览器来源追踪验证通过",
+        "timeout": 120,
+    },
+    {
         "id": "excel-cells",
         "title": "已有 Excel 单元格/公式/数字格式编辑",
         "mode": "command",
@@ -187,8 +220,17 @@ EXCEL_PAGE = b"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>
 <p>WALI EXCEL 42</p><p>WALI EXCEL 42</p></html>"""
 
 
+def source_page(title, lines):
+    body = "".join(f"<p>{line}</p>" for line in lines)
+    return (
+        f'<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>{title}</title>'
+        f'<body style="font:bold 30px Arial;color:black;background:white;margin:50px">'
+        f"{body}</body></html>"
+    ).encode("utf-8")
+
+
 def make_fixture(kind):
-    state = {"phase": False, "requested": 0, "events": [], "tabs": []}
+    state = {"phase": False, "requested": 0, "events": [], "tabs": [], "session": os.urandom(6).hex()}
 
     class Handler(BaseHTTPRequestHandler):
         def body(self, payload, status=200, ctype="text/html; charset=utf-8"):
@@ -220,6 +262,39 @@ def make_fixture(kind):
             if url.path == "/tab":
                 state["tabs"].append(int(query["step"][0]))
                 return self.body(b"", 204)
+            if kind == "sources":
+                mutated = state["phase"]
+                if url.path in ("/", "/search"):
+                    page = source_page("WALI 搜索索引", ["WALI 搜索索引", "来源甲 / 来源乙"])
+                elif url.path == "/source-a":
+                    page = source_page(
+                        "WALI 来源甲",
+                        ["来源甲专属标记", "版本：3.3" if mutated else "版本：3.2", "价格：199 元"],
+                    )
+                elif url.path == "/source-b":
+                    page = source_page(
+                        "WALI 来源乙",
+                        ["来源乙专属标记", "版本：3.2", "价格：219 元"],
+                    )
+                elif url.path == "/mutate":
+                    state["phase"] = True
+                    return self.body(b"", 204)
+                elif url.path == "/member":
+                    cookie = self.headers.get("Cookie", "")
+                    if f"session={state['session']}" in cookie:
+                        page = source_page("WALI 会员资料", ["会员专属内容", "会员价：219 元"])
+                    else:
+                        page = source_page("WALI 登录", ["请先登录后查看会员内容"])
+                elif url.path == "/login":
+                    self.send_response(302)
+                    self.send_header("Set-Cookie", f"session={state['session']}; Path=/")
+                    self.send_header("Location", "/member")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                else:
+                    return self.body(b"not found", 404, "text/plain")
+                return self.body(page)
             page = {"read": READ_PAGE, "focus": FOCUS_PAGE, "excel": EXCEL_PAGE}[kind]
             return self.body(page)
 
@@ -280,6 +355,51 @@ def build_window_fixture():
         )
     if not binary.exists():
         raise RuntimeError("窗口夹具未生成；需要 Xcode 命令行工具中的 swiftc")
+    return bundle
+
+
+def build_vision_fixture():
+    """Compile the three-mode AppKit visual fixture (standard/canvas/dynamic)."""
+    source = ROOT / "scripts/vision_fixture.swift"
+    root = Path(tempfile.gettempdir()) / "wali-vision-fixture-app"
+    bundle = root / "WaliVisionFixture.app"
+    binary = bundle / "Contents/MacOS/WaliVisionFixture"
+    fresh = binary.exists() and binary.stat().st_mtime >= source.stat().st_mtime
+    if not fresh:
+        shutil.rmtree(root, ignore_errors=True)
+        (bundle / "Contents/MacOS").mkdir(parents=True, exist_ok=True)
+        (bundle / "Contents/Info.plist").write_text(
+            """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>cn.xiaofuge.walivisionfixture</string>
+  <key>CFBundleName</key><string>WaliVisionFixture</string>
+  <key>CFBundleExecutable</key><string>WaliVisionFixture</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+"""
+        )
+        subprocess.run(
+            ["swiftc", "-O", "-o", str(binary), str(source), "-framework", "AppKit"],
+            check=True,
+            timeout=240,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            ["codesign", "--force", "--sign", "-", str(bundle)],
+            check=True,
+            timeout=60,
+            capture_output=True,
+            text=True,
+        )
+    if not binary.exists():
+        raise RuntimeError("视觉夹具未生成；需要 Xcode 命令行工具中的 swiftc")
     return bundle
 
 
@@ -531,11 +651,17 @@ def run_one(spec, outcome_log):
             if any("{fixture_app}" in item for item in spec["args"])
             else ""
         )
+        vision_fixture = (
+            str(build_vision_fixture())
+            if any("{vision_fixture}" in item for item in spec["args"])
+            else ""
+        )
         args = [
             item.format(
                 report=str(report),
                 url=(state and url) or "",
                 fixture_app=fixture_app,
+                vision_fixture=vision_fixture,
             )
             for item in spec["args"]
         ]
@@ -617,6 +743,10 @@ def run_one(spec, outcome_log):
                     evidence_line = line.strip()[:200]
                     break
 
+        if spec["mode"] == "command" and spec.get("expect") and evidence_line is None:
+            passed = False
+        if spec["mode"] == "command" and spec.get("expect") and evidence_line is None:
+            passed = False
         verdict = "error" if timed_out else ("pass" if passed else "fail")
         failure = None
         if verdict != "pass":
