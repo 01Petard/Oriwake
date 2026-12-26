@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""Unified acceptance entry: one command, one JSON result, every scenario.
+
+Each scenario is one complete task judged on the same five things:
+  verdict      pass / fail / error
+  outcome      the app's own terminal state (completed, partial, waiting_user,
+               needs_review, taken_over, failed)
+  cost         wall time, model round trips, desktop tool calls
+  artifact     what the user actually received, read back from disk
+  evidence     the verified line that proves it, or the reason it failed
+
+Scenarios that run through the agent also emit a task record from the app
+itself (WALI_ACCEPTANCE_LOG), so the outcome here is the product's own
+decision rather than the runner's guess.
+"""
+
+import argparse
+import json
+import threading
+import time
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import os
+import subprocess
+import sys
+import tempfile
+from urllib.parse import parse_qs, urlparse
+
+ROOT = Path(__file__).resolve().parent.parent
+APP = ROOT / "dist/WaLi-Skydive.app/Contents/MacOS/wali-skydive"
+
+CALCULATOR_GOAL = (
+    "打开计算器，在计算器里计算 888*199+4 并读取主显示区结果。"
+    "只用辅助功能和键盘，不要调用截图或看屏，不打开其它应用。"
+)
+
+SCENARIOS = [
+    {
+        "id": "calculator",
+        "title": "计算器读回主显示区",
+        "mode": "task",
+        "args": ["--run", "{report}", CALCULATOR_GOAL],
+        "expect": "计算器显示结果：888*199+4 = 176716",
+        "timeout": 80,
+    },
+    {
+        "id": "browser-read",
+        "title": "Chrome 读屏与滚动",
+        "mode": "fixture",
+        "fixture": "read",
+        "args": ["--check-screen-read", "{url}"],
+        "expect": "WALI LIVE BETA",
+        "timeout": 90,
+    },
+    {
+        "id": "chrome-focus",
+        "title": "Chrome 焦点变化后重定位",
+        "mode": "fixture",
+        "fixture": "focus",
+        "args": ["--check-focus-observation", "{url}"],
+        "expect": "Chrome stable fresh observation",
+        "timeout": 90,
+    },
+    {
+        "id": "browser-excel",
+        "title": "浏览器内容写入 Excel",
+        "mode": "fixture",
+        "fixture": "excel",
+        "args": ["--check-browser-excel", "{url}"],
+        "expect": "WALI EXCEL 42",
+        "timeout": 90,
+    },
+    {
+        "id": "ppt-open",
+        "title": "PowerPoint 定向启动",
+        "mode": "command",
+        "args": ["--check-open-powerpoint"],
+        "expect": None,
+        "timeout": 60,
+    },
+]
+
+ROWS = "".join(
+    f'<p style="height:96px">WALI FIXTURE ALPHA ROW {index:03}</p>'
+    for index in range(1, 100)
+)
+
+READ_PAGE = (
+    '<html><head><meta charset="utf-8"><title>WALI FIXTURE ALPHA</title></head>'
+    '<body style="font:bold 34px Arial;margin:40px;color:black;background:white">'
+    '<h1>WALI FIXTURE ALPHA</h1><p id="live">WALI LIVE ALPHA</p>' + ROWS +
+    '<script>const poll=setInterval(async()=>{'
+    'const r=await fetch("/phase");'
+    'if(await r.text()==="beta"){document.getElementById("live").textContent="WALI LIVE BETA";'
+    'clearInterval(poll)}},120);</script></body></html>'
+).encode("utf-8")
+
+FOCUS_PAGE = b"""<!doctype html><meta charset="utf-8"><title>WaLi focus fixture</title>
+<button id="first" autofocus>First fixture button</button>
+<button id="second">Second fixture button</button>
+<script>
+let applied = 0;
+const targets = ['first', 'second', 'first'];
+document.addEventListener('keydown', event => {
+    if (event.key === 'Tab') fetch('/tab?step=' + applied);
+});
+async function poll() {
+    const response = await fetch('/focus-request');
+    const step = Number(await response.text());
+    if (step > applied) {
+        const target = document.getElementById(targets[step - 1]);
+        target.focus({preventScroll: true});
+        if (document.activeElement === target) {
+            applied = step;
+            await fetch('/focus-event?step=' + step + '&id=' + target.id);
+        }
+    }
+    setTimeout(poll, 40);
+}
+poll();
+</script>"""
+
+EXCEL_PAGE = b"""<!doctype html><meta charset="utf-8"><title>Browser delivery fixture</title>
+<body style="font:bold 48px Arial;color:black;background:white;margin:60px">
+<p>WALI EXCEL 42</p><p>WALI EXCEL 42</p></body>"""
+
+
+def make_fixture(kind):
+    state = {"phase": False, "requested": 0, "events": [], "tabs": []}
+
+    class Handler(BaseHTTPRequestHandler):
+        def body(self, payload, status=200, ctype="text/html; charset=utf-8"):
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_GET(self):
+            url = urlparse(self.path)
+            query = parse_qs(url.query)
+            if url.path == "/phase":
+                payload = b"beta" if state["phase"] else b"alpha"
+                return self.body(payload, ctype="text/plain")
+            if url.path == "/advance":
+                state["phase"] = True
+                return self.body(b"", 204)
+            if url.path == "/focus-request":
+                return self.body(str(state["requested"]).encode(), ctype="text/plain")
+            if url.path == "/focus":
+                state["requested"] = max(state["requested"], int(query["step"][0]))
+                status = 204 if len(state["events"]) >= state["requested"] else 409
+                return self.body(b"", status)
+            if url.path == "/focus-event":
+                state["events"].append((int(query["step"][0]), query["id"][0]))
+                return self.body(b"", 204)
+            if url.path == "/tab":
+                state["tabs"].append(int(query["step"][0]))
+                return self.body(b"", 204)
+            page = {"read": READ_PAGE, "focus": FOCUS_PAGE, "excel": EXCEL_PAGE}[kind]
+            return self.body(page)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{server.server_port}/", state
+
+
+def read_jsonl(path):
+    if not path.exists():
+        return []
+    rows = []
+    for line in path.read_text().splitlines():
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return rows
+
+
+def cost(records):
+    model = sum(r["kind"] == "agent_model" and r["phase"] == "request" for r in records)
+    desktop = sum(r["kind"] == "desktop_tool" and r["phase"] == "begin" for r in records)
+    return {"model_requests": model, "desktop_tool_calls": desktop}
+
+
+def verify_artifact(stdout):
+    """The Excel scenario prints the saved workbook path; read it back."""
+    prefix = "WALI_EXCEL_FILE "
+    for line in stdout.splitlines():
+        if not line.startswith(prefix):
+            continue
+        path = Path(json.loads(line[len(prefix):]))
+        detail = "未读回工作簿"
+        ok = False
+        if path.is_file():
+            try:
+                with zipfile.ZipFile(path) as workbook:
+                    shared = workbook.read("xl/sharedStrings.xml").decode()
+                    sheet = workbook.read("xl/worksheets/sheet1.xml").decode()
+                ok = "WALI EXCEL 42" in shared and 'r="A2"' in sheet and 'r="B2"' in sheet
+                detail = "工作簿含网页文本与来源链接" if ok else "工作簿内容不匹配"
+            except (KeyError, zipfile.BadZipFile) as error:
+                detail = f"工作簿无法读取：{error}"
+            finally:
+                path.unlink(missing_ok=True)
+                try:
+                    path.parent.rmdir()
+                except OSError:
+                    pass
+        return {"path": str(path), "verified": ok, "detail": detail}
+    return None
+
+
+def run_one(spec, outcome_log):
+    work = Path(tempfile.mkdtemp(prefix=f"wali-accept-{spec['id']}-"))
+    perf = work / "performance.jsonl"
+    accept = work / "acceptance.jsonl"
+    report = work / "report.txt"
+    server = state = None
+    started = time.monotonic()
+    try:
+        if spec["mode"] == "fixture":
+            server, url, state = make_fixture(spec["fixture"])
+        args = [
+            item.format(report=str(report), url=(state and url) or "")
+            for item in spec["args"]
+        ]
+        env = dict(
+            os.environ,
+            WALI_PERF_LOG=str(perf),
+            WALI_ACCEPTANCE_LOG=str(accept),
+        )
+        try:
+            completed = subprocess.run(
+                [str(APP), *args],
+                env=env,
+                timeout=spec["timeout"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            code, stdout, stderr = completed.returncode, completed.stdout, completed.stderr
+            timed_out = False
+        except subprocess.TimeoutExpired as expired:
+            code, timed_out = -1, True
+            stdout = expired.stdout or ""
+            stderr = expired.stderr or ""
+            if isinstance(stdout, bytes):
+                stdout = stdout.decode("utf-8", "replace")
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode("utf-8", "replace")
+        wall = int((time.monotonic() - started) * 1000)
+        combined = stdout + "\n" + stderr
+        outputs = read_jsonl(perf)
+        outcomes = read_jsonl(accept)
+        outcome = outcomes[-1] if outcomes else None
+        for record in outcomes:
+            outcome_log.write(json.dumps({"scenario": spec["id"], **record}, ensure_ascii=False) + "\n")
+
+        artifact = verify_artifact(stdout) if spec["mode"] == "fixture" else None
+
+        # A task run is judged by the app's own terminal state, not by exit code.
+        if spec["mode"] == "task":
+            passed = outcome is not None and outcome["outcome"] == "completed"
+            if passed and spec["expect"] and report.exists():
+                passed = spec["expect"] in report.read_text()
+        else:
+            passed = code == 0
+
+        if spec["mode"] == "fixture":
+            if spec["fixture"] == "excel":
+                passed = passed and bool(artifact and artifact["verified"])
+            elif spec["fixture"] == "focus":
+                passed = passed and [(1, "first"), (2, "second"), (3, "first")] == state["events"]
+                passed = passed and state["tabs"] == [3]
+            elif spec["fixture"] == "read":
+                passed = passed and state["phase"]
+
+        evidence_line = None
+        for line in combined.splitlines():
+            if spec["expect"] and spec["expect"] in line:
+                evidence_line = line.strip()[:200]
+                break
+        if report.exists() and spec["mode"] == "task":
+            for line in report.read_text().splitlines():
+                if spec["expect"] and spec["expect"] in line:
+                    evidence_line = line.strip()[:200]
+                    break
+
+        verdict = "error" if timed_out else ("pass" if passed else "fail")
+        failure = None
+        if verdict != "pass":
+            reason = None
+            for line in combined.splitlines():
+                if line.strip().startswith("panicked") or "assertion" in line.lower():
+                    reason = line.strip()[:300]
+            if timed_out:
+                reason = f"超时 {spec['timeout']}s"
+            elif reason is None:
+                tail = [line for line in combined.splitlines() if line.strip()]
+                reason = tail[-1][:300] if tail else f"退出码 {code}"
+            failure = reason
+        return {
+            "id": spec["id"],
+            "title": spec["title"],
+            "mode": spec["mode"],
+            "verdict": verdict,
+            "outcome": outcome["outcome"] if outcome else None,
+            "duration_ms": outcome["duration_ms"] if outcome else wall,
+            "wall_ms": wall,
+            "artifact": artifact,
+            "evidence": evidence_line,
+            "failure": failure,
+            **cost(outputs),
+        }
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+
+
+def percentile(values, q):
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, int(round(q * (len(ordered) - 1)))))
+    return ordered[index]
+
+
+def summarize(results):
+    total = len(results)
+    passed = [r for r in results if r["verdict"] == "pass"]
+    durations = [r["duration_ms"] for r in passed]
+    return {
+        "total": total,
+        "passed": len(passed),
+        "pass_rate": round(len(passed) / total, 3) if total else 0.0,
+        "pass_duration_ms": {
+            "p50": percentile(durations, 0.5),
+            "p95": percentile(durations, 0.95),
+        },
+        "model_requests_total": sum(r["model_requests"] for r in results),
+        "desktop_tool_calls_total": sum(r["desktop_tool_calls"] for r in results),
+        "outcomes": {r["id"]: r["outcome"] for r in results},
+    }
+
+
+def environment():
+    def capture(command):
+        try:
+            return subprocess.run(command, text=True, capture_output=True, timeout=10).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    return {
+        "os": capture(["sw_vers", "-productVersion"]),
+        "arch": capture(["uname", "-m"]),
+        "commit": capture(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"]),
+        "dirty": bool(capture(["git", "-C", str(ROOT), "status", "--porcelain"])),
+        "app": str(APP),
+        "app_mtime": int(APP.stat().st_mtime) if APP.exists() else None,
+        "python": sys.version.split()[0],
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description="WaLi-Skydive 统一验收入口")
+    parser.add_argument("--only", help="逗号分隔的场景 id")
+    parser.add_argument("--repeat", type=int, default=1, help="同一版本重复次数")
+    parser.add_argument("--out", default=str(ROOT / "acceptance-report.json"))
+    args = parser.parse_args()
+
+    if not APP.exists():
+        raise SystemExit(f"找不到应用：{APP}，请先运行 scripts/build.sh")
+
+    wanted = set(filter(None, (args.only or "").split(",")))
+    scenarios = [s for s in SCENARIOS if not wanted or s["id"] in wanted]
+    unknown = wanted - {s["id"] for s in SCENARIOS}
+    if unknown:
+        raise SystemExit(f"未知场景：{', '.join(sorted(unknown))}")
+
+    outcome_log = Path(tempfile.mkdtemp(prefix="wali-accept-log-")) / "outcomes.jsonl"
+    results = []
+    with outcome_log.open("w") as sink:
+        for attempt in range(args.repeat):
+            for spec in scenarios:
+                result = run_one(spec, sink)
+                result["attempt"] = attempt + 1
+                results.append(result)
+                mark = {"pass": "PASS", "fail": "FAIL", "error": "ERR "}[result["verdict"]]
+                print(
+                    f"{mark} {result['id']:<14} outcome={result['outcome'] or '-':<12}"
+                    f" {result['duration_ms']:>6}ms model={result['model_requests']}"
+                    f" desktop={result['desktop_tool_calls']}"
+                    + (f" failure={result['failure']}" if result["failure"] else "")
+                )
+
+    report = {
+        "generated_at_ms": int(time.time() * 1000),
+        "environment": environment(),
+        "summary": summarize(results),
+        "results": results,
+    }
+    Path(args.out).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    summary = report["summary"]
+    print(
+        f"\n{summary['passed']}/{summary['total']} 通过 · "
+        f"成功样本 P50 {summary['pass_duration_ms']['p50']}ms · "
+        f"P95 {summary['pass_duration_ms']['p95']}ms → {args.out}"
+    )
+    return 0 if summary["passed"] == summary["total"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

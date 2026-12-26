@@ -1,3 +1,4 @@
+mod acceptance;
 mod agent;
 mod attention;
 mod calculator;
@@ -12,6 +13,7 @@ mod model;
 mod native;
 mod navigation;
 mod onset;
+mod outcome;
 mod realtime;
 mod performance;
 mod presentation;

@@ -172,6 +172,9 @@ struct App {
     run_channel: Option<RunChannel>,
     switching: Option<navigation::Switch>,
     suspended: Option<(i32, crate::task::Plan)>,
+    // Set when real user input took the desktop back mid-task, so the closing
+    // outcome can report a takeover instead of a plain failure.
+    taken_over: bool,
     motion: Option<(Instant, f64)>,
     http: Option<tokio::task::AbortHandle>,
     streaming: bool,

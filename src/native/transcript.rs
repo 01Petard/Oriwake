@@ -1569,16 +1569,17 @@ impl Transcript {
                 self.finish_activity();
                 self.push_assistant(msg.to_owned(), false);
             }
-            "WaLi · 部分完成" | "WaLi · 待核验" => {
+            label if crate::outcome::TaskOutcome::from_label(label)
+                .is_some_and(|outcome| !outcome.is_success()) =>
+            {
+                // One arm for every non-success terminal state, so a new
+                // outcome can never fall through to the generic step list.
+                let outcome = crate::outcome::TaskOutcome::from_label(label)
+                    .expect("guarded by from_label above");
                 self.push_step(
                     ToolView {
-                        symbol: "exclamationmark.circle",
-                        action: if who == "WaLi · 部分完成" {
-                            "部分完成"
-                        } else {
-                            "等待核验"
-                        }
-                        .into(),
+                        symbol: outcome.symbol().into(),
+                        action: outcome.title().into(),
                         detail: String::new(),
                     },
                     State::Failed,

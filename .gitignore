@@ -6,3 +6,6 @@
 *.miora
 resources/logo/AppIcon.iconset/
 resources/logo/appicon-source.png
+acceptance-report.json
+__pycache__/
+*.pyc

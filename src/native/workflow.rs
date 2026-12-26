@@ -1025,6 +1025,7 @@ impl App {
         self.last_action = None;
         self.unmatched_app = None;
         self.last_label = None;
+        self.taken_over = false;
         {
             let model = self.profile.model.clone();
             self.transcript.borrow_mut().start_busy(&model);
@@ -1274,7 +1275,7 @@ impl App {
             let status = result
                 .as_ref()
                 .map_or(if cancelled { "cancelled" } else { "failed" }, |answer| {
-                    answer.status.code()
+                    answer.outcome.code()
                 });
             timing.record(
                 "complete",
@@ -1571,20 +1572,35 @@ impl App {
         &mut self,
         result: Result<crate::harness::TaskAnswer, String>,
     ) {
-        use crate::harness::TaskStatus;
-        let status = result.as_ref().ok().map(|answer| answer.status);
+        use crate::outcome::TaskOutcome;
+        let taken_over = std::mem::take(&mut self.taken_over);
+        // The terminal state is decided exactly once, here. The card, the
+        // archive, the status bar and the acceptance report all read this
+        // value instead of re-deriving it from label strings.
+        let outcome = match &result {
+            Ok(answer) => answer.outcome,
+            Err(reason) if taken_over => TaskOutcome::TakenOver,
+            Err(reason) if write_protection_reason(reason).is_some() => {
+                TaskOutcome::WaitingForUser
+            }
+            Err(_) => TaskOutcome::Failed,
+        };
         let result = result.map(|answer| answer.text);
         self.clear_confirm();
         self.end_task_capture();
         let Some(mut job) = self.job.take() else {
             return;
         };
+        crate::acceptance::record(
+            outcome,
+            u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        );
         self.attention.reset();
         // A finished turn cannot be the first half of a split voice command.
         // Keeping it here joined a later "继续..." request to the old goal.
         self.last_utterance = None;
         self.last_turn_was_conversation = false;
-        self.last_calculation = if status == Some(TaskStatus::Completed) {
+        self.last_calculation = if outcome.is_success() {
             job.verified_calculation.clone()
         } else {
             None
@@ -1609,33 +1625,25 @@ impl App {
                 self.last_search = Some(q);
             }
             if let Some(goal) = job.goal.clone() {
-                let outcome = match &result {
-                    Ok(s) if status == Some(TaskStatus::Partial) => {
-                        format!("[桌面任务] 部分完成：{s}")
-                    }
-                    Ok(s) if status == Some(TaskStatus::NeedsReview) => {
-                        format!("[桌面任务] 待核验：{s}")
-                    }
+                let record = match &result {
                     Ok(s) => match job.plan.as_ref() {
-                        Some(plan) => format!("[桌面任务] 计划：{}；结果：{s}", plan.summary()),
-                        None => format!("[桌面任务] 结果：{s}"),
+                        Some(plan) if outcome.is_success() => {
+                            format!("[桌面任务] 计划：{}；结果：{s}", plan.summary())
+                        }
+                        _ => format!("{}{s}", outcome.record_prefix()),
                     },
-                    Err(e) => format!("[桌面任务] 未完成：{e}"),
+                    Err(e) => format!("{}{e}", outcome.record_prefix()),
                 };
-                self.session.remember(&goal, &outcome);
+                self.session.remember(&goal, &record);
             }
         }
         let fallback = job.fallback.take();
         match result {
-            Ok(s) if status != Some(TaskStatus::Completed) => {
-                let (label, progress) = if status == Some(TaskStatus::Partial) {
-                    ("WaLi · 部分完成", "部分完成 · 可继续处理")
-                } else {
-                    ("WaLi · 待核验", "等待核验 · 可补充指令")
-                };
+            Ok(s) if !outcome.is_success() => {
+                let progress = outcome.progress();
                 self.last_action = Some(format!("{progress}。{s}"));
                 self.clear_target();
-                self.show_labeled_answer(label, &s);
+                self.show_labeled_answer(outcome.label(), &s);
                 set(self.status, progress);
             }
             Ok(s) => {
@@ -1686,7 +1694,7 @@ impl App {
                     self.add("WaLi",&format!("没找到「{name}」。可以直接告诉我应用全名，或说“重新规划”，将这次打开指令交给模型识别。"));
                     return set(self.status, "未打开应用 · 请补充应用名或说“重新规划”");
                 }
-                self.add("已停止", &e);
+                self.add(outcome.label(), &e);
                 set(self.status, &e)
             }
         }
@@ -1722,6 +1730,12 @@ impl App {
                 })
             }
         };
+        // A generic agent that cannot hand its remaining plan back is stopped
+        // outright; record that the user took the desktop over so the closing
+        // outcome is a takeover, not a failure.
+        if agent && job.plan.is_none() {
+            self.taken_over = true;
+        }
         // A manual takeover must also prevent queued desktop instructions
         // from immediately claiming the pointer again. A parallel read-only
         // answer can keep speaking while the task yields.

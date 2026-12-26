@@ -2,6 +2,7 @@
 // what to do next, every step is a typed tool call, every observation goes
 // back to the model, and the loop ends only when the model finishes or the
 // user cancels. Tools are the only way to change the computer state.
+use crate::outcome::TaskOutcome;
 use crate::task::{AGENT_EDIT_TEXT_MAX, Cancel};
 use serde_json::{Value, json};
 
@@ -803,33 +804,16 @@ fn guess_violation(goal: &str, calls: &[Call]) -> bool {
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TaskStatus {
-    Completed,
-    Partial,
-    NeedsReview,
-}
-
-impl TaskStatus {
-    pub(crate) fn code(self) -> &'static str {
-        match self {
-            Self::Completed => "completed",
-            Self::Partial => "partial",
-            Self::NeedsReview => "needs_review",
-        }
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct TaskAnswer {
-    pub status: TaskStatus,
+    pub outcome: TaskOutcome,
     pub text: String,
 }
 
 impl TaskAnswer {
     pub(crate) fn completed(text: String) -> Self {
         Self {
-            status: TaskStatus::Completed,
+            outcome: TaskOutcome::Completed,
             text,
         }
     }
@@ -986,12 +970,12 @@ fn finish_partial_or_error(
     let answer = take_chars(answer.trim_end(), 5200);
     if pending {
         return Ok(TaskAnswer {
-            status: TaskStatus::NeedsReview,
+            outcome: TaskOutcome::NeedsReview,
             text: format!("动作已提交，但未核实结果，已停止以避免重复操作。\n{answer}"),
         });
     }
     Ok(TaskAnswer {
-        status: TaskStatus::Partial,
+        outcome: TaskOutcome::Partial,
         text: answer,
     })
 }
@@ -2900,7 +2884,7 @@ pub(crate) fn run_report<B: Brain, T: Tools>(
                 )
                 .map_or_else(|error| error, |answer| answer.text);
                 return Ok(TaskAnswer {
-                    status: TaskStatus::NeedsReview,
+                    outcome: TaskOutcome::NeedsReview,
                     text,
                 });
             }
@@ -3199,17 +3183,17 @@ pub(crate) fn run_report<B: Brain, T: Tools>(
                     false,
                 ) {
                     Ok(context) => Ok(TaskAnswer {
-                        status: TaskStatus::Partial,
+                        outcome: TaskOutcome::Partial,
                         text: format!("{}\n\n{}", text.trim(), context.text),
                     }),
                     Err(_) => Ok(TaskAnswer {
-                        status: TaskStatus::Partial,
+                        outcome: TaskOutcome::Partial,
                         text: text.trim().to_owned(),
                     }),
                 }
             } else {
                 Ok(TaskAnswer {
-                    status: TaskStatus::Partial,
+                    outcome: TaskOutcome::Partial,
                     text: text.trim().to_owned(),
                 })
             }
@@ -3238,9 +3222,10 @@ mod tests {
         log: &mut dyn FnMut(&str, &str),
     ) -> Result<String, String> {
         let answer = run_report(brain, tools, goal, context, cancel, inbox, log)?;
-        match answer.status {
-            TaskStatus::Completed | TaskStatus::Partial => Ok(answer.text),
-            TaskStatus::NeedsReview => Err(answer.text),
+        match answer.outcome {
+            TaskOutcome::Completed | TaskOutcome::Partial => Ok(answer.text),
+            TaskOutcome::NeedsReview => Err(answer.text),
+            other => unreachable!("harness only produces completed, partial or needs-review: {other:?}"),
         }
     }
 
@@ -3248,11 +3233,11 @@ mod tests {
     fn desktop_closeout_distinguishes_partial_and_unverified_actions() {
         let evidence = "页面核实的资料：中文开发教程包含 Java 与架构设计示例。";
         let partial = finish_partial_or_error("表格未保存", evidence, &[], None, false).unwrap();
-        assert_eq!(partial.status, TaskStatus::Partial);
+        assert_eq!(partial.outcome, TaskOutcome::Partial);
         assert!(partial.text.contains(evidence));
         let unresolved =
             finish_partial_or_error("保存结果未知", evidence, &[], None, true).unwrap();
-        assert_eq!(unresolved.status, TaskStatus::NeedsReview);
+        assert_eq!(unresolved.outcome, TaskOutcome::NeedsReview);
         assert!(unresolved.text.contains(evidence));
     }
 
@@ -3369,7 +3354,7 @@ mod tests {
             &mut |_, _| {},
         )
         .unwrap();
-        assert_eq!(answer.status, TaskStatus::Completed);
+        assert_eq!(answer.outcome, TaskOutcome::Completed);
         assert!(answer.text.contains("英语.pptx"));
         assert_eq!(tools.0, ["open_app", crate::presentation::TOOL]);
     }
