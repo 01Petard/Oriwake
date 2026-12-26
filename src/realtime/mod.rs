@@ -9,13 +9,13 @@
 // the event loop: only accepted speech interrupts a task, filler and
 // backchannels never interrupt, and playback interruption is keyed to a
 // committed transcript, not an energy spike.
-#![allow(dead_code, reason = "App activation awaits a deployed realtime gateway")]
-
+#![allow(dead_code, reason = "Duplex helpers await full app wiring; the realtime check drives Link directly")]
+pub mod live;
 pub mod ws;
 
 use std::{collections::VecDeque, time::Duration, time::Instant};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ChannelEvent {
     /// Live recognition preview. Never interrupts anything.
     SpeechPartial { turn: u64, text: String },
@@ -23,6 +23,8 @@ pub enum ChannelEvent {
     SpeechFinal { turn: u64, text: String },
     /// Incremental reply text or audio from the answering side.
     ReplyChunk { reply: u64, text: String },
+    /// Native bidirectional audio: a reply chunk spoken by the model.
+    ReplyAudio { reply: u64, samples: Vec<f32>, rate: u32 },
     ReplyDone { reply: u64 },
     /// The answering side stopped producing this reply (barge-in or cancel).
     ReplyInterrupted { reply: u64 },
@@ -35,6 +37,8 @@ pub enum ChannelEvent {
 pub trait Transport {
     /// Feed microphone audio (already echo-processed when AEC is active).
     fn send_audio(&mut self, pcm: &[f32], sample_rate: u32);
+    /// Continuous vision: one timestamped screen frame for the realtime model.
+    fn send_video(&mut self, _frame: &VideoFrame) {}
     /// Typed input bypasses recognition entirely.
     fn send_text(&mut self, text: &str);
     /// Barge-in: the user spoke over the reply.
@@ -115,7 +119,9 @@ impl Duplex {
                 }
                 Decision::StartTurn
             }
-            ChannelEvent::ReplyChunk { .. } | ChannelEvent::ReplyDone { .. } => Decision::Deliver,
+            ChannelEvent::ReplyChunk { .. }
+            | ChannelEvent::ReplyAudio { .. }
+            | ChannelEvent::ReplyDone { .. } => Decision::Deliver,
             ChannelEvent::ReplyInterrupted { .. } | ChannelEvent::Degraded { .. } => {
                 Decision::Ignore
             }
@@ -220,11 +226,24 @@ impl Transport for LocalPipeline {
 
 // ---- Realtime adapter: websocket model with local fallback ----
 
+/// One continuous-vision frame. `seq` and `captured_ms` let the gateway
+/// detect gaps; `image` is the encoded JPEG/PNG payload.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoFrame {
+    pub seq: u64,
+    pub captured_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub image: Vec<u8>,
+}
+
 /// Outgoing realtime traffic.
 pub enum Msg {
     /// One audio chunk; `rate` travels in the binary header (16 kHz mono
     /// expected, other rates forwarded verbatim for the gateway to resample).
     Audio { samples: Vec<f32>, rate: u32 },
+    /// One screen frame for continuous video input.
+    Video(VideoFrame),
     /// Typed input or control text, as a JSON text frame.
     Text(String),
     /// Barge-in: stop the current server-side reply.
@@ -238,6 +257,8 @@ pub enum ServerEvent {
     Speech { text: String, done: bool },
     /// Answering-side output; `done` closes the current reply.
     Reply { text: String, done: bool },
+    /// Native audio output from the realtime model.
+    ReplyAudio { samples: Vec<f32>, rate: u32 },
     /// The connection is gone (handshake refused, IO error, server close).
     Closed(String),
 }
@@ -313,6 +334,11 @@ impl Link {
             queue: VecDeque::new(),
         }
     }
+    /// True while a websocket session object is held (the worker may still
+    /// be handshaking; connection failure surfaces as `Closed`).
+    pub fn live(&self) -> bool {
+        self.session.is_some()
+    }
     /// Enter the degraded state: drop the session, schedule a retry and
     /// announce the outage once until the websocket comes back.
     fn go_local(&mut self, reason: String) {
@@ -355,6 +381,14 @@ impl Transport for Link {
                 self.go_local(reason);
                 self.fallback.send_text(text);
             }
+        }
+    }
+    fn send_video(&mut self, frame: &VideoFrame) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if session.send(Msg::Video(frame.clone())).is_err() {
+            self.go_local("实时通道视频发送失败".into());
         }
     }
     fn interrupt(&mut self) {
@@ -410,6 +444,17 @@ impl Transport for Link {
                             let reply = self.active_reply.take().unwrap();
                             self.queue.push_back(ChannelEvent::ReplyDone { reply });
                         }
+                    }
+                    ServerEvent::ReplyAudio { samples, rate } => {
+                        if self.active_reply.is_none() {
+                            self.replies += 1;
+                            self.active_reply = Some(self.replies);
+                        }
+                        self.queue.push_back(ChannelEvent::ReplyAudio {
+                            reply: self.active_reply.unwrap(),
+                            samples,
+                            rate,
+                        });
                     }
                     ServerEvent::Closed(reason) => {
                         self.go_local(reason);
@@ -714,6 +759,89 @@ mod tests {
         link.send_text("取消");
         assert!(matches!(
             link.poll(),
+            Some(ChannelEvent::SpeechFinal { turn: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn video_and_reply_audio_travel_over_the_realtime_link() {
+        struct Rec {
+            inbox: Vec<ServerEvent>,
+            seen: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+        }
+        impl Session for Rec {
+            fn send(&mut self, msg: Msg) -> Result<(), String> {
+                let tag = match msg {
+                    Msg::Audio { .. } => "audio",
+                    Msg::Video(_) => "video",
+                    Msg::Text(_) => "text",
+                    Msg::Interrupt => "interrupt",
+                };
+                self.seen.lock().unwrap().push(tag);
+                Ok(())
+            }
+            fn recv(&mut self, _: Duration) -> Result<Option<ServerEvent>, String> {
+                Ok(if self.inbox.is_empty() {
+                    None
+                } else {
+                    Some(self.inbox.remove(0))
+                })
+            }
+            fn close(&mut self) {}
+        }
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = seen.clone();
+        let mut link = Link::with_factory(
+            "ws://x",
+            Box::new(move |_| {
+                Ok(Box::new(Rec {
+                    inbox: vec![ServerEvent::ReplyAudio {
+                        samples: vec![0.5, -0.25],
+                        rate: 16000,
+                    }],
+                    seen: recorder.clone(),
+                }) as Box<dyn Session>)
+            }),
+        );
+        // The first poll dials and drains the waiting native audio chunk.
+        let event = link.poll();
+        let frame = VideoFrame {
+            seq: 1,
+            captured_ms: 25,
+            width: 1728,
+            height: 1117,
+            image: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        };
+        link.send_video(&frame);
+        link.send_audio(&[0.1], 48000);
+        assert!(
+            matches!(&event, Some(ChannelEvent::ReplyAudio { reply: 1, samples, rate: 16000 }) if samples == &vec![0.5, -0.25]),
+            "unexpected event: {event:?}"
+        );
+        assert_eq!(&*seen.lock().unwrap(), &["video", "audio"]);
+        let mut duplex = Duplex::default();
+        assert_eq!(
+            duplex.admit(
+                &ChannelEvent::ReplyAudio {
+                    reply: 1,
+                    samples: vec![0.5],
+                    rate: 16000,
+                },
+                false
+            ),
+            Decision::Deliver
+        );
+        // A dead video-capable link degrades instead of panicking; local
+        // pipeline keeps accepting text.
+        let mut dead = Link::with_factory(
+            "ws://x",
+            Box::new(|_| Err("离线".into())),
+        );
+        assert!(matches!(dead.poll(), Some(ChannelEvent::Degraded { .. })));
+        dead.send_video(&frame);
+        dead.send_text("继续");
+        assert!(matches!(
+            dead.poll(),
             Some(ChannelEvent::SpeechFinal { turn: 1, .. })
         ));
     }

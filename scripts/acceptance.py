@@ -162,6 +162,14 @@ SCENARIOS = [
         "timeout": 120,
     },
     {
+        "id": "realtime-voice",
+        "title": "实时语音连续会话与连续视觉（真实麦克风/原生音频/打断/意图闸门）",
+        "mode": "command",
+        "args": ["--check-realtime-voice", "{gateway}"],
+        "expect": "实时语音与连续视觉验证通过",
+        "timeout": 90,
+    },
+    {
         "id": "excel-cells",
         "title": "已有 Excel 单元格/公式/数字格式编辑",
         "mode": "command",
@@ -662,6 +670,7 @@ def run_one(spec, outcome_log):
                 url=(state and url) or "",
                 fixture_app=fixture_app,
                 vision_fixture=vision_fixture,
+                gateway=str(ROOT / "scripts/realtime_gateway.py"),
             )
             for item in spec["args"]
         ]

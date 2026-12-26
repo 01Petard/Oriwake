@@ -8,14 +8,17 @@
 // immediately, connection progress arrives as `ServerEvent::Closed` on
 // failure (success is silent — the session just starts delivering events).
 //
-// Wire protocol (text frames are JSON):
-//   client → server: binary = [u32 LE sample-rate][f32 LE mono samples];
+// Wire protocol v2 (text frames are JSON):
+//   client → server: binary "WAU1" + u32 LE rate + f32 LE mono samples (mic);
+//                    binary "WVF1" + u64 seq + u64 captured_ms +
+//                            u32 width + u32 height + encoded frame bytes;
 //                    {"type":"text","text":…}; {"type":"interrupt"}
 //   server → client: {"type":"partial"|"final","text":…} (recognition);
-//                    {"type":"reply_chunk","text":…}; {"type":"reply_done"}
-// Server speech-to-speech audio (binary back) is a future protocol addition;
-// today replies arrive as text and are spoken by the local TTS reader.
-use super::{Msg, ServerEvent, Session};
+//                    {"type":"reply_chunk","text":…}; {"type":"reply_done"};
+//                    binary "WAR1" + u32 LE rate + f32 LE samples (reply audio)
+// Both directions are real websocket frames; the magic prefixes keep audio
+// and video apart without breaking JSON text events.
+use super::{Msg, ServerEvent, Session, VideoFrame};
 use serde_json::Value;
 use std::{
     io::{Read, Write},
@@ -149,7 +152,13 @@ fn deliver(opcode: u8, payload: &[u8], events: &SyncSender<ServerEvent>) -> Resu
             Some(event) => events.send(event).map_err(|_| "接收端已退出".to_owned()),
             None => Ok(()), // unknown gateway event: ignore, stay compatible
         },
-        _ => Ok(()), // server audio frames are a future protocol addition
+        0x2 => match decode_audio(payload) {
+            Some((rate, samples)) => events
+                .send(ServerEvent::ReplyAudio { samples, rate })
+                .map_err(|_| "接收端已退出".to_owned()),
+            None => Ok(()), // unknown binary extension: ignore
+        },
+        _ => Ok(()),
     }
 }
 
@@ -244,14 +253,54 @@ fn base64(data: &[u8]) -> String {
 
 // ---- Frame codec ----
 
+pub const AUDIO_MAGIC: &[u8; 4] = b"WAU1";
+pub const VIDEO_MAGIC: &[u8; 4] = b"WVF1";
+pub const REPLY_AUDIO_MAGIC: &[u8; 4] = b"WAR1";
+
+fn audio_payload(magic: &[u8; 4], rate: u32, samples: &[f32]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(8 + samples.len() * 4);
+    payload.extend_from_slice(magic);
+    payload.extend_from_slice(&rate.to_le_bytes());
+    for sample in samples {
+        payload.extend_from_slice(&sample.to_le_bytes());
+    }
+    payload
+}
+
+fn decode_audio(payload: &[u8]) -> Option<(u32, Vec<f32>)> {
+    if payload.len() < 8 || &payload[..4] != REPLY_AUDIO_MAGIC {
+        return None;
+    }
+    let rate = u32::from_le_bytes(payload[4..8].try_into().ok()?);
+    let body = &payload[8..];
+    if body.len() % 4 != 0 {
+        return None;
+    }
+    Some((
+        rate,
+        body.chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect(),
+    ))
+}
+
 fn encode_msg(msg: &Msg) -> Result<Vec<u8>, String> {
     match msg {
-        Msg::Audio { samples, rate } => {
-            let mut payload = Vec::with_capacity(4 + samples.len() * 4);
-            payload.extend_from_slice(&rate.to_le_bytes());
-            for s in samples {
-                payload.extend_from_slice(&s.to_le_bytes());
-            }
+        Msg::Audio { samples, rate } => Ok(encode_frame(0x2, &audio_payload(AUDIO_MAGIC, *rate, samples))),
+        Msg::Video(VideoFrame {
+            seq,
+            captured_ms,
+            width,
+            height,
+            image,
+        }) => {
+            let mut payload = Vec::with_capacity(28 + image.len());
+            payload.extend_from_slice(VIDEO_MAGIC);
+            payload.extend_from_slice(&seq.to_le_bytes());
+            payload.extend_from_slice(&captured_ms.to_le_bytes());
+            payload.extend_from_slice(&width.to_le_bytes());
+            payload.extend_from_slice(&height.to_le_bytes());
+            payload.extend_from_slice(image);
             Ok(encode_frame(0x2, &payload))
         }
         Msg::Text(text) => Ok(encode_frame(0x1, text.as_bytes())),
@@ -454,5 +503,57 @@ mod tests {
             String::from_utf8(json).unwrap(),
             r#"{"type":"interrupt"}"#
         );
+    }
+
+    #[test]
+    fn audio_frames_use_versioned_magic_and_round_trip() {
+        let frame = encode_msg(&Msg::Audio {
+            samples: vec![0.25, -0.5],
+            rate: 48000,
+        })
+        .unwrap();
+        assert_eq!(frame[0], 0x82, "FIN + binary opcode");
+        let len = (frame[1] & 0x7F) as usize;
+        let key: [u8; 4] = frame[2..6].try_into().unwrap();
+        let payload: Vec<u8> = frame[6..6 + len]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ key[i % 4])
+            .collect();
+        assert_eq!(&payload[..4], AUDIO_MAGIC);
+        assert_eq!(u32::from_le_bytes(payload[4..8].try_into().unwrap()), 48000);
+        // Reply audio decode is exercised independently of the client magic.
+        let mut reply = payload.clone();
+        reply[..4].copy_from_slice(REPLY_AUDIO_MAGIC);
+        let (rate, samples) = decode_audio(&reply).unwrap();
+        assert_eq!(rate, 48000);
+        assert_eq!(samples, vec![0.25, -0.5]);
+        assert!(decode_audio(b"WAU1").is_none());
+    }
+
+    #[test]
+    fn video_frames_carry_header_timestamp_and_payload() {
+        let frame = encode_msg(&Msg::Video(VideoFrame {
+            seq: 7,
+            captured_ms: 1234,
+            width: 1728,
+            height: 1117,
+            image: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        }))
+        .unwrap();
+        assert_eq!(frame[0], 0x82);
+        let len = (frame[1] & 0x7F) as usize;
+        let key: [u8; 4] = frame[2..6].try_into().unwrap();
+        let payload: Vec<u8> = frame[6..6 + len]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ key[i % 4])
+            .collect();
+        assert_eq!(&payload[..4], VIDEO_MAGIC);
+        assert_eq!(u64::from_le_bytes(payload[4..12].try_into().unwrap()), 7);
+        assert_eq!(u64::from_le_bytes(payload[12..20].try_into().unwrap()), 1234);
+        assert_eq!(u32::from_le_bytes(payload[20..24].try_into().unwrap()), 1728);
+        assert_eq!(u32::from_le_bytes(payload[24..28].try_into().unwrap()), 1117);
+        assert_eq!(&payload[28..], &[0xFF, 0xD8, 0xFF, 0xD9]);
     }
 }

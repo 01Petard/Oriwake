@@ -85,3 +85,71 @@ pub(crate) unsafe fn diagnostic() {
         ok.as_bool()
     );
 }
+
+// Continuous real-microphone session for the realtime check. The tap pushes
+// mono chunks into a bounded channel; no recognizer is attached so the check
+// measures the actual capture path (device, rate, chunk continuity) without
+// model or permission tricks beyond the normal microphone grant.
+pub(crate) struct LiveInput {
+    engine: Retained<AnyObject>,
+    input: Obj,
+    pub device: String,
+    pub rate: f64,
+    pub channels: u32,
+    pub chunks: mpsc::Receiver<Vec<f32>>,
+}
+
+unsafe impl Send for LiveInput {}
+
+impl LiveInput {
+    pub(crate) unsafe fn start() -> Result<Self, String> {
+        let permission: isize =
+            msg_send![class!(AVCaptureDevice),authorizationStatusForMediaType:&*ns("soun")];
+        if permission != 3 {
+            return Err(format!(
+                "[BLOCKED_PERMISSION_MIC] 需要麦克风权限才能验证实时语音（当前状态 {permission}）"
+            ));
+        }
+        let device: Obj = msg_send![class!(AVCaptureDevice),defaultDeviceWithMediaType:&*ns("soun")];
+        if device.is_null() {
+            return Err("没有可用的默认麦克风".into());
+        }
+        let name: *const NSString = msg_send![device, localizedName];
+        let engine: Retained<AnyObject> = msg_send![class!(AVAudioEngine), new];
+        let input: Obj = msg_send![&*engine, inputNode];
+        let format: Obj = msg_send![input,outputFormatForBus:0usize];
+        let channels: u32 = msg_send![format, channelCount];
+        let rate: f64 = msg_send![format, sampleRate];
+        if channels == 0 || rate <= 0. {
+            return Err("麦克风格式不可用".into());
+        }
+        let interleaved: Bool = msg_send![format, isInterleaved];
+        if interleaved.as_bool() {
+            return Err("当前麦克风格式不适用于连续采集".into());
+        }
+        let (tx, chunks) = mpsc::channel::<Vec<f32>>();
+        let tap = RcBlock::new(move |pcm: Obj, _: Obj| {
+            let samples = channel(&*pcm);
+            let _ = tx.send(samples.to_vec());
+        });
+        let _: () =
+            msg_send![input,installTapOnBus:0usize,bufferSize:1024u32,format:format,block:&*tap];
+        let ok: Bool = msg_send![&*engine,startAndReturnError:std::ptr::null_mut::<Obj>()];
+        if !ok.as_bool() {
+            let _: () = msg_send![input,removeTapOnBus:0usize];
+            return Err("无法启动麦克风连续采集".into());
+        }
+        Ok(Self {
+            engine,
+            input,
+            device: (*name).to_string(),
+            rate,
+            channels,
+            chunks,
+        })
+    }
+    pub(crate) unsafe fn stop(self) {
+        let _: () = msg_send![&*self.engine, stop];
+        let _: () = msg_send![self.input,removeTapOnBus:0usize];
+    }
+}

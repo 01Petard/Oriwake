@@ -1902,6 +1902,14 @@ pub fn run() {
             if arg(1) == Some("--check-browser-sources") {
                 return workflow::check_browser_sources(&mut a, cli.get(2).cloned());
             }
+            if arg(1) == Some("--check-realtime-voice") {
+                let script = cli
+                    .get(2)
+                    .cloned()
+                    .unwrap_or_else(|| "scripts/realtime_gateway.py".into());
+                workflow::check_realtime_voice(&script);
+                return;
+            }
             if arg(1) == Some("--check-focus-observation") {
                 let fixture = cli.get(2).expect("需要本地测试页面地址");
                 return workflow::check_ui_loop(&mut a, Some(fixture.clone()), true);
