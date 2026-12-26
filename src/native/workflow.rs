@@ -1026,6 +1026,7 @@ impl App {
         }));
     }
     pub(super) unsafe fn begin_job(&mut self) {
+        self.clear_confirm();
         self.task_activity.clear();
         self.last_action = None;
         self.unmatched_app = None;
@@ -1251,6 +1252,11 @@ impl App {
                 write_protection: None,
                 progress: progress.clone(),
                 resume_guard: verify_first,
+                approved: resume.as_ref().and_then(|state| state.approval.clone()),
+                draft: None,
+                risk_dialog: false,
+                binding: None,
+                needs_rebind: false,
                 usage: usage.clone(),
             };
             let mut log = |kind: &str, detail: &str| {
@@ -1625,6 +1631,19 @@ impl App {
         let Some(mut job) = self.job.take() else {
             return;
         };
+        // A turn that stopped at a decision only the user can make keeps its
+        // snapshot and the one pending action, so「确认」can resume it.
+        let awaiting_approval = if outcome == TaskOutcome::WaitingForUser && job.agent {
+            job.progress.take_approval().map(|request| {
+                let mut state = job
+                    .progress
+                    .snapshot(job.goal.as_deref().unwrap_or(""), false);
+                state.approval = Some(request);
+                (job.pid, state)
+            })
+        } else {
+            None
+        };
         crate::acceptance::record(
             outcome,
             u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -1732,7 +1751,16 @@ impl App {
                 set(self.status, &e)
             }
         }
+        if let Some((pid, state)) = awaiting_approval {
+            self.suspended = Some((pid, Suspended::Agent(state)));
+            let _: () = msg_send![self.confirm, setTitle:&*ns("确认操作")];
+            let _: () = msg_send![self.confirm, setEnabled:Bool::YES];
+            set(self.status, "等待你确认 · 回复「确认」或点确认操作");
+        }
         self.finish_turn();
+    }
+    pub(super) fn approval_pending(&self) -> bool {
+        matches!(&self.suspended, Some((_, Suspended::Agent(state))) if state.approval.is_some())
     }
     // Desktop work owns the input lane until it yields to background work.
     // Real system input wins over the lane, including while its planner waits.
@@ -2167,6 +2195,17 @@ struct AgentBridge {
     // submitted before the pause. Until that check succeeds, any tool that
     // could write is refused, so resuming can never submit the action twice.
     resume_guard: bool,
+    // One high-impact action the user explicitly confirmed. Consumed by the
+    // exact call it matches, never reused for a later one.
+    approved: Option<crate::approval::Request>,
+    // Text pasted with `type_text` that has not been submitted yet.
+    draft: Option<String>,
+    // The latest observation showed a decision dialog on screen.
+    risk_dialog: bool,
+    // Window the last successful step worked in, and whether a window change
+    // still needs a fresh observation before the next write may proceed.
+    binding: Option<crate::binding::Binding>,
+    needs_rebind: bool,
 }
 
 // Tools that only look and read. A resumed turn with an unverified action may
@@ -2196,6 +2235,25 @@ fn read_only_observation(name: &str) -> bool {
 // turn still cannot submit the paused action again.
 fn resume_guard_discharged(guard: bool, name: &str, succeeded: bool) -> bool {
     guard && succeeded && read_only_observation(name)
+}
+
+// Decide whether this call may proceed without asking the user. A confirmed
+// request is consumed by the single matching call; every other high-impact
+// call yields the request that must be confirmed first.
+fn approval_decision(
+    approved: &mut Option<crate::approval::Request>,
+    name: &str,
+    args: &serde_json::Value,
+    context: &crate::approval::Context<'_>,
+) -> Result<(), crate::approval::Request> {
+    let Some(request) = crate::approval::classify(name, args, context) else {
+        return Ok(());
+    };
+    if approved.as_ref().is_some_and(|granted| granted.matches(name, args)) {
+        *approved = None;
+        return Ok(());
+    }
+    Err(request)
 }
 
 impl AgentBridge {
@@ -2547,6 +2605,64 @@ impl crate::harness::Tools for AgentBridge {
                 return result;
             }
         };
+        // High-impact actions need the user's own decision. The gate sits
+        // after deterministic argument validation and write protection, and
+        // before the action slot or any native call, so a refused action has
+        // no side effect. An approval covers exactly one matching call.
+        // A write may only land in the window the last successful step worked
+        // in. A switched document, a different app or two same-titled windows
+        // refuse the action until the target is observed again; old
+        // coordinates, controls and confirmations do not carry over.
+        if prepared.write_slot
+            && let Some(error) = self.window_binding_refusal()
+        {
+            timing.record(
+                "complete",
+                serde_json::json!({
+                    "task_id": self.id,
+                    "tool": tool,
+                    "ok": false,
+                    "dispatched": false,
+                    "pending": self.pending,
+                    "plan_verified": false,
+                    "blocked": true,
+                    "window_binding": true,
+                }),
+            );
+            return Err(error);
+        }
+        let app = if self.pid > 0
+            && matches!(name, "ui_click" | "ui_sequence" | "key_press" | "screen_task")
+        {
+            unsafe { navigation::running_name(self.pid) }.unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let context = crate::approval::Context {
+            app: &app,
+            draft: self.draft.as_deref(),
+            risk_dialog: self.risk_dialog,
+        };
+        if let Err(request) = approval_decision(&mut self.approved, name, args, &context) {
+            let message = request.message();
+            self.progress.set_approval(Some(request));
+            timing.record(
+                "complete",
+                serde_json::json!({
+                    "task_id": self.id,
+                    "tool": tool,
+                    "ok": false,
+                    "dispatched": false,
+                    "pending": self.pending,
+                    "plan_verified": false,
+                    "blocked": true,
+                    "approval_required": true,
+                }),
+            );
+            return Err(message);
+        }
+        // The confirmation was spent on this call; a second one asks again.
+        self.progress.set_approval(None);
         let needs_slot = prepared.write_slot;
         let verifies_scroll = prepared.scroll.is_some_and(|(_, _, read)| read);
         let observed_action = self.has_model_turn
@@ -2616,6 +2732,10 @@ impl crate::harness::Tools for AgentBridge {
             result = Err(reason);
         }
         self.last_call_dispatched = cancel.dispatched_since(checkpoint);
+        self.track_confirmation_context(name, args, &result);
+        if result.is_ok() {
+            self.refresh_window_binding();
+        }
         if resume_guard_discharged(self.resume_guard, name, result.is_ok()) {
             // The pause-time pending flag is discharged: what the fresh
             // observation saw is now the basis for the next step.
@@ -2689,6 +2809,77 @@ impl crate::harness::Tools for AgentBridge {
 }
 
 impl AgentBridge {
+    // Bind to the focused window after a successful step. An observation that
+    // follows a refused window change rebinds here and lifts the refusal.
+    fn refresh_window_binding(&mut self) {
+        if self.pid <= 0 || !unsafe { controls::ax_ready() } {
+            return;
+        }
+        let Ok(state) = controls::observe::focused_window(self.pid) else {
+            return;
+        };
+        let app = unsafe { navigation::running_name(self.pid) }.unwrap_or_default();
+        self.binding = Some(crate::binding::Binding::new(&app, &state));
+        self.needs_rebind = false;
+    }
+
+    // Refusal text when this write would land outside the bound window.
+    fn window_binding_refusal(&mut self) -> Option<String> {
+        if self.pid <= 0 || !unsafe { controls::ax_ready() } {
+            return None;
+        }
+        let Ok(state) = controls::observe::focused_window(self.pid) else {
+            return None;
+        };
+        let app = unsafe { navigation::running_name(self.pid) }.unwrap_or_default();
+        let check = crate::binding::check(self.binding.as_ref(), &app, &state);
+        let refusal = match check {
+            crate::binding::Check::Same | crate::binding::Check::Unbound if !self.needs_rebind => {
+                None
+            }
+            crate::binding::Check::Unbound => Some(
+                "[WINDOW_CHANGED] 上一步被窗口变化拦截，目标窗口尚未重新观察；本步未执行。请先用 ui_inspect、screen_read 或 list_windows 重新观察当前窗口，再决定下一步。"
+                    .to_owned(),
+            ),
+            other => crate::binding::refusal(&other, &app),
+        };
+        if refusal.is_some() {
+            self.binding = None;
+            self.needs_rebind = true;
+        }
+        refusal
+    }
+
+    // Keep the small amount of context the approval gate needs: which draft
+    // was just pasted, and whether the newest observation showed a decision
+    // dialog. The dialog text itself is never stored, only the boolean.
+    fn track_confirmation_context(
+        &mut self,
+        name: &str,
+        args: &serde_json::Value,
+        result: &Result<String, String>,
+    ) {
+        let Ok(text) = result else {
+            return;
+        };
+        match name {
+            "type_text" => {
+                self.draft = args["text"].as_str().map(str::to_owned);
+            }
+            "key_press" => {
+                let key = args["key"].as_str().unwrap_or("").to_ascii_lowercase();
+                if matches!(key.as_str(), "return" | "enter" | "cmd+return" | "cmd+enter" | "escape")
+                {
+                    self.draft = None;
+                }
+            }
+            "ui_inspect" | "screen_read" | "screen_task" | "ui_wait" | "ui_find" => {
+                self.risk_dialog = crate::approval::dialog_risk(text);
+            }
+            _ => {}
+        }
+    }
+
     fn record_write_protection(&mut self, error: &str) -> Option<String> {
         let Some(reason) =
             write_protection_reason(error).or_else(|| raw_write_protection_reason(error))
@@ -4252,6 +4443,11 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>, focus_c
             write_protection: None,
             progress: Arc::default(),
             resume_guard: false,
+            approved: None,
+            draft: None,
+            risk_dialog: false,
+            binding: None,
+            needs_rebind: false,
             cancel: cancel.clone(),
             pid: 0,
             screen,
@@ -4602,6 +4798,50 @@ mod reliability_tests {
     }
 
     #[test]
+    fn approval_gate_asks_once_and_spends_the_confirmation() {
+        let context = crate::approval::Context {
+            app: "Microsoft Excel",
+            draft: None,
+            risk_dialog: false,
+        };
+        let args = serde_json::json!({"label":"恢复"});
+        let other = serde_json::json!({"label":"丢弃"});
+        let mut approved = None;
+        let request = approval_decision(&mut approved, "ui_click", &args, &context).unwrap_err();
+        assert!(request.message().contains("恢复"));
+        // The request itself is not an approval.
+        assert!(approval_decision(&mut approved, "ui_click", &args, &context).is_err());
+        // A confirmation for this exact call lets it through exactly once.
+        approved = Some(request.clone());
+        assert!(approval_decision(&mut approved, "ui_click", &args, &context).is_ok());
+        assert!(approved.is_none(), "confirmation must be single use");
+        assert!(approval_decision(&mut approved, "ui_click", &args, &context).is_err());
+        // A confirmation for another action does not cover this one.
+        approved = Some(request);
+        let request = approval_decision(&mut approved, "ui_click", &other, &context).unwrap_err();
+        assert!(request.message().contains("丢弃"));
+        // Read-only steps are never gated and never consume the confirmation.
+        let inspect = serde_json::json!({});
+        assert!(approval_decision(&mut approved, "ui_inspect", &inspect, &context).is_ok());
+        assert!(approved.is_some());
+    }
+
+    #[test]
+    fn bridge_stops_a_high_impact_click_and_keeps_the_request() {
+        use crate::harness::Tools;
+        let mut b = bridge();
+        let cancel = b.cancel.clone();
+        let error = b
+            .call("ui_click", &serde_json::json!({"label":"恢复"}), &cancel)
+            .unwrap_err();
+        assert!(error.starts_with(crate::approval::MARKER), "{error}");
+        assert!(error.contains("需要你确认"), "{error}");
+        let request = b.progress.take_approval().expect("request recorded");
+        assert!(request.matches("ui_click", &serde_json::json!({"label":"恢复"})));
+        assert!(!b.last_call_dispatched, "nothing may reach the desktop");
+    }
+
+    #[test]
     fn resumed_bridge_blocks_writes_until_the_owed_check_is_discharged() {
         use crate::harness::Tools;
         let mut b = bridge();
@@ -4799,6 +5039,11 @@ mod reliability_tests {
             write_protection: None,
             progress: Arc::default(),
             resume_guard: false,
+            approved: None,
+            draft: None,
+            risk_dialog: false,
+            binding: None,
+            needs_rebind: false,
         }
     }
     #[test]

@@ -1331,6 +1331,58 @@ pub(in crate::native) fn list_windows(pid: i32, cancel: &Cancel) -> Result<Strin
     })
 }
 
+/// Identity of the window that holds focus in `pid`: its title and how many
+/// windows of the application carry that same title. A focused window that
+/// cannot be read is an error, never a placeholder binding.
+pub(in crate::native) fn focused_window(pid: i32) -> Result<crate::binding::WindowState, String> {
+    if !unsafe { ax_ready() } {
+        return Err("[BLOCKED_PERMISSION_AX] 需要辅助功能权限".into());
+    }
+    objc2::rc::autoreleasepool(|_| unsafe {
+        ensure_running(pid)?;
+        controls::awaken_accessibility(pid);
+        unsafe extern "C" {
+            fn CFArrayGetCount(a: Obj) -> isize;
+            fn CFArrayGetValueAtIndex(a: Obj, index: isize) -> Obj;
+        }
+        let app_ptr = AXUIElementCreateApplication(pid);
+        if app_ptr.is_null() {
+            return Err("[BLOCKED_APP_NOT_FOUND] 目标应用不可用".into());
+        }
+        let app = Owned(app_ptr);
+        AXUIElementSetMessagingTimeout(app.0, 0.2);
+        let focused = attr(app.0, "AXFocusedWindow")
+            .ok_or("[BLOCKED_WINDOW_NOT_READY] 无法读取当前焦点窗口")?;
+        let title = string(focused.0, "AXTitle").trim().to_owned();
+        let mut copies = 0usize;
+        if let Some(windows) = attr(app.0, "AXWindows")
+            && CFGetTypeID(windows.0) == CFArrayGetTypeID()
+        {
+            let count = CFArrayGetCount(windows.0).max(0) as usize;
+            for i in 0..count.min(32) {
+                let window = CFArrayGetValueAtIndex(windows.0, i as isize);
+                if window.is_null() {
+                    continue;
+                }
+                let role = string(window, "AXRole");
+                if !role.is_empty() && role != "AXWindow" {
+                    continue;
+                }
+                if string(window, "AXTitle").trim() == title {
+                    copies += 1;
+                }
+            }
+        }
+        // Untitled windows (panels, sheets) cannot be told apart by title.
+        let (title, copies) = if title.is_empty() {
+            ("（无标题）".to_owned(), 1)
+        } else {
+            (title, copies.max(1))
+        };
+        Ok(crate::binding::WindowState { title, copies })
+    })
+}
+
 pub(in crate::native) fn activate_window(
     pid: i32,
     title_query: &str,

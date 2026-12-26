@@ -2823,6 +2823,19 @@ pub(crate) fn run_report<B: Brain, T: Tools>(
             // The fixed write-protection marker is a turn-wide barrier. Check
             // both success and error receipts so a tool can never smuggle the
             // marker through Ok and let the model observe, research or finish.
+            // A high-impact action stopped at the confirmation gate. The
+            // user decides; the model may not retry around it, so the turn
+            // closes as waiting for the user with the request spelled out.
+            if let Err(error) = &outcome
+                && let Some(message) = error.strip_prefix(crate::approval::MARKER)
+            {
+                let message = message.trim();
+                log("智能体 · 确认", message);
+                return Ok(TaskAnswer {
+                    outcome: TaskOutcome::WaitingForUser,
+                    text: message.to_owned(),
+                });
+            }
             if matches!(&outcome, Ok(text) if write_protection_error(text))
                 || matches!(&outcome, Err(error) if write_protection_error(error))
             {
@@ -3416,6 +3429,56 @@ mod tests {
         assert_eq!(result.unwrap(), "已打开 PowerPoint");
         assert_eq!(tools.0, ["open_app"]);
     }
+    #[test]
+    fn approval_gate_stops_the_turn_as_waiting_for_the_user() {
+        struct Gate(u32);
+        impl Tools for Gate {
+            fn call(&mut self, _: &str, _: &Value, _: &Cancel) -> Result<String, String> {
+                self.0 += 1;
+                let request = crate::approval::Request {
+                    tool: "ui_click".into(),
+                    key: "ui_click|{}".into(),
+                    action: "点击按钮「恢复」".into(),
+                    target: "「Microsoft Excel」".into(),
+                    content: "控件「恢复」".into(),
+                    scope: "仅这一次动作".into(),
+                };
+                Err(request.message())
+            }
+        }
+        struct Once(u32);
+        impl Brain for Once {
+            fn turn(&mut self, _: &[Value], _: &Value) -> Result<Turn, String> {
+                self.0 += 1;
+                assert_eq!(self.0, 1, "model must not be asked to try another way");
+                Ok(Turn {
+                    content: String::new(),
+                    continuation: None,
+                    calls: vec![call("1", "ui_click", json!({"label":"恢复"}))],
+                })
+            }
+        }
+        let mut brain = Once(0);
+        let mut tools = Gate(0);
+        let answer = run_report(
+            &mut brain,
+            &mut tools,
+            "恢复文档",
+            None,
+            &Cancel::default(),
+            &mut || None,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(answer.outcome, TaskOutcome::WaitingForUser);
+        assert!(answer.text.contains("需要你确认"), "{}", answer.text);
+        assert!(answer.text.contains("目标："), "{}", answer.text);
+        assert!(answer.text.contains("Microsoft Excel"), "{}", answer.text);
+        assert!(!answer.text.contains(crate::approval::MARKER));
+        assert_eq!(tools.0, 1);
+        assert_eq!(brain.0, 1);
+    }
+
     #[test]
     fn successful_inspections_do_not_reset_failed_mutation_streak() {
         struct FailingUi {

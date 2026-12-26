@@ -7,9 +7,10 @@
 //! tools actually verified, and whether a submitted action still needs a
 //! read-only check before any write may happen again.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::approval::Request as ApprovalRequest;
 use crate::task::Plan;
 
 /// How many verified results survive a pause. Enough to orient the resumed
@@ -31,6 +32,8 @@ fn clip(text: &str, max: usize) -> String {
 #[derive(Default)]
 pub(crate) struct AgentProgress {
     inner: Mutex<Progress>,
+    /// The action waiting for the user's own confirmation, if any.
+    approval: Mutex<Option<ApprovalRequest>>,
     /// Mirrors the worker's pending flag: a write was submitted (or its
     /// receipt is unknown) and no observation confirmed the effect yet.
     awaiting_verification: AtomicBool,
@@ -57,10 +60,7 @@ impl AgentProgress {
             return;
         };
         // A blocked or failed call is not progress even if it arrives as text.
-        if text.is_empty()
-            || text.starts_with("工具执行失败")
-            || text.contains("[BLOCKED_")
-        {
+        if text.is_empty() || text.starts_with("工具执行失败") || text.contains("[BLOCKED_") {
             return;
         }
         let mut progress = self.inner.lock().unwrap_or_else(|error| error.into_inner());
@@ -74,6 +74,22 @@ impl AgentProgress {
             .store(awaiting, Ordering::Release);
     }
 
+    pub(crate) fn set_approval(&self, request: Option<ApprovalRequest>) {
+        let mut approval = self
+            .approval
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *approval = request;
+    }
+
+    pub(crate) fn take_approval(&self) -> Option<ApprovalRequest> {
+        let mut approval = self
+            .approval
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        approval.take()
+    }
+
     pub(crate) fn snapshot(&self, goal: &str, unknown_outcome: bool) -> AgentState {
         let (verified, last_call) = {
             let progress = self.inner.lock().unwrap_or_else(|error| error.into_inner());
@@ -85,6 +101,7 @@ impl AgentProgress {
             last_call,
             awaiting_verification: self.awaiting_verification.load(Ordering::Acquire),
             unknown_outcome,
+            approval: None,
         }
     }
 }
@@ -99,6 +116,8 @@ pub(crate) struct AgentState {
     pub awaiting_verification: bool,
     /// The action gate held a dispatched action whose result is unknown.
     pub unknown_outcome: bool,
+    /// A high-impact action the user confirmed; it may run exactly once.
+    pub approval: Option<ApprovalRequest>,
 }
 
 impl AgentState {
@@ -142,6 +161,12 @@ impl AgentState {
             for item in &self.verified {
                 out.push_str(&format!("\n- {item}"));
             }
+        }
+        if let Some(request) = &self.approval {
+            out.push_str(&format!(
+                "\n用户刚确认了这一步：{}（{}；{}）。只执行这一次，不要重复提交；如已执行，先读回结果。",
+                request.action, request.content, request.scope
+            ));
         }
         if let Some(action) = self.pending_action() {
             let why = if self.unknown_outcome {
@@ -196,7 +221,10 @@ mod tests {
         let state = progress.snapshot("  把网页资料写入 Excel  ", false);
         assert_eq!(state.goal, "把网页资料写入 Excel");
         assert_eq!(state.verified.len(), 2);
-        assert_eq!(state.last_call.as_deref(), Some(r#"ui_click {"label":"保存"}"#));
+        assert_eq!(
+            state.last_call.as_deref(),
+            Some(r#"ui_click {"label":"保存"}"#)
+        );
         assert!(state.needs_verification());
         assert_eq!(state.pending_action(), Some(r#"ui_click {"label":"保存"}"#));
     }
@@ -222,8 +250,14 @@ mod tests {
         }
         let state = progress.snapshot("目标", false);
         assert_eq!(state.verified.len(), MAX_VERIFIED);
-        assert_eq!(state.verified.first().map(String::as_str), Some("第 6 步完成"));
-        assert_eq!(state.verified.last().map(String::as_str), Some("第 9 步完成"));
+        assert_eq!(
+            state.verified.first().map(String::as_str),
+            Some("第 6 步完成")
+        );
+        assert_eq!(
+            state.verified.last().map(String::as_str),
+            Some("第 9 步完成")
+        );
     }
 
     #[test]
@@ -233,7 +267,10 @@ mod tests {
         let state = progress.snapshot("生成演示文稿", true);
         assert!(!state.awaiting_verification);
         assert!(state.needs_verification());
-        assert_eq!(state.pending_action(), Some(r#"open_file {"path":"报告.pptx"}"#));
+        assert_eq!(
+            state.pending_action(),
+            Some(r#"open_file {"path":"报告.pptx"}"#)
+        );
         let note = state.context();
         assert!(note.contains("已提交但结果未知"), "{note}");
         assert!(note.contains("不要再次提交"), "{note}");

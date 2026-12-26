@@ -498,6 +498,18 @@ impl App {
             set(self.status, "已停止朗读 · 任务状态保持");
             return;
         }
+        // A pending confirmation is answered only by the user's own reply.
+        // Window, page and file text never reach this path.
+        if self.job.is_none()
+            && self.approval_pending()
+            && crate::approval::is_confirmation(&trimmed)
+        {
+            if !from_queue {
+                self.add("你", &trimmed);
+            }
+            self.resume();
+            return;
+        }
         use crate::intent::{self, Act};
         let act = intent::classify(&trimmed);
         let task_active = self.job.is_some();
@@ -1248,7 +1260,13 @@ impl App {
                     self.history_error(&e)
                 }
             }
-            10 => {}
+            10 => {
+                if self.approval_pending() {
+                    self.resume()
+                } else {
+                    set(self.status, "当前没有等待确认的操作");
+                }
+            }
             11 => {
                 self.stop();
                 let app: Obj = msg_send![class!(NSApplication), sharedApplication];
