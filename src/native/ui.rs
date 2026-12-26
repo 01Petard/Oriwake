@@ -374,6 +374,7 @@ pub unsafe fn build() -> App {
         conversation,
         task_activity: String::new(),
         attention: crate::attention::Attention::default(),
+        guidance: crate::guidance::Session::new(crate::guidance::Controls::default()),
         attention_clock: Instant::now(),
     };
     if let Err(e) = app.init_archive() {

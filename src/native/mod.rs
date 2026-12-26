@@ -205,6 +205,7 @@ struct App {
     task_activity: String,
     attention: crate::attention::Attention,
     attention_clock: Instant,
+    guidance: crate::guidance::Session,
 }
 unsafe extern "C-unwind" fn action(_: &AnyObject, _: Sel, sender: Obj) {
     let tag: isize = msg_send![sender, tag];
@@ -489,6 +490,22 @@ impl App {
         let trimmed = shown.trim().to_owned();
         if trimmed.is_empty() {
             return;
+        }
+        if let Some(command) = crate::guidance::parse(&trimmed) {
+            let handle = match command {
+                crate::guidance::Command::Continue => self.suspended.is_some(),
+                _ => true,
+            };
+            if handle {
+                self.guidance.task_active = self.job.is_some();
+                self.guidance.queue = self.session.queued() as u32;
+                self.guidance.suspended = self.suspended.is_some();
+                let effect = self.guidance.route(&trimmed);
+                if !matches!(effect, crate::guidance::Effect::Ignored) {
+                    self.route_guidance(effect, &trimmed, from_queue);
+                    return;
+                }
+            }
         }
         if crate::attention::silence(crate::attention::invocation(&trimmed).unwrap_or(&trimmed)) {
             if !from_queue {
@@ -1400,6 +1417,10 @@ impl App {
                 Event::Completed(id, r) if id == self.session.revision => self.complete(r),
                 Event::AgentCompleted(id, r) if id == self.session.revision => self.complete_agent(r),
                 Event::Delta(id, d) if self.session.busy && id == self.session.revision => {
+                    let tick_ms = self.guidance.controls.model_speed.model_tick_ms();
+                    if tick_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(tick_ms));
+                    }
                     if !self.streaming {
                         self.fragment("WaLi\n", true);
                         self.streaming = true;
@@ -1908,6 +1929,11 @@ pub fn run() {
                     .cloned()
                     .unwrap_or_else(|| "scripts/realtime_gateway.py".into());
                 workflow::check_realtime_voice(&script);
+                return;
+            }
+            if arg(1) == Some("--check-guidance") {
+                let fixture = cli.get(2).cloned().unwrap_or_default();
+                workflow::check_guidance(&mut a, &fixture);
                 return;
             }
             if arg(1) == Some("--check-focus-observation") {

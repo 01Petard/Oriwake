@@ -10,6 +10,7 @@ mod connection;
 mod coordinator;
 mod dialogue;
 mod document;
+mod guidance;
 mod harness;
 mod history;
 mod intent;

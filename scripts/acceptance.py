@@ -170,6 +170,22 @@ SCENARIOS = [
         "timeout": 90,
     },
     {
+        "id": "guidance",
+        "title": "中文交互控制（只指引不点击/清除标注/接续执行/打断朗读/停止任务/重新开始/独立控制）",
+        "mode": "command",
+        "args": ["--check-guidance", "{vision_fixture}"],
+        "expect": "交互控制与引导验证通过",
+        "timeout": 100,
+    },
+    {
+        "id": "guidance",
+        "title": "中文交互控制（只指引不点击/清除标注/接续执行/打断朗读/停止任务/重新开始/独立控制）",
+        "mode": "command",
+        "args": ["--check-guidance", "{vision_fixture}"],
+        "expect": "交互控制与引导验证通过",
+        "timeout": 100,
+    },
+    {
         "id": "excel-cells",
         "title": "已有 Excel 单元格/公式/数字格式编辑",
         "mode": "command",
