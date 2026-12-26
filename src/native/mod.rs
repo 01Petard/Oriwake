@@ -22,6 +22,7 @@ use crate::history::Item;
 mod controls;
 mod conversation;
 mod events;
+mod launch_request;
 mod navigation;
 mod permissions;
 use events::UiSender;
@@ -1729,6 +1730,15 @@ impl App {
         self.refresh_surface();
     }
 }
+static CLI_ARGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+// Effective command line for this process: real argv, or the arguments an
+// automated caller delivered through the LaunchServices request file. Any
+// mode check must ask here rather than std::env::args().
+pub(crate) fn cli_args() -> &'static [String] {
+    CLI_ARGS.get().map(Vec::as_slice).unwrap_or(&[])
+}
+
 pub(crate) fn launch_args() -> Vec<String> {
     // LaunchServices may prepend -psn_0_* when an app bundle is opened from
     // Finder/open; it is not a user argument.
@@ -1737,11 +1747,65 @@ pub(crate) fn launch_args() -> Vec<String> {
         .collect()
 }
 
+// A request launched through LaunchServices has no terminal attached; send
+// both streams to the file the caller asked for so output stays observable.
+fn redirect_output(path: &str) {
+    unsafe extern "C" {
+        fn dup2(old: i32, new: i32) -> i32;
+    }
+    use std::os::fd::AsRawFd;
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+    else {
+        return;
+    };
+    unsafe {
+        dup2(file.as_raw_fd(), 1);
+        dup2(file.as_raw_fd(), 2);
+    }
+}
+
 pub fn run() {
     unsafe {
         objc2::rc::autoreleasepool(|_| {
-            let cli = launch_args();
+            let mut cli = launch_args();
+            if cli.len() == 1 {
+                if let Some(request) = launch_request::take() {
+                    for (key, value) in &request.env {
+                        std::env::set_var(key, value);
+                    }
+                    if let Some(path) = &request.stdout {
+                        redirect_output(path);
+                    }
+                    cli.extend(request.args);
+                }
+            }
+            let _ = CLI_ARGS.set(cli.clone());
             let arg = |i: usize| cli.get(i).map(String::as_str);
+            if cli.iter().any(|s| s == "--check-permissions") {
+                let report = format!(
+                    "ax_trusted={} ax_usable={} post_events={} pid={}",
+                    controls::trusted(),
+                    controls::usable(),
+                    controls::event_access(),
+                    std::process::id()
+                );
+                // Find the output path after the flag: LaunchServices can
+                // insert its own arguments, so positions are not guaranteed.
+                let target = cli
+                    .iter()
+                    .position(|s| s == "--check-permissions")
+                    .and_then(|i| cli.get(i + 1));
+                if let Some(path) = target {
+                    std::fs::write(path, &report).expect("无法写入权限诊断结果");
+                } else {
+                    println!("{report}");
+                }
+                return;
+            }
             if arg(1) == Some("--check-presentation") {
                 let root = navigation::test_dir();
                 std::fs::create_dir(&root).expect("无法创建演示文稿验证目录");

@@ -32,6 +32,7 @@ use std::{
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: Obj) -> bool;
+    fn CGPreflightPostEventAccess() -> bool;
     static kAXTrustedCheckOptionPrompt: Obj;
     fn AXUIElementCreateApplication(pid: i32) -> Obj;
     fn AXUIElementCopyAttributeValue(el: Obj, k: Obj, v: *mut Obj) -> i32;
@@ -76,6 +77,11 @@ fn op_label_canon(v: &str) -> &str {
 
 pub(super) unsafe fn trusted() -> bool {
     AXIsProcessTrusted()
+}
+// Posting synthetic key/mouse events needs a separate preflight from AX
+// read/write: a process can read windows yet still be denied event posting.
+pub(in crate::native) fn event_access() -> bool {
+    unsafe { CGPreflightPostEventAccess() }
 }
 // Walk up to 30 ancestors looking for an AXWebArea — Chromium's container for
 // page content. Web elements need real CG clicks; AXPress silently no-ops.

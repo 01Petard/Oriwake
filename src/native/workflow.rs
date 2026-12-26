@@ -4485,8 +4485,9 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>, focus_c
                         break;
                     }
                     Ok(content) => println!(
-                        "fixture OCR returned {} characters, marker absent",
-                        content.chars().count()
+                        "fixture OCR returned {} characters, marker absent: {}",
+                        content.chars().count(),
+                        content.chars().take(160).collect::<String>().replace('\n', " ")
                     ),
                     Err(error) => println!("fixture read failed: {error}"),
                 }

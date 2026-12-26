@@ -783,10 +783,10 @@ fn window_problem_action(error: &str) -> WindowProblem {
 }
 
 pub(super) fn chart_check() -> bool {
-    std::env::args().nth(1).as_deref() == Some("--check-excel-chart")
+    super::cli_args().get(1).map(String::as_str) == Some("--check-excel-chart")
 }
 pub(super) fn excel_delivery_check() -> bool {
-    std::env::args().nth(1).as_deref() == Some("--check-browser-excel")
+    super::cli_args().get(1).map(String::as_str) == Some("--check-browser-excel")
 }
 
 pub(super) fn test_dir() -> PathBuf {
@@ -943,8 +943,8 @@ pub(super) unsafe fn check_open(a: &mut App, kind: &str) {
     a.headless = true;
     a.demo.active = false;
     a.settings.speak_enabled = false;
-    if let Some(pcm) = std::env::args()
-        .nth(2)
+    if let Some(pcm) = super::cli_args()
+        .get(2)
         .filter(|_| kind != "--check-open-chrome")
     {
         voice::check_spoken_open(a, &pcm, expected.unwrap_or(DEFAULT_BROWSER));

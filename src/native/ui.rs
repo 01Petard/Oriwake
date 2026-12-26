@@ -390,7 +390,7 @@ pub unsafe fn build() -> App {
             f.as_bool()
         }
     };
-    if used && std::env::args().len() == 1 {
+    if used && super::cli_args().len() == 1 {
         app.switch_surface(Surface::Mini)
     }
     let frame: NSRect = msg_send![app.w, frame];

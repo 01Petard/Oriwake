@@ -16,6 +16,7 @@ decision rather than the runner's guess.
 
 import argparse
 import json
+import signal
 import threading
 import time
 import zipfile
@@ -28,7 +29,10 @@ import tempfile
 from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
-APP = ROOT / "dist/WaLi-Skydive.app/Contents/MacOS/wali-skydive"
+BUNDLE = ROOT / "dist/WaLi-Skydive.app"
+APP = BUNDLE / "Contents/MacOS/wali-skydive"
+# The app reads this once per LaunchServices start (see launch_request.rs).
+REQUEST = Path("/tmp/wali-skydive-request.json")
 
 CALCULATOR_GOAL = (
     "打开计算器，在计算器里计算 888*199+4 并读取主显示区结果。"
@@ -42,7 +46,7 @@ SCENARIOS = [
         "mode": "task",
         "args": ["--run", "{report}", CALCULATOR_GOAL],
         "expect": "计算器显示结果：888*199+4 = 176716",
-        "timeout": 80,
+        "timeout": 110,
     },
     {
         "id": "browser-read",
@@ -51,7 +55,7 @@ SCENARIOS = [
         "fixture": "read",
         "args": ["--check-screen-read", "{url}"],
         "expect": "WALI LIVE BETA",
-        "timeout": 90,
+        "timeout": 110,
     },
     {
         "id": "chrome-focus",
@@ -60,7 +64,7 @@ SCENARIOS = [
         "fixture": "focus",
         "args": ["--check-focus-observation", "{url}"],
         "expect": "Chrome stable fresh observation",
-        "timeout": 90,
+        "timeout": 110,
     },
     {
         "id": "browser-excel",
@@ -69,7 +73,7 @@ SCENARIOS = [
         "fixture": "excel",
         "args": ["--check-browser-excel", "{url}"],
         "expect": "WALI EXCEL 42",
-        "timeout": 90,
+        "timeout": 110,
     },
     {
         "id": "ppt-open",
@@ -77,7 +81,7 @@ SCENARIOS = [
         "mode": "command",
         "args": ["--check-open-powerpoint"],
         "expect": None,
-        "timeout": 60,
+        "timeout": 80,
     },
     {
         "id": "excel-edit",
@@ -86,7 +90,7 @@ SCENARIOS = [
         "args": ["--check-excel-edit"],
         "expect": "美化工作表 明细 表头",
         "artifact_prefix": "WALI_EDITED_FILE ",
-        "timeout": 60,
+        "timeout": 80,
     },
     {
         "id": "ppt-saved",
@@ -95,7 +99,7 @@ SCENARIOS = [
         "args": ["--check-presentation"],
         "expect": "重开核验",
         "artifact_prefix": "WALI_DECK_FILE ",
-        "timeout": 60,
+        "timeout": 80,
     },
 ]
 
@@ -104,8 +108,10 @@ ROWS = "".join(
     for index in range(1, 100)
 )
 
+# Fixture pages declare zh-CN: Chrome would otherwise pop its own "translate
+# this page?" window in front of the page, which is not the window under test.
 READ_PAGE = (
-    '<html><head><meta charset="utf-8"><title>WALI FIXTURE ALPHA</title></head>'
+    '<html lang="zh-CN"><head><meta charset="utf-8"><title>WALI FIXTURE ALPHA</title></head>'
     '<body style="font:bold 34px Arial;margin:40px;color:black;background:white">'
     '<h1>WALI FIXTURE ALPHA</h1><p id="live">WALI LIVE ALPHA</p>' + ROWS +
     '<script>const poll=setInterval(async()=>{'
@@ -114,7 +120,7 @@ READ_PAGE = (
     'clearInterval(poll)}},120);</script></body></html>'
 ).encode("utf-8")
 
-FOCUS_PAGE = b"""<!doctype html><meta charset="utf-8"><title>WaLi focus fixture</title>
+FOCUS_PAGE = b"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>WaLi focus fixture</title>
 <button id="first" autofocus>First fixture button</button>
 <button id="second">Second fixture button</button>
 <script>
@@ -139,9 +145,9 @@ async function poll() {
 poll();
 </script>"""
 
-EXCEL_PAGE = b"""<!doctype html><meta charset="utf-8"><title>Browser delivery fixture</title>
+EXCEL_PAGE = b"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Browser delivery fixture</title>
 <body style="font:bold 48px Arial;color:black;background:white;margin:60px">
-<p>WALI EXCEL 42</p><p>WALI EXCEL 42</p></body>"""
+<p>WALI EXCEL 42</p><p>WALI EXCEL 42</p></html>"""
 
 
 def make_fixture(kind):
@@ -294,6 +300,70 @@ def verify_artifact(stdout):
     return None
 
 
+def app_pids():
+    try:
+        out = subprocess.run(
+            ["pgrep", "-x", "wali-skydive"], capture_output=True, text=True, timeout=5
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return {int(part) for part in out.split() if part.isdigit()}
+
+
+def launch_through_services(args, env, timeout, capture):
+    """Run the app the way a user does, through LaunchServices.
+
+    A directly spawned child is attributed to the calling terminal or IDE for
+    Accessibility, so the app's own grant is never consulted. `open` gives it
+    its own identity; argv, log paths and stdout travel through the one-shot
+    request file. Returns None when LaunchServices does not pick it up.
+    """
+    REQUEST.unlink(missing_ok=True)
+    REQUEST.write_text(
+        json.dumps({"args": args, "env": env, "stdout": str(capture)}, ensure_ascii=False)
+    )
+    os.chmod(REQUEST, 0o600)
+    before = app_pids()
+    try:
+        subprocess.run(
+            ["/usr/bin/open", "-n", str(BUNDLE)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        REQUEST.unlink(missing_ok=True)
+        return None
+    deadline = time.monotonic() + 20
+    pid = None
+    while time.monotonic() < deadline and REQUEST.exists():
+        fresh = app_pids() - before
+        if fresh:
+            pid = max(fresh)
+            break
+        time.sleep(0.2)
+    if pid is None:
+        if not REQUEST.exists():
+            # Consumed but exited before a second poll: treat as finished.
+            text = capture.read_text(errors="replace") if capture.exists() else ""
+            return {"code": 0, "stdout": text, "stderr": "", "timed_out": False}
+        REQUEST.unlink(missing_ok=True)
+        return None
+    while time.monotonic() < deadline + timeout:
+        if pid not in app_pids():
+            break
+        time.sleep(0.2)
+    else:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        return {"code": -1, "stdout": capture.read_text(errors="replace") if capture.exists() else "", "stderr": "", "timed_out": True}
+    text = capture.read_text(errors="replace") if capture.exists() else ""
+    return {"code": 1 if "panicked" in text else 0, "stdout": text, "stderr": "", "timed_out": False}
+
+
 def run_one(spec, outcome_log):
     work = Path(tempfile.mkdtemp(prefix=f"wali-accept-{spec['id']}-"))
     perf = work / "performance.jsonl"
@@ -313,26 +383,35 @@ def run_one(spec, outcome_log):
             WALI_PERF_LOG=str(perf),
             WALI_ACCEPTANCE_LOG=str(accept),
         )
-        try:
-            completed = subprocess.run(
-                [str(APP), *args],
-                env=env,
-                timeout=spec["timeout"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=False,
-            )
-            code, stdout, stderr = completed.returncode, completed.stdout, completed.stderr
-            timed_out = False
-        except subprocess.TimeoutExpired as expired:
-            code, timed_out = -1, True
-            stdout = expired.stdout or ""
-            stderr = expired.stderr or ""
-            if isinstance(stdout, bytes):
-                stdout = stdout.decode("utf-8", "replace")
-            if isinstance(stderr, bytes):
-                stderr = stderr.decode("utf-8", "replace")
+        extra = {"WALI_PERF_LOG": str(perf), "WALI_ACCEPTANCE_LOG": str(accept)}
+        capture = work / "output.txt"
+        launched = launch_through_services(args, extra, spec["timeout"], capture)
+        if launched is not None:
+            launcher = "launchservices"
+            code, stdout, stderr = launched["code"], launched["stdout"], launched["stderr"]
+            timed_out = launched["timed_out"]
+        else:
+            launcher = "direct"
+            try:
+                completed = subprocess.run(
+                    [str(APP), *args],
+                    env=env,
+                    timeout=spec["timeout"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=False,
+                )
+                code, stdout, stderr = completed.returncode, completed.stdout, completed.stderr
+                timed_out = False
+            except subprocess.TimeoutExpired as expired:
+                code, timed_out = -1, True
+                stdout = expired.stdout or ""
+                stderr = expired.stderr or ""
+                if isinstance(stdout, bytes):
+                    stdout = stdout.decode("utf-8", "replace")
+                if isinstance(stderr, bytes):
+                    stderr = stderr.decode("utf-8", "replace")
         wall = int((time.monotonic() - started) * 1000)
         combined = stdout + "\n" + stderr
         outputs = read_jsonl(perf)
@@ -390,6 +469,7 @@ def run_one(spec, outcome_log):
             "id": spec["id"],
             "title": spec["title"],
             "mode": spec["mode"],
+            "launcher": launcher,
             "verdict": verdict,
             "outcome": outcome["outcome"] if outcome else None,
             "duration_ms": outcome["duration_ms"] if outcome else wall,

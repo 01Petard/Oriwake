@@ -32,7 +32,7 @@ macOS 15+ · Apple Silicon · Rust 2024 · Bundle ID `cn.xiaofuge.ai`
 
 本机网页读取和连续滚动回归可使用 `python3 scripts/check-screen-read.py`，它会打开仅包含合成编号行的本地测试页面，同时核对网页滚动事件和 WaLi 的 OCR 结果，并输出阶段耗时。
 
-统一验收入口 `python3 scripts/acceptance.py` 用一条命令跑完七条固定场景（计算器读回、Chrome 读屏与滚动、Chrome 焦点变化重定位、浏览器内容写入 Excel、PowerPoint 定向启动、已有 Excel 美化并保留公式、生成 PPT 重开核验），输出一份 `acceptance-report.json`：环境、模型往返、桌面工具调用、产物读回、证据与失败原因。任务型场景的终态取自应用自身写出的 `WALI_ACCEPTANCE_LOG`，不由脚本推断。支持 `--only <id>` 与 `--repeat N` 做同版本重复测量。
+统一验收入口 `python3 scripts/acceptance.py` 用一条命令跑完七条固定场景（计算器读回、Chrome 读屏与滚动、Chrome 焦点变化重定位、浏览器内容写入 Excel、PowerPoint 定向启动、已有 Excel 美化并保留公式、生成 PPT 重开核验），输出一份 `acceptance-report.json`：环境、模型往返、桌面工具调用、产物读回、证据与失败原因。任务型场景的终态取自应用自身写出的 `WALI_ACCEPTANCE_LOG`，不由脚本推断。支持 `--only <id>` 与 `--repeat N` 做同版本重复测量。验收经 LaunchServices 启动被测应用（与用户双击相同的应用身份），参数与日志路径由一次性请求文件传入（`src/native/launch_request.rs`，仅接受当前用户、0600 权限的普通文件，读完即删）；直接以子进程启动会把辅助功能授权记到调用它的终端上，因此不走那条路。应用自身看到的授权状态可用 `--check-permissions` 查看。
 
 每个桌面任务收尾时给出唯一终态：完成、部分完成、等待处理、待核验、已接管、未完成，定义在 `src/outcome.rs`。执行卡片、本地归档和验收报告读取同一个枚举，不再各自匹配中文标签。等待处理来自写保护需要用户处理字段或确认；已接管来自用户暂停或手动让出控制时的中断，同时进入下面的续作路径。
 
