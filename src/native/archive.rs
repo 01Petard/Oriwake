@@ -137,6 +137,9 @@ impl Archive {
         f(db.as_mut()
             .ok_or("本地历史不可用，当前对话仅在内存中保留")?)
     }
+    pub(super) fn close_db(&self) {
+        self.db.replace(None);
+    }
     pub unsafe fn close(&mut self) {
         self.visible = false;
         hide(self.view, true);
@@ -241,7 +244,7 @@ impl App {
             set(self.status, &e)
         }
     }
-    unsafe fn reset_chat(&mut self) {
+    pub(super) unsafe fn reset_chat(&mut self) {
         self.session.reset();
         self.last_action = None;
         self.last_search = None;

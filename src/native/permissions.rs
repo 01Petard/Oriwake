@@ -110,6 +110,9 @@ pub(super) struct Access {
 pub(super) unsafe fn mic_denied() -> bool {
     matches!(mic_status(), 1 | 2)
 }
+pub(super) unsafe fn microphone_allowed() -> bool {
+    mic_status() == 3
+}
 unsafe fn mic_status() -> isize {
     msg_send![class!(AVCaptureDevice),authorizationStatusForMediaType:&*ns("soun")]
 }

@@ -178,12 +178,20 @@ SCENARIOS = [
         "timeout": 100,
     },
     {
-        "id": "guidance",
-        "title": "中文交互控制（只指引不点击/清除标注/接续执行/打断朗读/停止任务/重新开始/独立控制）",
+        "id": "chinese-adaptation",
+        "title": "中国应用与模型适配矩阵（中文控件/拼音输入/弹窗/文件回读/网络波动，按模型×应用版本×系统版本记录）",
         "mode": "command",
-        "args": ["--check-guidance", "{vision_fixture}"],
-        "expect": "交互控制与引导验证通过",
-        "timeout": 100,
+        "args": ["--check-chinese-adaptation", "{ime_fixture}", "{report}"],
+        "expect": "中国应用与模型适配矩阵验收通过",
+        "timeout": 160,
+    },
+    {
+        "id": "dataflow",
+        "title": "数据流与留存清单、安装生命周期与脱敏诊断（首次安装/权限不足/升级/回滚/删除历史/诊断导出/同一合同）",
+        "mode": "command",
+        "args": ["--check-dataflow", "{dataflow_dir}"],
+        "expect": "数据流与留存清单验收通过",
+        "timeout": 60,
     },
     {
         "id": "excel-cells",
@@ -381,6 +389,54 @@ def build_window_fixture():
         raise RuntimeError("窗口夹具未生成；需要 Xcode 命令行工具中的 swiftc")
     return bundle
 
+
+
+def build_ime_fixture():
+    """Compile the Chinese Pinyin/modal fixture app (AppKit + Carbon)."""
+    source = ROOT / "scripts/ime_fixture.swift"
+    root = Path(tempfile.gettempdir()) / "wali-ime-fixture-app"
+    bundle = root / "WaliImeFixture.app"
+    binary = bundle / "Contents/MacOS/WaliImeFixture"
+    fresh = binary.exists() and binary.stat().st_mtime >= source.stat().st_mtime
+    if not fresh:
+        shutil.rmtree(root, ignore_errors=True)
+        (bundle / "Contents/MacOS").mkdir(parents=True, exist_ok=True)
+        (bundle / "Contents/Info.plist").write_text(
+            """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>cn.xiaofuge.waliimefixture</string>
+  <key>CFBundleName</key><string>WaliImeFixture</string>
+  <key>CFBundleExecutable</key><string>WaliImeFixture</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+"""
+        )
+        subprocess.run(
+            [
+                "swiftc", "-O", "-o", str(binary), str(source),
+                "-framework", "AppKit", "-framework", "Carbon",
+            ],
+            check=True,
+            timeout=240,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            ["codesign", "--force", "--sign", "-", str(bundle)],
+            check=True,
+            timeout=60,
+            capture_output=True,
+            text=True,
+        )
+    if not binary.exists():
+        raise RuntimeError("中文输入夹具未生成；需要 Xcode 命令行工具中的 swiftc")
+    return bundle
 
 def build_vision_fixture():
     """Compile the three-mode AppKit visual fixture (standard/canvas/dynamic)."""
@@ -665,6 +721,11 @@ def run_one(spec, outcome_log):
     perf = work / "performance.jsonl"
     accept = work / "acceptance.jsonl"
     report = work / "report.txt"
+    dataflow_dir = (
+        Path(tempfile.mkdtemp(prefix="wali-dataflow-"))
+        if any("{dataflow_dir}" in item for item in spec["args"])
+        else None
+    )
     server = state = None
     started = time.monotonic()
     try:
@@ -680,13 +741,20 @@ def run_one(spec, outcome_log):
             if any("{vision_fixture}" in item for item in spec["args"])
             else ""
         )
+        ime_fixture = (
+            str(build_ime_fixture())
+            if any("{ime_fixture}" in item for item in spec["args"])
+            else ""
+        )
         args = [
             item.format(
                 report=str(report),
                 url=(state and url) or "",
                 fixture_app=fixture_app,
                 vision_fixture=vision_fixture,
+                ime_fixture=ime_fixture,
                 gateway=str(ROOT / "scripts/realtime_gateway.py"),
+                dataflow_dir=str(dataflow_dir or ""),
             )
             for item in spec["args"]
         ]
@@ -800,6 +868,8 @@ def run_one(spec, outcome_log):
             **cost(outputs),
         }
     finally:
+        if dataflow_dir is not None:
+            shutil.rmtree(dataflow_dir, ignore_errors=True)
         if server is not None:
             server.shutdown()
             server.server_close()

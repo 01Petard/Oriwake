@@ -1,4 +1,5 @@
 mod acceptance;
+mod adaptation;
 mod agent;
 mod approval;
 mod artifacts;
@@ -8,6 +9,7 @@ mod attention;
 mod calculator;
 mod connection;
 mod coordinator;
+mod dataflow;
 mod dialogue;
 mod document;
 mod guidance;

@@ -206,6 +206,7 @@ struct App {
     attention: crate::attention::Attention,
     attention_clock: Instant,
     guidance: crate::guidance::Session,
+    history_delete_pending: bool,
 }
 unsafe extern "C-unwind" fn action(_: &AnyObject, _: Sel, sender: Obj) {
     let tag: isize = msg_send![sender, tag];
@@ -491,6 +492,15 @@ impl App {
         if trimmed.is_empty() {
             return;
         }
+        let dataflow_command = crate::dataflow::parse_command(&trimmed);
+        let confirming_history = self.history_delete_pending
+            && matches!(
+                dataflow_command,
+                Some(crate::dataflow::Command::ConfirmDeleteHistory)
+            );
+        if self.history_delete_pending && !confirming_history {
+            self.history_delete_pending = false;
+        }
         if let Some(command) = crate::guidance::parse(&trimmed) {
             let handle = match command {
                 crate::guidance::Command::Continue => self.suspended.is_some(),
@@ -506,6 +516,13 @@ impl App {
                     return;
                 }
             }
+        }
+        if let Some(command) = dataflow_command {
+            if !from_queue {
+                self.add("你", &trimmed);
+            }
+            self.route_dataflow(command);
+            return;
         }
         if crate::attention::silence(crate::attention::invocation(&trimmed).unwrap_or(&trimmed)) {
             if !from_queue {
@@ -1827,6 +1844,14 @@ pub fn run() {
                 }
                 return;
             }
+            if cli.iter().any(|s| s == "--show-data-flows") {
+                println!("{}", crate::dataflow::text_summary());
+                println!(
+                    "{}",
+                    crate::dataflow::inventory_text(&crate::dataflow::support_dir())
+                );
+                return;
+            }
             if arg(1) == Some("--check-presentation") {
                 let root = navigation::test_dir();
                 std::fs::create_dir(&root).expect("无法创建演示文稿验证目录");
@@ -1934,6 +1959,17 @@ pub fn run() {
             if arg(1) == Some("--check-guidance") {
                 let fixture = cli.get(2).cloned().unwrap_or_default();
                 workflow::check_guidance(&mut a, &fixture);
+                return;
+            }
+            if arg(1) == Some("--check-chinese-adaptation") {
+                let fixture = cli.get(2).cloned().unwrap_or_default();
+                let output = cli.get(3).cloned();
+                workflow::check_chinese_adaptation(&mut a, &fixture, output.as_deref());
+                return;
+            }
+            if arg(1) == Some("--check-dataflow") {
+                let workdir = cli.get(2).cloned().unwrap_or_default();
+                workflow::check_dataflow(&mut a, &workdir);
                 return;
             }
             if arg(1) == Some("--check-focus-observation") {

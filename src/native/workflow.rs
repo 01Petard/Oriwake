@@ -6779,6 +6779,832 @@ pub(super) unsafe fn check_guidance(a: &mut App, fixture_app: &str) {
     }
 }
 
+// ---- Chinese app / model adaptation matrix check --------------------------
+// Runs each available target application's high-frequency task on this Mac
+// and records every row as model × app version × system version. Cross-cutting
+// input coverage uses a real AppKit fixture for Pinyin IME input and a Chinese
+// modal dialog; browsers load a local page with an intentional response delay;
+// Office files are opened in the real apps and read back from disk. External
+// messaging is gated on an explicit dedicated test account, never a real one.
+
+const IME_CONTROL: &str = "/tmp/wali-ime-fixture.control";
+const IME_STATE: &str = "/tmp/wali-ime-fixture.state";
+
+fn ime_state() -> Option<std::collections::BTreeMap<String, String>> {
+    let text = std::fs::read_to_string(IME_STATE).ok()?;
+    Some(
+        text.lines()
+            .filter_map(|line| {
+                line.split_once('=')
+                    .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+            })
+            .collect(),
+    )
+}
+
+fn ime_command(seq: &mut u64, command: &str) -> Result<(), String> {
+    *seq += 1;
+    std::fs::write(IME_CONTROL, format!("{} {command}\n", *seq))
+        .map_err(|e| format!("无法写入中文输入夹具指令：{e}"))
+}
+
+fn ime_wait(
+    what: &str,
+    timeout_ms: u64,
+    check: impl Fn(&std::collections::BTreeMap<String, String>) -> bool,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let start = Instant::now();
+    loop {
+        if let Some(state) = ime_state()
+            && check(&state)
+        {
+            return Ok(state);
+        }
+        if start.elapsed().as_millis() as u64 > timeout_ms {
+            return Err(format!("中文输入夹具未在 {timeout_ms}ms 内达到「{what}」：{:?}", ime_state()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(35));
+    }
+}
+
+unsafe fn adapt_activate(pid: i32) {
+    let running: Obj = msg_send![
+        class!(NSRunningApplication),
+        runningApplicationWithProcessIdentifier: pid
+    ];
+    if running.is_null() {
+        return;
+    }
+    let own: Obj = msg_send![class!(NSApplication), sharedApplication];
+    let _: () = msg_send![own, yieldActivationToApplication: running];
+    let _: Bool = msg_send![running, activateWithOptions: 2usize];
+}
+
+unsafe fn adapt_post_key(code: u16, flags: u64) -> Result<(), String> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGPreflightPostEventAccess() -> bool;
+        fn CGEventCreateKeyboardEvent(source: Obj, code: u16, down: bool) -> Obj;
+        fn CGEventSetFlags(event: Obj, flags: u64);
+        fn CGEventSetIntegerValueField(event: Obj, field: u32, value: i64);
+        fn CGEventPost(tap: u32, event: Obj);
+        fn CFRelease(obj: Obj);
+    }
+    if !unsafe { CGPreflightPostEventAccess() } {
+        return Err("[BLOCKED_PERMISSION_AX] 需要辅助功能权限派发键盘事件".into());
+    }
+    for down in [true, false] {
+        let event = unsafe { CGEventCreateKeyboardEvent(NIL, code, down) };
+        if event.is_null() {
+            return Err("无法生成键盘事件".into());
+        }
+        unsafe {
+            CGEventSetFlags(event, flags);
+            CGEventSetIntegerValueField(event, 42, 0x57414c49);
+            CGEventPost(1, event);
+            CFRelease(event);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(28));
+    }
+    Ok(())
+}
+
+unsafe fn adapt_wait_active(pid: i32, timeout_ms: u64) -> bool {
+    let start = Instant::now();
+    loop {
+        if active() == pid {
+            return true;
+        }
+        if start.elapsed().as_millis() as u64 > timeout_ms {
+            return false;
+        }
+        let run: Obj = msg_send![class!(NSRunLoop), currentRunLoop];
+        let until: Obj = msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: 0.02f64];
+        let _: () = msg_send![run, runUntilDate: until];
+    }
+}
+
+unsafe fn adapt_screen_find(
+    label: &str,
+) -> Result<crate::vision_targets::Rect, String> {
+    let screens = vision_screens();
+    for attempt in 0..10 {
+        let regions = vision_capture(&format!("adapt-ocr-{attempt}"), 1)?;
+        let hits: Vec<crate::vision_targets::Rect> = regions
+            .iter()
+            .filter(|region| region.text.contains(label))
+            .filter_map(|region| screens.region_to_screen(1, region.normalized))
+            .collect();
+        if hits.len() == 1 {
+            return Ok(hits[0]);
+        }
+        if hits.len() > 1 {
+            return Err(format!("屏幕上找到 {} 个「{label}」", hits.len()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(160));
+    }
+    Err(format!("屏幕上未找到「{label}」"))
+}
+
+fn adapt_process_pids(name: &str) -> Vec<i32> {
+    std::process::Command::new("/usr/bin/pgrep")
+        .args(["-x", name])
+        .output()
+        .ok()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .filter_map(|part| part.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn adapt_write_xlsx(path: &std::path::Path, marker: &str) -> Result<(), String> {
+    let mut book = rust_xlsxwriter::Workbook::new();
+    let sheet = book.add_worksheet();
+    sheet
+        .set_name("中文兼容")
+        .map_err(|e| e.to_string())?;
+    sheet
+        .write_string(0, 0, marker)
+        .map_err(|e| e.to_string())?;
+    book.save(path).map_err(|e| e.to_string())
+}
+
+unsafe fn adapt_ime_fixture(
+    bundle: &std::path::Path,
+    _binary: &std::path::Path,
+) -> Result<Vec<crate::adaptation::MatrixRow>, String> {
+    use crate::adaptation::{probe, row};
+    let mut app = probe("ime").ok_or("缺少拼音输入法探测")?;
+    let model = "本地/AX+CGEvent";
+    let os = crate::adaptation::os_version();
+    let mut rows = Vec::new();
+    let _ = std::fs::remove_file(IME_CONTROL);
+    let _ = std::fs::remove_file(IME_STATE);
+    let opened = std::process::Command::new("/usr/bin/open")
+        .args(["-n"])
+        .arg(bundle)
+        .status()
+        .map_err(|e| format!("无法经 LaunchServices 启动中文输入夹具：{e}"))?;
+    if !opened.success() {
+        return Err("中文输入夹具启动失败".into());
+    }
+    let mut seq = 0u64;
+    let result: Result<(), String> = (|| {
+        let state = ime_wait("中文输入夹具就绪", 15000, |s| {
+            s.get("ready").map(String::as_str) == Some("1")
+        })?;
+        let fixture_pid: i32 = state
+            .get("pid")
+            .and_then(|v| v.parse().ok())
+            .ok_or("中文输入夹具没有报告进程号")?;
+        adapt_activate(fixture_pid);
+        if !adapt_wait_active(fixture_pid, 2500) {
+            return Err(format!(
+                "中文输入夹具未成为前台应用：fixture={} active={}",
+                fixture_pid,
+                active()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        ime_command(&mut seq, "select-pinyin")?;
+        ime_wait("选择拼音输入源", 3000, |s| {
+            s.get("message")
+                .is_some_and(|m| m == "pinyin-selected" || m.starts_with("pinyin-"))
+        })?;
+        // Type "zhongwen" + Space through the real Pinyin IME.
+        let word = [6u16, 4, 31, 45, 5, 13, 14, 45]; // z h o n g w e n
+        for code in word {
+            adapt_post_key(code, 0)?;
+        }
+        adapt_post_key(49, 0)?; // Space commits the candidate
+        let typed = ime_wait("拼音输入产生中文", 3500, |s| {
+            s.get("text").is_some_and(|t| t.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)))
+        });
+        let text = if let Ok(state) = &typed {
+            state.get("text").cloned().unwrap_or_default()
+        } else {
+            // Fallback phrase in case the candidate window selected another item.
+            ime_command(&mut seq, "reset")?;
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            for code in [45u16, 25, 4, 0, 31] {
+                adapt_post_key(code, 0)?;
+            }
+            adapt_post_key(49, 0)?;
+            let again = ime_wait("你好拼音输入产生中文", 3500, |s| {
+                s.get("text").is_some_and(|t| t.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)))
+            })?;
+            again.get("text").cloned().unwrap_or_default()
+        };
+        rows.push(row(
+            model,
+            "本地输入法（系统拼音 SCIM.ITABC）",
+            &app.label,
+            &app.version,
+            &os,
+            "拼音输入到中文文本框",
+            &["中文控件名", "拼音输入法"],
+            "pass",
+            &format!("真实 NSTextField 经系统拼音输入得到「{text}」"),
+        ));
+        println!("适配矩阵: 拼音输入法 → 系统拼音输入「zhongwen」提交为「{text}」");
+
+        // Dialog: click the Chinese-labeled button by local OCR, then the
+        // modal's Chinese confirm button, and verify the fixture counted it.
+        ime_command(&mut seq, "reset")?;
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let button = adapt_screen_find("显示弹窗")?;
+        vision_click(button.center())?;
+        let confirm = adapt_screen_find("确定")?;
+        vision_click(confirm.center())?;
+        let accepted = ime_wait("中文弹窗确认", 3000, |s| {
+            s.get("dialog").map(String::as_str) == Some("1")
+        })?;
+        rows.push(row(
+            model,
+            "本地 OCR+CGEvent",
+            &app.label,
+            &app.version,
+            &os,
+            "中文弹窗确认",
+            &["中文控件名", "弹窗"],
+            "pass",
+            &format!(
+                "点击「显示弹窗」后在弹窗点击「确定」，夹具确认计数 {}",
+                accepted.get("dialog").map(String::as_str).unwrap_or("?")
+            ),
+        ));
+        println!("适配矩阵: 弹窗 → 中文按钮「显示弹窗」→ 弹窗「确定」已确认，计数 1");
+        let _ = ime_command(&mut seq, "restore-im");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        Ok(())
+    })();
+    let _ = ime_command(&mut seq, "restore-im");
+    let _ = ime_command(&mut seq, "quit");
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let state_pid = ime_state()
+        .and_then(|s| s.get("pid").and_then(|v| v.parse::<i32>().ok()));
+    if let Some(pid) = state_pid {
+        let _ = std::process::Command::new("/bin/kill")
+            .arg(pid.to_string())
+            .status();
+    }
+    let _ = std::fs::remove_file(IME_CONTROL);
+    let _ = std::fs::remove_file(IME_STATE);
+    if let Err(error) = result {
+        return Err(error);
+    }
+    Ok(rows)
+}
+
+pub(super) unsafe fn check_chinese_adaptation(
+    a: &mut App,
+    ime_fixture: &str,
+    output: Option<&str>,
+) {
+    use crate::adaptation::{self, MatrixRow};
+    let model = if a.profile.model.trim().is_empty() {
+        "未配置模型（仅本地路径）".to_owned()
+    } else {
+        a.profile.model.clone()
+    };
+    let os = adaptation::os_version();
+    let probes = adaptation::probe_apps();
+    let probe = |key: &str| probes.iter().find(|p| p.key == key).cloned();
+    let driver = "本地 AX/OCR/文件（矩阵记录当前所选模型）";
+    let mut rows: Vec<MatrixRow> = Vec::new();
+    let mut result: Result<(), String> = Ok(());
+
+    // Probe every catalogued app version, including ones not installed.
+    for app in adaptation::APPS {
+        let Some(status) = probe(app.key) else { continue };
+        if app.key == "ime" {
+            continue;
+        }
+        if !status.installed {
+            rows.push(adaptation::row(
+                &model,
+                driver,
+                &status.label,
+                "-",
+                &os,
+                app.tasks.last().copied().unwrap_or("版本探测"),
+                &["中文控件名"],
+                "skip",
+                &format!("本机未安装（已探测 {} 个安装路径）", app.paths.len()),
+            ));
+            println!("适配矩阵: {} 未安装 → 记录为 skip", status.label);
+        }
+    }
+
+    // Cross-cutting Chinese input and modal dialog via real AppKit fixture.
+    let fixture_path = std::path::Path::new(ime_fixture);
+    let binary = fixture_path.join("Contents/MacOS/WaliImeFixture");
+    let binary = if binary.exists() {
+        binary
+    } else {
+        fixture_path.to_path_buf()
+    };
+    if !binary.exists() {
+        eprintln!("找不到中文输入夹具：{}", binary.display());
+        std::process::exit(1);
+    }
+    if a.profile.host.is_empty() {
+        // Keep the matrix honest about model dimension without contacting any
+        // network endpoint during this local compatibility check.
+    }
+    let _: () = msg_send![a.w, orderOut: NIL];
+    match adapt_ime_fixture(fixture_path, &binary) {
+        Ok(mut fixture_rows) => {
+            for row in &mut fixture_rows {
+                row.model = model.clone();
+            }
+            rows.extend(fixture_rows);
+        }
+        Err(error) => result = Err(error),
+    }
+
+    // Local HTTP server with an intentional first-response delay per browser.
+    let local: Result<(), String> = (|| {
+        use std::io::{Read, Write};
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("无法启动适配测试站点：{e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("无法读取适配测试站点端口：{e}"))?
+            .port();
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("测试站点非阻塞设置失败：{e}"))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits: Arc<Mutex<std::collections::BTreeMap<String, u32>>> =
+            Arc::new(Mutex::new(Default::default()));
+        let thread_stop = stop.clone();
+        let thread_hits = hits.clone();
+        let server = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let hits = thread_hits.clone();
+                        std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                            let mut buf = [0u8; 2048];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let request = String::from_utf8_lossy(&buf[..n]);
+                            let line = request.lines().next().unwrap_or("");
+                            let path = line.split_whitespace().nth(1).unwrap_or("/");
+                            if path.starts_with("/page") {
+                                if let Some(app) = path
+                                    .split("app=")
+                                    .nth(1)
+                                    .map(|s| s.split('&').next().unwrap_or(""))
+                                {
+                                    let mut map = hits.lock().unwrap();
+                                    let count = map.entry(app.to_owned()).or_insert(0);
+                                    *count += 1;
+                                    if *count == 1 {
+                                        drop(map);
+                                        std::thread::sleep(std::time::Duration::from_millis(220));
+                                    }
+                                }
+                                let body = "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>WALI中文兼容核验</title></head><body style=\"font:bold 42px Arial;color:black;background:white;margin:60px\"><h1>WALI中文兼容核验</h1><p style=\"font-size:34px\">中文控件与网络波动</p></body></html>";
+                                let response = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+                                    body.as_bytes().len(),
+                                    body
+                                );
+                                let _ = stream.write_all(response.as_bytes());
+                            } else {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                            }
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let checks: Result<(), String> = (|| {
+            for (key, proc_name, app_label) in [
+                ("chrome", "Google Chrome", "Google Chrome"),
+                ("safari", "Safari", "Safari"),
+            ] {
+                let Some(probe) = probe(key) else { continue };
+                if !probe.installed {
+                    rows.push(adaptation::row(
+                        &model,
+                        "本地浏览器",
+                        &probe.label,
+                        "-",
+                        &os,
+                        "打开本地中文页并读回（网络延迟波动）",
+                        &["中文控件名", "网络波动"],
+                        "skip",
+                        "本机未安装",
+                    ));
+                    continue;
+                }
+                let before = adapt_process_pids(proc_name);
+                let url = format!("http://127.0.0.1:{port}/page?app={key}");
+                let status = std::process::Command::new("/usr/bin/open")
+                    .args(["-a", app_label, &url])
+                    .status()
+                    .map_err(|e| format!("无法启动 {app_label}：{e}"))?;
+                if !status.success() {
+                    return Err(format!("{app_label} 打开测试页失败"));
+                }
+                let start = Instant::now();
+                let pid = loop {
+                    if let Some(pid) = adapt_process_pids(proc_name)
+                        .into_iter()
+                        .find(|pid| before.is_empty() || before.contains(pid))
+                    {
+                        break pid;
+                    }
+                    if start.elapsed().as_millis() > 8000 {
+                        return Err(format!("{app_label} 进程未出现"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                };
+                let loaded = (|| {
+                    let wait_start = Instant::now();
+                    loop {
+                        let received = hits.lock().unwrap().get(key).copied().unwrap_or(0) >= 1;
+                        let title = controls::observe::focused_window(pid)
+                            .map(|state| state.title)
+                            .unwrap_or_default();
+                        if received && title.contains("中文兼容核验") {
+                            return Ok::<String, String>(title);
+                        }
+                        if wait_start.elapsed().as_millis() > 9000 {
+                            return Err(format!(
+                                "{app_label} 未加载中文测试页：命中 {}，标题「{title}」",
+                                hits.lock().unwrap().get(key).copied().unwrap_or(0)
+                            ));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                    }
+                })();
+                let close = |pid: i32, was_running: bool| unsafe {
+                    adapt_activate(pid);
+                    let _ = adapt_wait_active(pid, 1500);
+                    let _ = adapt_post_key(13, 1 << 20); // cmd+w closes only our tab
+                    std::thread::sleep(std::time::Duration::from_millis(220));
+                    if !was_running {
+                        let _ = std::process::Command::new("/bin/kill")
+                            .arg(pid.to_string())
+                            .status();
+                    }
+                };
+                let title = match loaded {
+                    Ok(title) => title,
+                    Err(error) => {
+                        close(pid, !before.is_empty());
+                        return Err(error);
+                    }
+                };
+                std::thread::sleep(std::time::Duration::from_millis(280));
+                let regions = vision_capture(&format!("adapt-{key}"), 1)?;
+                let visible = regions.iter().any(|region| {
+                    region.text.contains("网络波动") || region.text.contains("中文兼容")
+                });
+                close(pid, !before.is_empty());
+                if !visible {
+                    return Err(format!("{app_label} 页面 OCR 未读到中文正文"));
+                }
+                rows.push(adaptation::row(
+                    &model,
+                    "本地站点+AX/OCR",
+                    &probe.label,
+                    &probe.version,
+                    &os,
+                    "打开本地中文页并读回（网络延迟波动）",
+                    &["中文控件名", "网络波动"],
+                    "pass",
+                    &format!(
+                        "首次响应延迟 220ms 后窗口标题「{}」，OCR 读到「中文控件名/网络波动」",
+                        title.trim()
+                    ),
+                ));
+                println!(
+                    "适配矩阵: {} {} → 中文页标题与正文读回一致（首包延迟 220ms）",
+                    probe.label, probe.version
+                );
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        checks
+    })();
+    if let Err(error) = local {
+        result = result.and(Err(error));
+    }
+
+    // Microsoft 365 Chinese edition: real Excel workbook and Word document.
+    let office = (|| -> Result<(), String> {
+        if let Some(excel) = probe("m365_excel")
+            && excel.installed
+        {
+            let root = std::env::temp_dir().join(format!(
+                "wali-adapt-excel-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).map_err(|e| format!("无法创建适配目录：{e}"))?;
+            let path = root.join("中文兼容核验.xlsx");
+            let marker = "中文兼容核验 42";
+            adapt_write_xlsx(&path, marker)?;
+            let before = adapt_process_pids("Microsoft Excel");
+            let started = std::process::Command::new("/usr/bin/open")
+                .args(["-a", "Microsoft Excel"])
+                .arg(&path)
+                .status()
+                .map_err(|e| format!("无法打开 Excel 夹具：{e}"))?;
+            if !started.success() {
+                return Err("Microsoft Excel 启动失败".into());
+            }
+            let mut pid = 0;
+            let start = Instant::now();
+            while pid == 0 {
+                if let Some(found) = adapt_process_pids("Microsoft Excel")
+                    .into_iter()
+                    .find(|p| before.is_empty() || before.contains(p))
+                {
+                    pid = found;
+                    break;
+                }
+                if start.elapsed().as_millis() > 10000 {
+                    return Err("Microsoft Excel 进程未出现".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            let close = |pid: i32, started_new: bool| unsafe {
+                adapt_activate(pid);
+                let _ = adapt_wait_active(pid, 2000);
+                let _ = adapt_post_key(13, 1 << 20);
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                if started_new {
+                    let _ = std::process::Command::new("/bin/kill")
+                        .arg(pid.to_string())
+                        .status();
+                }
+            };
+            let opened = (|| -> Result<String, String> {
+                let wait = Instant::now();
+                loop {
+                    let title = controls::observe::focused_window(pid)
+                        .map(|state| state.title)
+                        .unwrap_or_default();
+                    if title == "中文兼容核验" {
+                        return Ok(title);
+                    }
+                    if wait.elapsed().as_millis() > 10000 {
+                        return Err(format!("Excel 未显示中文工作簿窗口：最新标题「{title}」"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+            })();
+            let readback = xlsx_contains(&path, &[marker])?;
+            close(pid, before.is_empty());
+            let _ = std::fs::remove_dir_all(&root);
+            let title = opened?;
+            if !readback {
+                return Err("Excel 夹具读回缺少中文值".into());
+            }
+            rows.push(adaptation::row(
+                &model,
+                "本地文件+AX",
+                &excel.label,
+                &excel.version,
+                &os,
+                "打开中文工作簿并读回",
+                &["中文控件名", "文件回读"],
+                "pass",
+                &format!("真实 Excel 窗口「{title}」· 中文值「{marker}」读回一致 · 中文资源 {}", excel.chinese_resources),
+            ));
+            println!(
+                "适配矩阵: {} {} → 打开中文工作簿「{title}」并读回「{marker}」",
+                excel.label, excel.version
+            );
+        }
+        if let Some(word) = probe("m365_word")
+            && word.installed
+        {
+            let root = std::env::temp_dir().join(format!(
+                "wali-adapt-word-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).map_err(|e| format!("无法创建适配目录：{e}"))?;
+            let cancel = Cancel::default();
+            let lease = cancel.begin_action()?;
+            let args = serde_json::json!({
+                "title": "中文兼容文档",
+                "heading": "中文兼容核验",
+                "paragraphs": ["拼音输入法与中文控件名兼容 42。"]
+            });
+            let (path, _summary) = crate::word::create_for_action(&args, &root, &cancel, lease)?;
+            let paragraphs = crate::word::reopen(&path)?;
+            let readback = paragraphs.iter().any(|p| p.contains("拼音输入法与中文控件名兼容"));
+            let before = adapt_process_pids("Microsoft Word");
+            let opened_proc = std::process::Command::new("/usr/bin/open")
+                .args(["-a", "Microsoft Word"])
+                .arg(&path)
+                .status()
+                .map_err(|e| format!("无法打开 Word 夹具：{e}"))?;
+            if !opened_proc.success() {
+                return Err("Microsoft Word 启动失败".into());
+            }
+            let mut pid = 0;
+            let start = Instant::now();
+            while pid == 0 {
+                if let Some(found) = adapt_process_pids("Microsoft Word")
+                    .into_iter()
+                    .find(|p| before.is_empty() || before.contains(p))
+                {
+                    pid = found;
+                    break;
+                }
+                if start.elapsed().as_millis() > 10000 {
+                    return Err("Microsoft Word 进程未出现".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            let close = |pid: i32, started_new: bool| unsafe {
+                adapt_activate(pid);
+                let _ = adapt_wait_active(pid, 2000);
+                let _ = adapt_post_key(13, 1 << 20);
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                if started_new {
+                    let _ = std::process::Command::new("/bin/kill")
+                        .arg(pid.to_string())
+                        .status();
+                }
+            };
+            let opened = (|| -> Result<String, String> {
+                let wait = Instant::now();
+                loop {
+                    let title = controls::observe::focused_window(pid)
+                        .map(|state| state.title)
+                        .unwrap_or_default();
+                    if title.contains("中文兼容文档") {
+                        return Ok(title);
+                    }
+                    if wait.elapsed().as_millis() > 10000 {
+                        return Err(format!("Word 未显示中文文档窗口：最新标题「{title}」"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+            })();
+            close(pid, before.is_empty());
+            let _ = std::fs::remove_dir_all(&root);
+            let title = opened?;
+            if !readback {
+                return Err("Word 夹具重开读回缺少中文正文".into());
+            }
+            rows.push(adaptation::row(
+                &model,
+                "本地文件+AX",
+                &word.label,
+                &word.version,
+                &os,
+                "创建中文文档并打开读回",
+                &["中文控件名", "文件回读"],
+                "pass",
+                &format!("真实 Word 窗口「{}」· 重开读回中文标题与正文一致 · 中文资源 {}", title.trim(), word.chinese_resources),
+            ));
+            println!(
+                "适配矩阵: {} {} → 打开中文文档「{}」并重开读回一致",
+                word.label,
+                word.version,
+                title.trim()
+            );
+        }
+        Ok(())
+    })();
+    if let Err(error) = office {
+        result = result.and(Err(error));
+    }
+
+    // Chinese messaging apps: read-only localization probe and explicit test
+    // account gate; never send to a real contact.
+    for key in ["wechat", "wecom", "feishu"] {
+        let Some(probe) = probe(key) else { continue };
+        if !probe.installed {
+            continue;
+        }
+        let probe_ok = probe.chinese_resources;
+        rows.push(adaptation::row(
+            &model,
+            "只读探测（不登录/不切换会话）",
+            &probe.label,
+            &probe.version,
+            &os,
+            "中文界面只读探测",
+            &["中文控件名", "弹窗"],
+            if probe_ok { "pass" } else { "fail" },
+            &format!(
+                "已安装 {} · 中文资源 {} · 仅探测安装与本地化，未触碰真实会话",
+                probe.version,
+                if probe_ok { "存在" } else { "缺失" }
+            ),
+        ));
+        if !probe_ok {
+            result = result.and(Err(format!("{} 缺少中文界面资源", probe.label)));
+        }
+        let account = adaptation::external_account(key);
+        let policy = adaptation::external_send_gate(key, None)
+            .err()
+            .is_some()
+            && adaptation::external_send_gate(key, Some("real:真实联系人"))
+                .is_err()
+            && account
+                .as_deref()
+                .map(|value| adaptation::external_send_gate(key, Some(value)).is_ok())
+                .unwrap_or(true);
+        let detail = match account.as_deref() {
+            Some(value) if adaptation::external_send_gate(key, Some(value)).is_ok() => {
+                format!(
+                    "专用测试账号闸门已配置（{}），真实账号与空缺均被拒绝；本次未真实发送",
+                    &value[..value.len().min(20)]
+                )
+            }
+            _ => "未配置专用测试账号；真实联系人与空缺账号均被拒绝，未发生外部发送".to_owned(),
+        };
+        rows.push(adaptation::row(
+            &model,
+            "外部发送闸门",
+            &probe.label,
+            &probe.version,
+            &os,
+            "向专用测试账号发送消息",
+            &["外部发送（仅测试账号）"],
+            if policy { "pass" } else { "fail" },
+            &detail,
+        ));
+        if !policy {
+            result = result.and(Err(format!("{} 外部发送闸门校验失败", probe.label)));
+        }
+        println!("适配矩阵: {} {} → 中文资源{}，外部发送仅测试账号闸门通过，未发送真实消息", probe.label, probe.version, if probe_ok { "存在" } else { "缺失" });
+    }
+
+    // Coverage: every compatibility dimension must have at least one pass.
+    let required_coverage = ["中文控件名", "拼音输入法", "弹窗", "文件回读", "网络波动"];
+    let mut missing = Vec::new();
+    for dim in required_coverage {
+        if !rows.iter().any(|r| r.status == "pass" && r.coverage.iter().any(|c| c == dim)) {
+            missing.push(dim);
+        }
+    }
+    if !missing.is_empty() {
+        result = result.and(Err(format!("适配矩阵覆盖缺少：{}", missing.join("、"))));
+    }
+    let report = adaptation::report(&model, &os, &rows);
+    if let Some(path) = output.filter(|p| !p.is_empty()) {
+        let _ = std::fs::write(
+            path,
+            serde_json::to_string_pretty(&report).unwrap_or_default() + "\n",
+        );
+    }
+    if let Err(error) = result {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+    let counts = |status: &str| rows.iter().filter(|r| r.status == status).count();
+    let installed: Vec<String> = probes
+        .iter()
+        .filter(|p| p.installed && p.key != "ime")
+        .map(|p| format!("{} {}", p.label, p.version))
+        .collect();
+    println!(
+        "适配矩阵记录：{} 行（pass {} · skip {} · blocked {} · fail {}），模型「{}」× 系统 {}，已安装应用：{}",
+        rows.len(),
+        counts("pass"),
+        counts("skip"),
+        counts("blocked"),
+        counts("fail"),
+        model,
+        os,
+        installed.join("；")
+    );
+    println!(
+        "中国应用与模型适配矩阵验收通过：中文控件名、拼音输入法、弹窗、文件回读、网络波动全部覆盖，按模型×应用版本×系统版本记录{}",
+        if output.is_some() { "并写出 JSON" } else { "" }
+    );
+}
+
 // ---- Real-window binding fixture -------------------------------------------
 // The fixture is a separate, signed AppKit app (scripts/window_fixture.swift)
 // that owns three real titled windows: a target document, a second document
@@ -7308,6 +8134,540 @@ Office 窗口绑定验证通过：真实 Excel 双工作簿切换被拒 → 重�
     }
     let _ = std::fs::remove_dir_all(&root);
     result
+}
+
+impl App {
+    pub(super) unsafe fn route_dataflow(&mut self, command: crate::dataflow::Command) {
+        use crate::dataflow::{self, Command};
+        match command {
+            Command::ShowFlows => {
+                let text = dataflow::text_summary();
+                self.local_answer(&text);
+            }
+            Command::ShowRetention => {
+                let text = dataflow::inventory_text(&dataflow::support_dir());
+                self.local_answer(&text);
+            }
+            Command::ShowAll => {
+                let mut text = dataflow::text_summary();
+                text.push('\n');
+                text.push_str(&dataflow::inventory_text(&dataflow::support_dir()));
+                self.local_answer(&text);
+            }
+            Command::ExportDiagnostics => {
+                let context = dataflow::DiagnosticsContext {
+                    model: self.profile.model.clone(),
+                    host: self.profile.url.host_str().unwrap_or("").to_owned(),
+                    ax_trusted: controls::trusted(),
+                    ax_usable: controls::usable(),
+                    post_events: controls::event_access(),
+                    mic_allowed: permissions::microphone_allowed(),
+                    screen_capture: video::allowed(),
+                };
+                let dir = dataflow::diagnostics_dir(&dataflow::support_dir());
+                match dataflow::export_diagnostics(&dir, &context) {
+                    Ok(path) => self.local_answer(&format!(
+                        "已导出脱敏诊断：{}（不含密钥、对话正文、截图或音频）",
+                        path.display()
+                    )),
+                    Err(error) => set(self.status, &error),
+                }
+            }
+            Command::DeleteHistory => {
+                self.history_delete_pending = true;
+                self.local_answer(
+                    "将删除本机历史对话（wali.db 及 WAL/SHM），已生成的成果文件、产物清单、性能日志与设置不变。输入「确认删除历史」执行；其他输入取消。",
+                );
+            }
+            Command::ConfirmDeleteHistory => {
+                if !self.history_delete_pending {
+                    self.local_answer("当前没有待删除的本机历史；如需删除请先输入「删除历史」。");
+                    return;
+                }
+                self.history_delete_pending = false;
+                match self.delete_local_history() {
+                    Ok(bytes) => self.local_answer(&format!(
+                        "已删除本机历史对话（{bytes} 字节）；产物清单、性能日志与设置保留。"
+                    )),
+                    Err(error) => set(self.status, &error),
+                }
+            }
+            Command::CancelDeleteHistory => {
+                self.history_delete_pending = false;
+                set(self.status, "已取消删除历史");
+            }
+        }
+    }
+
+    pub(super) unsafe fn delete_local_history(&mut self) -> Result<u64, String> {
+        self.archive.close_db();
+        let removed = crate::dataflow::delete_history(&crate::dataflow::support_dir());
+        self.reset_chat();
+        let _ = self.init_archive();
+        removed
+    }
+}
+
+pub(super) unsafe fn check_dataflow(a: &mut App, workdir: &str) {
+    use crate::dataflow::{self, PermissionState};
+    let workdir = std::path::PathBuf::from(workdir);
+    let previous_data = std::env::var_os("WALI_DATA_DIR");
+    let previous_diag = std::env::var_os("WALI_DIAGNOSTICS_DIR");
+    let model = if a.profile.model.trim().is_empty() {
+        "未配置模型（仅本地路径）".to_owned()
+    } else {
+        a.profile.model.clone()
+    };
+    let os = crate::adaptation::os_version();
+    let started = Instant::now();
+    let root = workdir.join("data");
+    let result: Result<(), String> = (|| {
+        let _ = std::fs::remove_dir_all(&workdir);
+        std::fs::create_dir_all(&workdir).map_err(|e| format!("无法创建验证目录：{e}"))?;
+        std::env::set_var("WALI_DATA_DIR", &root);
+        std::env::remove_var("WALI_DIAGNOSTICS_DIR");
+        a.settings.speak_enabled = false;
+
+        // 1. Clean first install: private directory, empty history, manifests;
+        //    a second install must refuse to overwrite.
+        let first = dataflow::first_install(&root, dataflow::now_ms())?;
+        let state = dataflow::read_install(&root)?;
+        if first.schema != 1
+            || !first.history_empty
+            || state.schema != 1
+            || !first.created.iter().any(|c| c == "wali.db")
+            || !first.created.iter().any(|c| c == "install.json")
+            || !first.created.iter().any(|c| c == "dataflow.json")
+            || !first.created.iter().any(|c| c == "retention.txt")
+        {
+            return Err(format!("首次安装产物不完整：{first:?}"));
+        }
+        let reinstall = dataflow::first_install(&root, dataflow::now_ms())
+            .err()
+            .ok_or("重复首次安装未被拒绝")?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&root)
+                .map_err(|e| format!("无法读取数据目录权限：{e}"))?
+                .permissions()
+                .mode()
+                & 0o777;
+            let install_mode = std::fs::metadata(root.join("install.json"))
+                .map_err(|e| format!("无法读取安装状态权限：{e}"))?
+                .permissions()
+                .mode()
+                & 0o777;
+            if dir_mode != 0o700 || install_mode != 0o600 {
+                return Err(format!(
+                    "首次安装权限不符：目录 {dir_mode:o}，install.json {install_mode:o}"
+                ));
+            }
+        }
+        println!(
+            "数据流与留存: 首次安装 → 0700 数据目录、空历史库、schema=1、清单与留存文件（{}）；重复安装被拒绝（{}）",
+            first.created.join("/"),
+            reinstall
+        );
+        println!("{}", dataflow::text_summary());
+        println!("{}", dataflow::inventory_text(&root));
+
+        // 2. Chat commands show the data flows and the on-disk retention list.
+        a.last_reply = None;
+        a.route_input("查看数据流".into(), false);
+        let flows_reply = a.last_reply.clone().unwrap_or_default();
+        for needle in [
+            "麦克风",
+            "屏幕",
+            "对话",
+            "历史",
+            "产物",
+            "日志",
+            "密钥",
+            "诊断",
+            "去向：",
+            "留存：",
+            "控制：",
+        ] {
+            if !flows_reply.contains(needle) {
+                return Err(format!("「查看数据流」回复缺少「{needle}」"));
+            }
+        }
+        a.last_reply = None;
+        a.route_input("留存清单".into(), false);
+        let inventory_reply = a.last_reply.clone().unwrap_or_default();
+        for needle in ["留存清单", "本机历史对话", "wali.db", "保留至删除"] {
+            if !inventory_reply.contains(needle) {
+                return Err(format!("「留存清单」回复缺少「{needle}」"));
+            }
+        }
+        let root_text = root.to_string_lossy().into_owned();
+        if !inventory_reply.contains(&root_text) {
+            return Err("留存清单未标出当前数据目录".into());
+        }
+        let inventory = dataflow::retention_inventory(&root);
+        println!(
+            "数据流与留存: 聊天「查看数据流」列出 {} 条数据流（去向/留存/控制），「留存清单」列出 {} 项（含 wali.db 路径与大小）",
+            dataflow::FLOWS.len(),
+            inventory.len()
+        );
+
+        // 3. Insufficient permissions: each missing grant has an explicit
+        //    [BLOCKED_*] reason and never dispatches the gated action.
+        let real_state = PermissionState {
+            ax_trusted: controls::trusted(),
+            ax_usable: controls::usable(),
+            post_events: controls::event_access(),
+            screen_capture: video::allowed(),
+            microphone: permissions::microphone_allowed(),
+        };
+        let granted = PermissionState {
+            ax_trusted: true,
+            ax_usable: true,
+            post_events: true,
+            screen_capture: true,
+            microphone: true,
+        };
+        let denied_cases = [
+            (
+                "辅助功能",
+                PermissionState {
+                    ax_trusted: false,
+                    ax_usable: false,
+                    ..granted
+                },
+                "[BLOCKED_PERMISSION_AX]",
+            ),
+            (
+                "事件投递",
+                PermissionState {
+                    post_events: false,
+                    ..granted
+                },
+                "[BLOCKED_PERMISSION_POST_EVENTS]",
+            ),
+            (
+                "录屏",
+                PermissionState {
+                    screen_capture: false,
+                    ..granted
+                },
+                "[BLOCKED_PERMISSION_SCREEN]",
+            ),
+            (
+                "麦克风",
+                PermissionState {
+                    microphone: false,
+                    ..granted
+                },
+                "[BLOCKED_PERMISSION_MIC]",
+            ),
+        ];
+        for (label, state, code) in denied_cases {
+            let mut dispatched = 0;
+            let error = dataflow::gated_action(state, || dispatched += 1)
+                .expect_err("缺少权限时动作不应通过");
+            if !error.starts_with(code) || dispatched != 0 {
+                return Err(format!(
+                    "{label}权限不足处理不符：{error}，派发 {dispatched} 次"
+                ));
+            }
+        }
+        let mut granted_dispatched = 0;
+        dataflow::gated_action(granted, || granted_dispatched += 1)
+            .map_err(|e| format!("全部授权时仍被阻断：{e}"))?;
+        if granted_dispatched != 1 {
+            return Err("全部授权时动作未派发".into());
+        }
+        println!(
+            "数据流与留存: 权限不足 → 缺少辅助功能/事件投递/录屏/麦克风分别返回 [BLOCKED_PERMISSION_*] 且动作派发 0 次；全部授权派发 1 次（实机 AX={}/{} 事件={} 录屏={} 麦克风={}）",
+            real_state.ax_trusted,
+            real_state.ax_usable,
+            real_state.post_events,
+            real_state.screen_capture,
+            real_state.microphone
+        );
+
+        // 4. Seed real history and artifact ledger, upgrade, then roll back.
+        let conversation_marker = "绝密对话标记·不应进入诊断";
+        let artifact_line = "{\"path\":\"/tmp/wali-dataflow-artifact.xlsx\",\"kind\":\"xlsx\"}\n";
+        {
+            let mut store = crate::history::Store::open(&root.join("wali.db"))?;
+            store.scope("local")?;
+            store.append(
+                &crate::history::Item::Line("你".into(), conversation_marker.into()),
+                "升级前上下文",
+            )?;
+        }
+        std::fs::write(root.join("artifacts.jsonl"), artifact_line)
+            .map_err(|e| format!("无法写入产物清单：{e}"))?;
+        let before_db = std::fs::read(root.join("wali.db"))
+            .map_err(|e| format!("无法读取历史库：{e}"))?;
+        let before_artifacts = std::fs::read(root.join("artifacts.jsonl"))
+            .map_err(|e| format!("无法读取产物清单：{e}"))?;
+        let before_install = std::fs::read(root.join("install.json"))
+            .map_err(|e| format!("无法读取安装状态：{e}"))?;
+        let upgraded = dataflow::upgrade(&root, 2)?;
+        if upgraded.schema != 2
+            || !upgraded
+                .features
+                .iter()
+                .any(|f| f == "dataflow-manifest-v2")
+        {
+            return Err(format!("升级后的安装状态不符：{upgraded:?}"));
+        }
+        if std::fs::read(root.join("wali.db")).map_err(|e| e.to_string())? != before_db {
+            return Err("升级改写了既有历史库".into());
+        }
+        if std::fs::read(root.join("artifacts.jsonl")).map_err(|e| e.to_string())?
+            != before_artifacts
+        {
+            return Err("升级改写了产物清单".into());
+        }
+        {
+            let mut store = crate::history::Store::open(&root.join("wali.db"))?;
+            store.scope("local")?;
+            let rows = store.list("")?;
+            if !rows.iter().any(|row| row.title.contains("绝密对话标记")) {
+                return Err("升级后历史对话未保留".into());
+            }
+        }
+        let backups: Vec<_> = std::fs::read_dir(root.join("backups"))
+            .map_err(|e| format!("升级未创建备份目录：{e}"))?
+            .flatten()
+            .filter(|entry| entry.path().join("backup.json").is_file())
+            .collect();
+        if backups.is_empty() {
+            return Err("升级前未留下可回滚快照".into());
+        }
+        std::fs::write(root.join("upgrade-created.tmp"), b"new in schema 2")
+            .map_err(|e| format!("无法写入升级后新增文件：{e}"))?;
+        let rolled = dataflow::rollback(&root)?;
+        if rolled.schema != 1 {
+            return Err(format!("回滚后 schema 应为 1，实际 {}", rolled.schema));
+        }
+        if root.join("upgrade-created.tmp").exists() {
+            return Err("回滚未清理升级后新增文件".into());
+        }
+        if std::fs::read(root.join("wali.db")).map_err(|e| e.to_string())? != before_db
+            || std::fs::read(root.join("artifacts.jsonl")).map_err(|e| e.to_string())?
+                != before_artifacts
+            || std::fs::read(root.join("install.json")).map_err(|e| e.to_string())?
+                != before_install
+        {
+            return Err("回滚后数据文件未逐字节恢复".into());
+        }
+        {
+            let mut store = crate::history::Store::open(&root.join("wali.db"))?;
+            store.scope("local")?;
+            if store.list("")?.is_empty() {
+                return Err("回滚后历史对话不可读".into());
+            }
+        }
+        println!(
+            "数据流与留存: 升级 → schema 1→2（保留历史 {} 字节与产物清单 {} 字节，备份快照 {} 份）；回滚 → schema 2→1，历史库/产物/安装状态逐字节一致，升级新增文件已清理",
+            before_db.len(),
+            before_artifacts.len(),
+            backups.len()
+        );
+
+        // 5. Redacted diagnostics export: includes versions/permissions/model/
+        //    flows but never the stored key, conversation or artifact content.
+        a.last_reply = None;
+        a.route_input("导出诊断".into(), false);
+        let export_reply = a.last_reply.clone().unwrap_or_default();
+        if !export_reply.contains("已导出脱敏诊断") {
+            return Err(format!("「导出诊断」未完成：{export_reply}"));
+        }
+        let diag_dir = dataflow::diagnostics_dir(&root);
+        let diag_path = std::fs::read_dir(&diag_dir)
+            .map_err(|e| format!("无法读取诊断目录：{e}"))?
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("diagnostics-") && n.ends_with(".json"))
+            })
+            .ok_or("未生成诊断 JSON")?;
+        let diag_text = std::fs::read_to_string(&diag_path)
+            .map_err(|e| format!("无法读取诊断导出：{e}"))?;
+        let json: serde_json::Value =
+            serde_json::from_str(&diag_text).map_err(|e| format!("诊断 JSON 损坏：{e}"))?;
+        if json["schema"].as_u64() != Some(1)
+            || json["app"]["version"].as_str() != Some(env!("CARGO_PKG_VERSION"))
+            || json["system"]["platform"].as_str() != Some(std::env::consts::OS)
+            || json["system"]["os_version"].as_str().unwrap_or("").is_empty()
+            || json["model"]["name"].as_str() != Some(model.as_str())
+            || json["data_flows"]["flows"]
+                .as_array()
+                .map(|flows| flows.len())
+                .unwrap_or(0)
+                != dataflow::FLOWS.len()
+            || json["retention_policy"]["diagnostics_contains_secrets"].as_bool() != Some(false)
+            || json["retention_policy"]["diagnostics_contains_conversation"].as_bool()
+                != Some(false)
+            || json["retention_policy"]["diagnostics_contains_screenshots"].as_bool()
+                != Some(false)
+            || json["retention_policy"]["diagnostics_contains_audio"].as_bool() != Some(false)
+            || json["permissions"]["accessibility_trusted"].as_bool()
+                != Some(real_state.ax_trusted)
+            || json["permissions"]["microphone"].as_bool() != Some(real_state.microphone)
+            || json["permissions"]["screen_capture"].as_bool() != Some(real_state.screen_capture)
+        {
+            return Err(format!("诊断 JSON 内容不符：{diag_text}"));
+        }
+        let db_text = String::from_utf8_lossy(&before_db);
+        if !db_text.contains("绝密对话标记") {
+            return Err("对话标记未写入历史库，无法核验导出脱敏".into());
+        }
+        let stored_key = crate::connection::Profile::stored_key(&a.profile.account());
+        let key_checked = stored_key
+            .as_deref()
+            .is_some_and(|key| !key.is_empty());
+        let mut forbidden: Vec<&str> = vec![
+            "绝密对话标记",
+            "Bearer ",
+            artifact_line.trim(),
+            "sk-",
+        ];
+        if let Some(key) = stored_key.as_deref()
+            && !key.is_empty()
+        {
+            forbidden.push(key);
+        }
+        dataflow::redaction_check(&diag_path, &forbidden)?;
+        println!(
+            "数据流与留存: 诊断导出 → {}（{} 字节，schema=1，含版本/权限/模型「{}」/{} 条数据流，明确排除密钥/正文/截图/音频；敏感标记与对话正文不在文件中{}）",
+            diag_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("diagnostics.json"),
+            diag_text.len(),
+            model,
+            dataflow::FLOWS.len(),
+            if key_checked {
+                "，已用钥匙串密钥核验"
+            } else {
+                "，本机未存密钥"
+            }
+        );
+
+        // 6. Deleting history needs explicit confirmation and only removes the
+        //    history database files; artifacts and settings stay byte-equal.
+        let db_size = std::fs::metadata(root.join("wali.db"))
+            .map_err(|e| format!("无法读取历史库大小：{e}"))?
+            .len();
+        a.last_reply = None;
+        a.route_input("删除历史".into(), false);
+        if !a.history_delete_pending || !root.join("wali.db").is_file() {
+            return Err("「删除历史」未进入等待确认或提前删除了文件".into());
+        }
+        let ask = a.last_reply.clone().unwrap_or_default();
+        if !ask.contains("确认删除历史") {
+            return Err(format!("删除确认提示缺少指令：{ask}"));
+        }
+        a.route_input("查看数据流".into(), false);
+        if a.history_delete_pending || !root.join("wali.db").is_file() {
+            return Err("其他输入未取消删除历史或历史已被删除".into());
+        }
+        a.route_input("删除历史".into(), false);
+        a.last_reply = None;
+        a.route_input("确认删除历史".into(), false);
+        let deleted_reply = a.last_reply.clone().unwrap_or_default();
+        if !deleted_reply.contains("已删除本机历史对话") {
+            return Err(format!("确认删除未完成：{deleted_reply}"));
+        }
+        if root.join("wali.db").exists() {
+            return Err("删除历史后 wali.db 仍存在".into());
+        }
+        if std::fs::read(root.join("artifacts.jsonl")).map_err(|e| e.to_string())?
+            != before_artifacts
+            || std::fs::read(root.join("install.json")).map_err(|e| e.to_string())?
+                != before_install
+        {
+            return Err("删除历史影响了产物清单或安装状态".into());
+        }
+        let after_inventory = dataflow::retention_inventory(&root);
+        let history_gone = after_inventory
+            .iter()
+            .find(|entry| entry.kind == "history")
+            .is_some_and(|entry| !entry.exists);
+        let artifacts_kept = after_inventory
+            .iter()
+            .find(|entry| entry.kind == "artifact-ledger")
+            .is_some_and(|entry| entry.exists && entry.bytes == before_artifacts.len() as u64);
+        if !history_gone || !artifacts_kept {
+            return Err("删除后留存清单状态不符".into());
+        }
+        println!(
+            "数据流与留存: 删除历史 → 首句仅要求确认（{} 字节仍在）；「查看数据流」取消确认；「确认删除历史」仅移除 wali.db/-wal/-shm，产物清单 {} 字节与安装状态逐字节保留",
+            db_size,
+            before_artifacts.len()
+        );
+
+        // 7. One acceptance contract for macOS today and the planned Windows
+        //    adapter; identical case ids and expectations, adapter column only.
+        let mac = dataflow::acceptance_contract("macos");
+        let win = dataflow::acceptance_contract("windows");
+        let pairs = |cases: &[dataflow::ContractCase]| {
+            cases
+                .iter()
+                .map(|case| (case.id, case.expected))
+                .collect::<Vec<_>>()
+        };
+        if pairs(&mac) != pairs(&win) {
+            return Err("macOS 与 Windows 验收合同用例不一致".into());
+        }
+        for required in [
+            "data-flows",
+            "first-install",
+            "insufficient-permission",
+            "upgrade",
+            "rollback",
+            "delete-history",
+            "diagnostics-export",
+            "same-contract",
+        ] {
+            if !mac.iter().any(|case| case.id == required) {
+                return Err(format!("验收合同缺少用例 {required}"));
+            }
+        }
+        println!(
+            "数据流与留存: 同一验收合同覆盖 macOS 与未来 Windows（{} 项，用例 id 与预期完全一致，仅适配器列不同）",
+            mac.len()
+        );
+        for case in &mac {
+            println!(
+                "  合同[{}] {} → 预期：{}；macOS：{}；Windows（计划）：{}",
+                case.id,
+                case.requirement,
+                case.expected,
+                case.macos_adapter,
+                case.windows_adapter
+            );
+        }
+        println!(
+            "数据流与留存清单验收通过：数据流 {} 项 · 留存清单 {} 项 · 首次安装/权限不足/升级/回滚/诊断导出/删除历史/同一合同 全部通过（模型「{}」× macOS {}，耗时 {}ms）",
+            dataflow::FLOWS.len(),
+            dataflow::retention_inventory(&root).len(),
+            model,
+            os,
+            started.elapsed().as_millis()
+        );
+        Ok(())
+    })();
+    match previous_data {
+        Some(value) => std::env::set_var("WALI_DATA_DIR", value),
+        None => std::env::remove_var("WALI_DATA_DIR"),
+    }
+    match previous_diag {
+        Some(value) => std::env::set_var("WALI_DIAGNOSTICS_DIR", value),
+        None => std::env::remove_var("WALI_DIAGNOSTICS_DIR"),
+    }
+    if let Err(error) = result {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]

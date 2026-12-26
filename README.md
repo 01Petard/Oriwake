@@ -32,7 +32,7 @@ macOS 15+ · Apple Silicon · Rust 2024 · Bundle ID `cn.xiaofuge.ai`
 
 本机网页读取和连续滚动回归可使用 `python3 scripts/check-screen-read.py`，它会打开仅包含合成编号行的本地测试页面，同时核对网页滚动事件和 WaLi 的 OCR 结果，并输出阶段耗时。
 
-统一验收入口 `python3 scripts/acceptance.py` 用一条命令跑完十七条固定场景（计算器读回、Chrome 读屏与滚动、Chrome 焦点变化重定位、浏览器内容写入 Excel、窗口绑定（切换文档 / 同名窗口 / 恢复）、真实 Excel 双工作簿窗口绑定、PowerPoint 定向启动、已有 Excel 美化并保留公式、生成 PPT 重开核验、生成 Word 文档并重开核验、通用视觉标准控件 / 自绘画布 / 动态目标重定位、浏览器多来源核验与冲突整理、实时语音连续会话与连续视觉、中文交互控制（只指引不点击 / 清除标注 / 接续执行 / 打断朗读 / 停止任务 / 重新开始 / 独立控制）、已有 Excel 单元格 / 公式 / 数字格式编辑），输出一份 `acceptance-report.json`：环境、模型往返、桌面工具调用、产物读回、证据与失败原因。任务型场景的终态取自应用自身写出的 `WALI_ACCEPTANCE_LOG`，不由脚本推断。支持 `--only <id>` 与 `--repeat N` 做同版本重复测量。窗口绑定场景首次运行会用 `swiftc` 编译 `scripts/window_fixture.swift`（一个小型 AppKit 夹具：目标窗口、另一份文档窗口与可选同名窗口，统计实际收到的按键），需要 Xcode 命令行工具；真实 Excel 场景使用本机 Microsoft Excel 打开两份夹具工作簿。验收经 LaunchServices 启动被测应用（与用户双击相同的应用身份），参数与日志路径由一次性请求文件传入（`src/native/launch_request.rs`，仅接受当前用户、0600 权限的普通文件，读完即删）；直接以子进程启动会把辅助功能授权记到调用它的终端上，因此不走那条路。应用自身看到的授权状态可用 `--check-permissions` 查看。
+统一验收入口 `python3 scripts/acceptance.py` 用一条命令跑完十九条固定场景（计算器读回、Chrome 读屏与滚动、Chrome 焦点变化重定位、浏览器内容写入 Excel、窗口绑定（切换文档 / 同名窗口 / 恢复）、真实 Excel 双工作簿窗口绑定、PowerPoint 定向启动、已有 Excel 美化并保留公式、生成 PPT 重开核验、生成 Word 文档并重开核验、通用视觉标准控件 / 自绘画布 / 动态目标重定位、浏览器多来源核验与冲突整理、实时语音连续会话与连续视觉、中文交互控制（只指引不点击 / 清除标注 / 接续执行 / 打断朗读 / 停止任务 / 重新开始 / 独立控制）、中国应用与模型适配矩阵（中文控件名 / 拼音输入法 / 弹窗 / 文件回读 / 网络波动）、数据流与留存清单及安装生命周期（首次安装 / 权限不足 / 升级 / 回滚 / 删除历史 / 诊断导出 / 同一验收合同）、已有 Excel 单元格 / 公式 / 数字格式编辑），输出一份 `acceptance-report.json`：环境、模型往返、桌面工具调用、产物读回、证据与失败原因。任务型场景的终态取自应用自身写出的 `WALI_ACCEPTANCE_LOG`，不由脚本推断。支持 `--only <id>` 与 `--repeat N` 做同版本重复测量。窗口绑定场景首次运行会用 `swiftc` 编译 `scripts/window_fixture.swift`（一个小型 AppKit 夹具：目标窗口、另一份文档窗口与可选同名窗口，统计实际收到的按键），需要 Xcode 命令行工具；真实 Excel 场景使用本机 Microsoft Excel 打开两份夹具工作簿。验收经 LaunchServices 启动被测应用（与用户双击相同的应用身份），参数与日志路径由一次性请求文件传入（`src/native/launch_request.rs`，仅接受当前用户、0600 权限的普通文件，读完即删）；直接以子进程启动会把辅助功能授权记到调用它的终端上，因此不走那条路。应用自身看到的授权状态可用 `--check-permissions` 查看。
 
 每个桌面任务收尾时给出唯一终态：完成、部分完成、等待处理、待核验、已接管、未完成，定义在 `src/outcome.rs`。执行卡片、本地归档和验收报告读取同一个枚举，不再各自匹配中文标签。等待处理来自写保护需要用户处理字段或确认；已接管来自用户暂停或手动让出控制时的中断，同时进入下面的续作路径。
 
@@ -108,6 +108,29 @@ PowerPoint 生成后会从磁盘重开核验页数、标题与正文；验证：
 - 打断朗读：「别读了 / 停止朗读」只取消当前回复播报与播放，桌面任务、队列与工作代次保持不变。
 - 停止任务：「停止任务 / 取消任务」取消当前任务并清空队列，「重新开始」重置模式、最近目标、标注与队列并推进工作代次。
 - 三项独立控制：操作速度（慢 320ms / 正常 40ms / 快 0ms，作用于每个写入类桌面动作前，只读观察不减速）、模型速度（慢每段流式片段延迟 90ms / 正常与快立即显示）、屏幕标注（关闭时不显示 overlay，只返回定位提示）。三者互不影响；实机检查实测慢/快操作差值与 3 段流式片段延迟差。
+
+
+
+## 中国应用与模型适配矩阵
+
+`src/adaptation.rs` 登记每个待适配应用（WPS、Microsoft 365 Excel/Word、Chrome、Safari、微信、企业微信、飞书与 macOS 系统拼音输入法）的来源路径、Bundle ID 与高频中文任务。运行时探测实际安装、版本（Info.plist 自身或仅本地化版本）和是否包含 `zh-Hans/zh_CN/zh-Hant/zh_TW` 中文资源；结果按 `模型 × 应用版本 × 系统版本` 写入每一行矩阵记录（模型取当前配置、系统版本取 `sw_vers`），并可在 0 行之外单独记录中文界面只读探测与外部发送闸门。
+
+- 中文控件名、拼音输入法与弹窗：`scripts/ime_fixture.swift` 提供真实 AppKit 窗口夹具（`NSTextField` 与中文按钮），通过系统拼音输入源 `com.apple.inputmethod.SCIM.ITABC` 键入 `zhongwen` 并选词，核对文本框读回中文；再用本地 OCR + CGEvent 点击「显示弹窗」和弹窗里的「确定」，核对夹具计数。测试结束恢复原输入源。
+- 文件回读：在临时目录生成含中文内容的工作簿 `中文兼容核验.xlsx`，用真实 Microsoft Excel 打开并核对窗口标题与磁盘读回；Word 文档同样由 `create_word_document` 生成后重开、读回并核对中文标题与正文。WPS 未安装时记录为 `skip`，不伪造通过。
+- 网络波动：本地 HTTP 页面在首次请求延迟 220ms 后返回中文页面，分别由 Chrome 与 Safari 打开，核对窗口标题读回和 OCR 正文包含中文核验文字。
+- 外部发送闸门：微信、企业微信、飞书默认只做只读中文资源探测；向真实联系人或群发送消息前必须设置 `WALI_TEST_ACCOUNT_<APP>` 且值以 `test:` 开头，否则返回 `[BLOCKED_TEST_ACCOUNT]` 并保持 `blocked`，不会为了适配验证向真实账号发消息。
+- 实机验证：`--check-chinese-adaptation <中文输入夹具> [输出 JSON]`，验收场景 `chinese-adaptation`。矩阵 JSON 含 `model`、`os` 与逐行 `app_version`、`task`、`coverage`、`status`、`evidence`。
+
+## 数据流、留存清单与安装生命周期
+
+`src/dataflow.rs` 把本机数据去向集中为可查看的 8 条数据流（麦克风、屏幕画面与 OCR、对话与工具上下文、本机历史、产物清单、日志、密钥与偏好、诊断导出），每条写明数据内容、去向、是否离开本机、留存期限与用户控制方式。对话里输入「查看数据流」或命令行 `--show-data-flows` 查看清单；输入「留存清单」列出 `~/Library/Application Support/WaLi-Skydive` 下历史库、产物清单、性能日志、数据流清单、安装状态与诊断目录是否存在及字节数。`WALI_DATA_DIR` 可把本机数据目录指向隔离位置（验收使用），`WALI_DIAGNOSTICS_DIR` 可改变诊断导出目录。
+
+- 首次安装：`first_install` 创建 `0700` 数据目录、`0600` 的空历史库 `wali.db`、`install.json`（schema=1 与特性列表）、`dataflow.json` 与留存清单 `retention.txt`；对已有安装重复执行会被拒绝，不覆盖用户数据。
+- 权限不足：`permission_gate` / `gated_action` 对缺少辅助功能、事件投递、录屏或麦克风授权分别返回 `[BLOCKED_PERMISSION_AX]`、`[BLOCKED_PERMISSION_POST_EVENTS]`、`[BLOCKED_PERMISSION_SCREEN]`、`[BLOCKED_PERMISSION_MIC]`，并保证被阻断的动作一次也不派发、不伪造成功。
+- 升级与回滚：`upgrade` 先把当前安装状态、历史库（含 WAL/SHM）、产物清单、日志与清单复制到 `backups/backup-<from>-to-<to>-<时间>/` 并写 `backup.json`，再提升 schema 与特性并验证历史库仍可打开；迁移失败自动恢复快照。`rollback` 用最新快照逐字节恢复数据文件并清理升级后新增的顶层文件，schema 回到旧版本。
+- 删除历史：输入「删除历史」只进入等待确认，不立即删除；任何其他输入会取消确认。输入「确认删除历史」后只删除 `wali.db` 及 `-wal`/`-shm` 并重新初始化空历史库，产物清单、性能日志、安装状态与设置逐字节保留。
+- 诊断导出：输入「导出诊断」生成本机 `diagnostics-<时间戳>.json`，包含应用版本、系统版本、权限状态布尔值、模型名称与主机、数据流清单及留存策略；按构造不包含 API 密钥、对话正文、截图、音频或文件内容，验收会用历史库中的对话标记、钥匙串已存密钥与敏感前缀做脱敏核对。
+- 同一验收合同：`acceptance_contract("macos"|"windows")` 返回完全相同的 8 个用例 id 与预期结果（data-flows、first-install、insufficient-permission、upgrade、rollback、delete-history、diagnostics-export、same-contract），仅 macOS 适配器与未来 Windows 适配器列不同；Windows 适配器当前明确标为计划项。实机验证：`--check-dataflow <隔离工作目录>`，验收场景 `dataflow`。
 
 
 ## 悬浮岛
