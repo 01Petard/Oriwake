@@ -968,6 +968,18 @@ pub(super) unsafe fn check_reading() {
         gaps_ms
     );
 }
+// Voice barge-in only applies when echo-processed listening is live during
+// playback, the microphone is on, and the chat is not waiting for a wake word
+// (a running desktop task requires the invocation or an explicit stop).
+fn barge_in_ready(
+    live: bool,
+    mic_on: bool,
+    playing: bool,
+    requires_invocation: bool,
+    gate_speaking: bool,
+) -> bool {
+    live && mic_on && playing && !requires_invocation && gate_speaking
+}
 impl App {
     pub(super) unsafe fn input_tick(&mut self) {
         let Some(v) = &mut self.voice else { return };
@@ -1237,27 +1249,38 @@ impl App {
             voice.onset.store(false, Ordering::Release);
         }
         self.reader.poll();
+        let live = self.voice.as_ref().is_some_and(|l| l.processed);
+        let requires_invocation = self.job.is_some()
+            || self.suspended.is_some()
+            || self.attention.awaiting_invocation();
+        let playing = self.resume_voice.is_some() || self.playback.has_pending();
+        let gate_speaking = self
+            .voice
+            .as_ref()
+            .is_some_and(|l| l.gate.as_ref().is_some_and(|g| g.speaking()));
+        // Checked on every tick while audio is playing, not only while new
+        // sentences are being prefetched: once every sentence has been handed
+        // to the synthesizer this is the only point that hears a barge-in.
+        if barge_in_ready(
+            live,
+            self.mic_on,
+            playing,
+            requires_invocation,
+            gate_speaking,
+        ) {
+            // The user started speaking during playback. Stop the current
+            // reply at once and keep listening so the new speech becomes the
+            // next input; no shortcut is needed.
+            self.interrupt_playback();
+            set(self.status, "已听到插话 · 停止朗读");
+            return;
+        }
         // Hand queued sentences to the synthesizer ahead of playback so the
         // next sentence renders while the current one is still being spoken.
         while self.reader.wants_more() {
             let Some(part) = self.playback.next() else {
                 break;
             };
-            let live = self.voice.as_ref().is_some_and(|l| l.processed);
-            let requires_invocation = self.job.is_some()
-                || self.suspended.is_some()
-                || self.attention.awaiting_invocation();
-            let interjected = !requires_invocation
-                && self
-                    .voice
-                    .as_ref()
-                    .is_some_and(|l| l.gate.as_ref().is_some_and(|g| g.speaking()));
-            if live && interjected {
-                // Open chat allows speech detection to interrupt playback.
-                self.interrupt_playback();
-                set(self.status, "已听到插话 · 停止朗读");
-                return;
-            }
             if self.mic_on && !live && self.voice.is_some() {
                 if self.utterance.is_some() {
                     // Never drop the microphone mid-utterance to read aloud:
@@ -1281,9 +1304,9 @@ impl App {
                     if live && requires_invocation {
                         "边听边读 · 请以「瓦力」开头，或按 Cmd+D 打断"
                     } else if live {
-                        "边听边读 · 可直接插话或按 Cmd+D 打断"
+                        "边听边读 · 可直接插话或输入新内容打断"
                     } else {
-                        "朗读中 · 语音打断受限，按 Cmd+D"
+                        "朗读中 · 输入新内容或按 Cmd+D 打断"
                     },
                 );
             }
@@ -1574,5 +1597,14 @@ mod tests {
             assert_eq!(choose(&options, &[]), top);
         }
         assert!(apple_error("kAFAssistantErrorDomain", 1101).contains("连接失效"));
+    }
+    #[test]
+    fn barge_in_needs_live_playback_and_open_chat() {
+        assert!(barge_in_ready(true, true, true, false, true));
+        assert!(!barge_in_ready(false, true, true, false, true));
+        assert!(!barge_in_ready(true, false, true, false, true));
+        assert!(!barge_in_ready(true, true, false, false, true));
+        assert!(!barge_in_ready(true, true, true, true, true));
+        assert!(!barge_in_ready(true, true, true, false, false));
     }
 }

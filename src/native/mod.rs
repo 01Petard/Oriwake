@@ -410,6 +410,7 @@ impl App {
         }
     }
     unsafe fn stop(&mut self) {
+        self.interrupt_playback();
         self.pause();
         self.session.clear_queue();
         self.last_label = None;
@@ -471,6 +472,7 @@ impl App {
         if !self.mic_on {
             return self.stop();
         }
+        self.interrupt_playback();
         self.cancel_request();
         self.session.clear_queue();
         self.last_label = None;
@@ -495,6 +497,23 @@ impl App {
         if trimmed.is_empty() {
             return;
         }
+        // New input is a barge-in: any new content typed or spoken during
+        // reading stops the current speech at once before it is handled.
+        // Speed and annotation controls are not conversation and keep reading.
+        let guidance_command = crate::guidance::parse(&trimmed);
+        let control_only = matches!(
+            guidance_command.as_ref(),
+            Some(
+                crate::guidance::Command::ClearAnnotation
+                    | crate::guidance::Command::ActionSpeed(_)
+                    | crate::guidance::Command::ModelSpeed(_)
+                    | crate::guidance::Command::Annotations(_)
+            )
+        );
+        if !control_only && (self.resume_voice.is_some() || self.playback.has_pending()) {
+            self.interrupt_playback();
+            set(self.status, "已打断朗读");
+        }
         let dataflow_command = crate::dataflow::parse_command(&trimmed);
         let confirming_history = self.history_delete_pending
             && matches!(
@@ -504,7 +523,7 @@ impl App {
         if self.history_delete_pending && !confirming_history {
             self.history_delete_pending = false;
         }
-        if let Some(command) = crate::guidance::parse(&trimmed) {
+        if let Some(command) = guidance_command {
             let handle = match command {
                 crate::guidance::Command::Continue => self.suspended.is_some(),
                 _ => true,

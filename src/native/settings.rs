@@ -228,7 +228,7 @@ impl Settings {
             voice,
             d,
             "允许语音打断",
-            "直接插话或说“别读了”，建议佩戴耳机",
+            "朗读中持续监听，直接说新内容或“别读了”即可打断，建议佩戴耳机",
             47.,
             "waveform",
         );
@@ -365,9 +365,11 @@ impl Settings {
                 v == 1
             },
             duplex_enabled: {
-                let stored: Obj = msg_send![defaults(),objectForKey:&*ns("duplex")];
+                // A new key replaces the legacy `duplex` value so the earlier
+                // off state cannot keep voice barge-in disabled after upgrade.
+                let stored: Obj = msg_send![defaults(),objectForKey:&*ns("bargeIn")];
                 stored.is_null() || {
-                    let v: isize = msg_send![defaults(),integerForKey:&*ns("duplex")];
+                    let v: isize = msg_send![defaults(),integerForKey:&*ns("bargeIn")];
                     v == 1
                 }
             },
@@ -655,8 +657,10 @@ impl App {
             19 | 20 => {
                 let read: isize = msg_send![form.read, state];
                 let duplex: isize = msg_send![form.duplex, state];
-                if tag == 19 && read == 0 {
-                    let _: () = msg_send![form.duplex,setState:0isize];
+                if tag == 19 {
+                    // Turning reading on also turns on direct voice barge-in;
+                    // turning reading off disables its listening counterpart.
+                    let _: () = msg_send![form.duplex,setState:(read == 1) as isize];
                 }
                 if tag == 20 && duplex == 1 {
                     let _: () = msg_send![form.read,setState:1isize];
@@ -717,7 +721,7 @@ impl App {
         }
         let mode: isize = msg_send![form.asr, indexOfSelectedItem];
         let _: () = msg_send![d,setInteger:mode,forKey:&*ns("asrMode")];
-        for (name, switch) in [("speak", form.read), ("duplex", form.duplex)] {
+        for (name, switch) in [("speak", form.read), ("bargeIn", form.duplex)] {
             let state: isize = msg_send![switch, state];
             let _: () = msg_send![d,setInteger:state,forKey:&*ns(name)];
         }

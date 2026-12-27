@@ -6725,6 +6725,36 @@ pub(super) unsafe fn check_guidance(a: &mut App, fixture_app: &str) {
         }
         println!("交互控制: 停止任务 → 任务与队列清空，工作代次 {} → {}", before_stop, before_stop + 1);
 
+        // 8b. Any new typed input interrupts reading immediately, including a
+        //     plain acknowledgement or a local command that never opens a
+        //     model request.
+        for (input, expect) in [("好的", "好的。"), ("查看数据流", "数据流与留存清单")] {
+            a.feed_reply("正在朗读的旧回复内容。", true);
+            a.resume_voice = Some(Instant::now());
+            if !a.playback.has_pending() || a.duplex.active_reply().is_none() {
+                return Err("朗读模拟未建立活动回复".into());
+            }
+            a.last_reply = None;
+            a.route_input(input.into(), false);
+            let reply = a.last_reply.clone().unwrap_or_default();
+            if a.resume_voice.is_some()
+                || a.playback.has_pending()
+                || a.duplex.active_reply().is_some()
+                || !reply.contains(expect)
+                || text(a.status) != "已回答 · 可以继续追问"
+            {
+                return Err(format!(
+                    "朗读中输入「{input}」应直接打断并处理：reading={} playback={} active={} status={} reply={}",
+                    a.resume_voice.is_some(),
+                    a.playback.has_pending(),
+                    a.duplex.active_reply().is_some(),
+                    text(a.status),
+                    reply
+                ));
+            }
+        }
+        println!("交互控制: 朗读中输入新内容 → 立即打断并处理新输入（普通回复与本地数据流指令）");
+
         // 9. Restart resets targeting and mode; no extra click occurs.
         a.route_input("指给我看 画布目标".into(), false);
         a.route_input("替我操作，画布目标".into(), false);
@@ -6764,7 +6794,7 @@ pub(super) unsafe fn check_guidance(a: &mut App, fixture_app: &str) {
         );
 
         println!(
-            "交互控制与引导验证通过：只指引 0 点击、清除标注隐藏、接续执行命中 3 次、打断朗读保留任务、停止任务清空队列、重新开始重置；操作速度/模型速度/屏幕标注独立受控"
+            "交互控制与引导验证通过：只指引 0 点击、清除标注隐藏、接续执行命中 3 次、打断朗读保留任务、朗读中输入新内容即刻打断、停止任务清空队列、重新开始重置；操作速度/模型速度/屏幕标注独立受控"
         );
         Ok(())
     })();
