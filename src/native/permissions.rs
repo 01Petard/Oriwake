@@ -21,6 +21,13 @@ pub(super) enum Pending {
 // allowed to create a job or spend a model turn. Pure reasoning and background
 // research need no local permission.
 pub(super) fn agent_permissions(goal: &str) -> (bool, bool) {
+    // A model-first question can contain desktop verbs. Wait for an actual
+    // desktop tool call before requiring access; tools recheck permissions.
+    if goal.trim().ends_with(['?', '？'])
+        && matches!(crate::intent::classify(goal), crate::intent::Act::Chat(_))
+    {
+        return (false, false);
+    }
     let lower = goal.to_ascii_lowercase();
     if crate::calculator::requested(goal).is_some()
         || lower.contains("继续算")
@@ -575,6 +582,7 @@ mod tests {
             (true, true)
         );
         assert_eq!(agent_permissions("点击搜索框并输入 小白"), (true, true));
+        assert_eq!(agent_permissions("怎么打开浏览器？"), (false, false));
         assert_eq!(
             agent_permissions("后台搜索小傅哥编程资料并整理保存到桌面 md"),
             (false, false)

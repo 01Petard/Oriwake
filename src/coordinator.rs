@@ -20,6 +20,7 @@ macro_rules! identity {
                 (value != 0 && value != u64::MAX).then_some(Self(value))
             }
 
+            #[allow(dead_code)]
             pub fn get(self) -> u64 {
                 self.0
             }
@@ -44,6 +45,12 @@ impl SessionId {
 }
 
 impl TaskId {
+    pub(crate) fn reserve_after(value: u64) -> Result<(), String> {
+        let next = value.checked_add(1).filter(|next| *next < u64::MAX)
+            .ok_or("历史任务编号超出可恢复范围")?;
+        NEXT_TASK_ID.fetch_max(next, Ordering::Relaxed);
+        Ok(())
+    }
     pub fn next() -> Self {
         Self::new().expect("task identity space exhausted")
     }
@@ -189,13 +196,6 @@ impl ActionLease {
         }
     }
 
-    pub fn owned(self) -> Option<ActionTicket> {
-        match self {
-            Self::Owned(ticket) => Some(ticket),
-            Self::Borrowed(_) => None,
-        }
-    }
-
     pub fn is_owned(self) -> bool {
         matches!(self, Self::Owned(_))
     }
@@ -249,10 +249,6 @@ pub enum ActionOutcome {
 }
 
 impl ActionOutcome {
-    pub fn is_unknown(self) -> bool {
-        self == Self::Unknown
-    }
-
     pub fn is_terminal(self) -> bool {
         self != Self::Unsubmitted
     }
@@ -414,10 +410,6 @@ impl Default for CommitGate {
 }
 
 impl CommitGate {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn identified(session: SessionId, task: TaskId, intent: IntentId) -> Self {
         Self {
             state: Arc::new(Mutex::new(GateState::identified(session, task, intent))),
@@ -444,17 +436,6 @@ impl CommitGate {
         self.lock().revision
     }
 
-    pub fn ticket(&self, snapshot: Option<ObservationSnapshot>) -> ActionTicket {
-        let state = self.lock();
-        ActionTicket::new(
-            state.session,
-            state.task,
-            state.intent,
-            state.generation,
-            snapshot,
-        )
-    }
-
     pub fn record_snapshot(&self, snapshot: ObservationSnapshot) -> Result<(), String> {
         let mut state = self.lock();
         if let Some(error) = state.lifecycle_error() {
@@ -467,6 +448,7 @@ impl CommitGate {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn current_snapshot(&self) -> Option<ObservationSnapshot> {
         self.lock().snapshot
     }
@@ -498,10 +480,7 @@ impl CommitGate {
         self.lock().unknown
     }
 
-    pub fn is_in_flight(&self) -> bool {
-        self.lock().current.is_some()
-    }
-
+    #[cfg(test)]
     pub fn was_dispatched(&self) -> bool {
         let state = self.lock();
         match state.current {
@@ -520,14 +499,6 @@ impl CommitGate {
 
     pub fn current_dispatched(&self) -> bool {
         self.lock().current.is_some_and(|action| action.dispatched)
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.lock().generation
-    }
-
-    pub fn is_finished(&self) -> bool {
-        self.lock().finished
     }
 
     // Correction and completion share one linearization word. Exactly one can
@@ -568,6 +539,7 @@ impl CommitGate {
     // Starting a fresh tool plan retires the previous action's dispatch
     // report. It is only legal after that action has reached a terminal
     // receipt and no uncertain native boundary remains.
+    #[cfg(test)]
     pub fn begin_plan(&self) -> Result<(), String> {
         self.begin_plan_scoped_with(None, || Ok(()))
     }
@@ -596,6 +568,7 @@ impl CommitGate {
     // Read-only plans are allowed after a sticky UNKNOWN write because they
     // do not reserve the action slot or cross a mutation boundary. They still
     // obey stop, correction and task-completion lifecycle boundaries.
+    #[cfg(test)]
     pub fn begin_readonly_plan(&self) -> Result<(), String> {
         self.begin_readonly_plan_scoped_with(None, || Ok(()))
     }
@@ -616,6 +589,7 @@ impl CommitGate {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn try_finish(&self) -> bool {
         self.try_finish_scoped_at(self.revision())
     }
@@ -664,6 +638,7 @@ impl CommitGate {
     // Acquiring an action and advancing the caller's plan cursor must be one
     // linearized event. The callback runs while the gate lock is held and is
     // rolled back by the caller when it fails.
+    #[cfg(test)]
     pub fn acquire_with(
         &self,
         confirm: impl FnOnce() -> Result<(), String>,
@@ -975,14 +950,6 @@ impl CommitGate {
         confirm()
     }
 
-    pub fn confirm_lifecycle_with(
-        &self,
-        confirm: impl FnOnce() -> Result<(), String>,
-    ) -> Result<(), String> {
-        let state = self.lock();
-        state.lifecycle_error().map_or_else(|| confirm(), Err)
-    }
-
     pub fn abort_with(
         &self,
         lease: ActionLease,
@@ -1029,24 +996,24 @@ impl CommitGate {
         self.abort_with(lease, || Ok(()))
     }
 
+    #[cfg(test)]
     pub fn outcome(&self) -> ActionOutcome {
         self.lock()
             .last_receipt
             .map_or(ActionOutcome::Unsubmitted, |receipt| receipt.outcome)
     }
 
+    #[cfg(test)]
     pub fn current_action(&self) -> Option<ActionId> {
         self.lock().current.map(|active| active.ticket.action)
     }
 
-    pub fn last_action(&self) -> Option<ActionId> {
-        self.lock().last_action
-    }
-
+    #[cfg(test)]
     pub fn current_ticket(&self) -> Option<ActionTicket> {
         self.lock().current.map(|active| active.ticket)
     }
 
+    #[cfg(test)]
     pub fn last_receipt(&self) -> Option<ActionReceipt> {
         self.lock().last_receipt
     }

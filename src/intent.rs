@@ -843,6 +843,7 @@ pub fn task_delivery_follow_up(core: &str) -> bool {
 
 // Questions about a completed, already recorded task can be answered from
 // conversation history without opening another desktop tool session.
+#[cfg(test)]
 pub fn retrospective_question(raw: &str) -> bool {
     let spoken = spoken_text(raw);
     let question = is_question(&spoken) || dialogue_follow_up(&spoken);

@@ -36,7 +36,7 @@ pub(crate) fn requested(goal: &str) -> bool {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Deck {
+pub(crate) struct Deck {
     title: String,
     slides: Vec<Slide>,
 }

@@ -100,7 +100,6 @@ pub struct OcrRegion {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VisionSource {
-    Accessibility,
     Ocr,
 }
 
@@ -157,6 +156,7 @@ impl Tracker {
         }
     }
 
+    #[cfg(test)]
     pub fn current(&self) -> Option<&Target> {
         self.current.as_ref()
     }

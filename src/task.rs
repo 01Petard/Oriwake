@@ -1,8 +1,9 @@
 // A plan carries labels and intent only. Native handles never leave the AX worker.
 use crate::coordinator::{
-    ActionId, ActionLease, ActionOutcome, ActionReceipt, ActionTicket, CommitGate, IntentId,
-    SessionId, TaskId,
+    ActionLease, ActionOutcome, CommitGate, IntentId, SessionId, TaskId,
 };
+#[cfg(test)]
+use crate::coordinator::{ActionId, ActionTicket};
 use serde::Deserialize;
 use std::{
     sync::{
@@ -666,35 +667,26 @@ impl Cancel {
     ) -> Result<(), String> {
         self.gate().record_snapshot(snapshot)
     }
-    pub fn current_snapshot(&self) -> Option<crate::coordinator::ObservationSnapshot> {
-        self.gate().current_snapshot()
-    }
     pub fn snapshot_is_current(
         &self,
         snapshot: crate::coordinator::ObservationSnapshot,
     ) -> Result<bool, String> {
         self.gate().snapshot_is_current(snapshot)
     }
+    #[cfg(test)]
     pub fn action_ticket(&self) -> Option<ActionTicket> {
         self.gate().current_ticket()
     }
-    pub fn current_ticket(&self) -> Option<ActionTicket> {
-        self.action_ticket()
-    }
-    pub fn last_action(&self) -> Option<ActionId> {
-        self.gate().last_action()
-    }
-    pub fn last_receipt(&self) -> Option<ActionReceipt> {
-        self.gate().last_receipt()
-    }
+    #[cfg(test)]
     pub fn outcome(&self) -> ActionOutcome {
         self.gate().outcome()
     }
+    #[cfg(test)]
+    pub fn was_dispatched(&self) -> bool {
+        self.gate().was_dispatched()
+    }
     pub fn is_unknown(&self) -> bool {
         self.gate().is_unknown()
-    }
-    pub fn is_in_flight(&self) -> bool {
-        self.gate().is_in_flight()
     }
     pub fn stop(&self) {
         self.0.local_closed.store(true, Ordering::Release);
@@ -742,12 +734,6 @@ impl Cancel {
             .as_ref()
             .map_or(&self.0.gate, |(gate, _, _)| gate)
     }
-    fn is_detached_worker(&self) -> bool {
-        self.0
-            .scope
-            .as_ref()
-            .is_some_and(|(_, _, detached)| *detached)
-    }
     fn scope_revision(&self) -> Option<u64> {
         self.0.scope.as_ref().map(|(_, revision, _)| *revision)
     }
@@ -760,18 +746,11 @@ impl Cancel {
             .then_some(())
             .ok_or_else(|| "已取消".into())
     }
-    pub fn reset_dispatch_report(&self) {
-        // Dispatch reports are bounded by an action ticket and cleared by the
-        // next `begin_tool_plan`; there is intentionally no standalone reset.
-    }
     pub fn mark_dispatched(&self, lease: ActionLease) -> Result<(), String> {
         self.gate().mark_dispatched(lease)
     }
     pub fn lease_is_current(&self, lease: ActionLease) -> Result<bool, String> {
         self.gate().lease_is_current(lease)
-    }
-    pub fn was_dispatched(&self) -> bool {
-        self.gate().was_dispatched()
     }
     pub fn dispatch_checkpoint(&self) -> u64 {
         self.gate().dispatch_checkpoint()
@@ -921,6 +900,7 @@ impl Cancel {
         Ok((prior < plan.0.len()).then(|| Plan(plan.0[prior..].to_vec())))
     }
 
+    #[cfg(test)]
     pub fn action_id(&self) -> Option<ActionId> {
         self.action_ticket().map(|ticket| ticket.action)
     }
@@ -1201,10 +1181,6 @@ impl ActionGuard {
         })
     }
 
-    pub fn ticket(&self) -> Option<ActionTicket> {
-        self.lease.map(ActionLease::ticket)
-    }
-
     pub fn lease(&self) -> Result<ActionLease, String> {
         self.lease.ok_or_else(|| "动作票据已提交".to_owned())
     }
@@ -1300,18 +1276,6 @@ impl ActionGuard {
 
     fn settle(&mut self, outcome: ActionOutcome) -> Result<(), String> {
         self.settle_inner(outcome, false, None)
-    }
-
-    pub fn succeed(&mut self) -> Result<(), String> {
-        self.settle(ActionOutcome::Succeeded)
-    }
-
-    pub fn fail(&mut self) -> Result<(), String> {
-        self.settle(ActionOutcome::Failed)
-    }
-
-    pub fn unknown(&mut self) -> Result<(), String> {
-        self.settle(ActionOutcome::Unknown)
     }
 
     pub fn finish(&mut self, outcome: ActionOutcome) -> Result<(), String> {

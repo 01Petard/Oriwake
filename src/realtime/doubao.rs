@@ -50,7 +50,9 @@ instruction 填写用户本轮原话，不要改写应用、搜索词或目标�
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum VoiceEvent {
-    Connected { session_id: String },
+    Connected {
+        session_id: String,
+    },
     /// 检测到用户开始说话（模型自动判停/打断由服务端处理）。
     UserStarted,
     UserPartial(String),
@@ -59,7 +61,10 @@ pub enum VoiceEvent {
     ReplyTextDone(String),
     AudioStarted,
     /// 24kHz 单声道浮点 PCM（已从 pcm_s16le 解码）。
-    Audio { samples: Vec<f32>, rate: u32 },
+    Audio {
+        samples: Vec<f32>,
+        rate: u32,
+    },
     AudioDone,
     FunctionCall {
         call_id: String,
@@ -76,6 +81,7 @@ enum Inbound {
     Audio(Vec<f32>, u32),
     Cancel,
     ToolResult(String, String),
+    SpeakReceipt(String),
     Close,
 }
 
@@ -94,15 +100,15 @@ impl Client {
         let (tx, rx) = sync_channel::<Inbound>(128);
         let _ = std::thread::Builder::new()
             .name("wali-doubao".into())
-            .spawn(move || {
-                match run_session(&emit, &api_key, &voice, &instructions, &rx) {
+            .spawn(
+                move || match run_session(&emit, &api_key, &voice, &instructions, &rx) {
                     Ok(()) => {}
                     Err(reason) => {
                         emit(VoiceEvent::Error(reason.clone()));
                         emit(VoiceEvent::Closed(reason));
                     }
-                }
-            });
+                },
+            );
         Self { tx }
     }
     pub fn send_audio(&self, samples: &[f32], rate: u32) {
@@ -115,6 +121,9 @@ impl Client {
         let _ = self
             .tx
             .try_send(Inbound::ToolResult(call_id.to_owned(), output.to_owned()));
+    }
+    pub fn speak_receipt(&self, output: &str) {
+        let _ = self.tx.try_send(Inbound::SpeakReceipt(output.to_owned()));
     }
     pub fn close(&self) {
         let _ = self.tx.try_send(Inbound::Close);
@@ -130,9 +139,12 @@ impl Drop for Client {
 // ---- 钥匙串（与主模型共用 service） ----
 
 pub fn stored_key() -> Option<String> {
-    String::from_utf8(security_framework::passwords::get_generic_password(KEY_ACCOUNT_SERVICE, KEY_ACCOUNT).ok()?)
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+    String::from_utf8(
+        security_framework::passwords::get_generic_password(KEY_ACCOUNT_SERVICE, KEY_ACCOUNT)
+            .ok()?,
+    )
+    .ok()
+    .filter(|s| !s.trim().is_empty())
 }
 
 pub fn save_key(key: &str) -> Result<(), String> {
@@ -143,8 +155,12 @@ pub fn save_key(key: &str) -> Result<(), String> {
     if key.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("API Key 格式不正确".into());
     }
-    security_framework::passwords::set_generic_password(KEY_ACCOUNT_SERVICE, KEY_ACCOUNT, key.as_bytes())
-        .map_err(|_| "无法写入钥匙串".to_string())
+    security_framework::passwords::set_generic_password(
+        KEY_ACCOUNT_SERVICE,
+        KEY_ACCOUNT,
+        key.as_bytes(),
+    )
+    .map_err(|_| "无法写入钥匙串".to_string())
 }
 
 const KEY_ACCOUNT_SERVICE: &str = crate::model::ID;
@@ -225,7 +241,10 @@ pub fn diagnostic(api_key: &str, wav: Option<&str>) {
                 if ty != "response.output_audio.delta" {
                     println!("<- {ty} {}", preview(&text));
                 } else {
-                    println!("<- response.output_audio.delta {} bytes(b64)", v["delta"].as_str().map_or(0, str::len));
+                    println!(
+                        "<- response.output_audio.delta {} bytes(b64)",
+                        v["delta"].as_str().map_or(0, str::len)
+                    );
                 }
                 if ty == "error" {
                     return Err(error_text(&v));
@@ -390,7 +409,9 @@ fn connect(api_key: &str) -> Result<Ws, String> {
     if !status.contains("101") {
         let code = status.split_whitespace().nth(1).unwrap_or("");
         let msg = match code {
-            "401" | "403" => "鉴权失败：API Key 无效或未开通「豆包端到端实时语音大模型」，请在控制台核对 Key 与开通状态",
+            "401" | "403" => {
+                "鉴权失败：API Key 无效或未开通「豆包端到端实时语音大模型」，请在控制台核对 Key 与开通状态"
+            }
             "404" => "接口地址不可用，请确认已开通 Seeduplex 端到端实时语音大模型",
             "429" => "请求过于频繁（触发限流 QPM/TPM），请稍后再试",
             _ => "豆包服务握手失败",
@@ -783,7 +804,10 @@ fn emit_parsed(emit: &dyn Fn(VoiceEvent), v: &Value) -> Result<bool, String> {
                             .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
                             .collect();
                         if !samples.is_empty() {
-                            emit(VoiceEvent::Audio { samples, rate: 24000 });
+                            emit(VoiceEvent::Audio {
+                                samples,
+                                rate: 24000,
+                            });
                         }
                     }
                     Err(_) => emit(VoiceEvent::Error("下行音频解码失败".into())),
@@ -834,7 +858,7 @@ fn handle_inbound(
     cmd: Inbound,
     queue: &mut VecDeque<u8>,
     resampler: &mut Option<(u32, LinearResampler, Vec<f32>)>,
-    mut ws: &mut Ws,
+    ws: &mut Ws,
     ready: bool,
     seq: &mut u64,
 ) -> Result<bool, String> {
@@ -886,6 +910,19 @@ fn handle_inbound(
                     }]
                 });
                 ws.send_text(&payload.to_string())?;
+            }
+        }
+        Inbound::SpeakReceipt(output) => {
+            if ready {
+                let id = next_event_id(seq);
+                ws.send_text(
+                    &json!({
+                        "type": "speech_text_buffer.commit",
+                        "event_id": id,
+                        "text": output
+                    })
+                    .to_string(),
+                )?;
             }
         }
         Inbound::Close => return Ok(true),

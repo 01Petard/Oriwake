@@ -28,6 +28,9 @@ const PUT_WORDS: [&str; 8] = [
 ];
 const FOLLOW_UP_WORDS: [&str; 7] = ["搜索", "搜到", "搜的", "查", "刚才", "内容", "资料"];
 
+// 生产输入路径已改为模型路由（harness/runtime）；这组只读问答通道判定仅由
+// 验收夹具与测试构造/匹配。
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BrowserAnswer {
     Search {
@@ -40,8 +43,10 @@ pub(crate) enum BrowserAnswer {
     },
 }
 
+#[cfg(test)]
 const ANSWER_VERBS: [&str; 5] = ["告诉我", "回答我", "报给我", "读给我听", "跟我说"];
 
+#[cfg(test)]
 pub(crate) fn search_answer(goal: &str) -> Option<BrowserAnswer> {
     let (browser, query) = crate::navigation::baidu_request(command_body(goal))?;
     if query.is_empty() || digest_intent(goal).is_some() {
@@ -72,6 +77,7 @@ pub(crate) fn search_answer(goal: &str) -> Option<BrowserAnswer> {
     })
 }
 
+#[cfg(test)]
 fn follow_up_subject(goal: &str) -> Option<&str> {
     let goal = command_body(goal).trim_end_matches(['。', '！', '？', '!', '?']);
     if matches!(
@@ -91,6 +97,7 @@ fn follow_up_subject(goal: &str) -> Option<&str> {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn search_answer_follow_up(
     goal: &str,
     recent: &[(String, String)],

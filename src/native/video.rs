@@ -160,14 +160,6 @@ impl CaptureOwnership {
         starting.or(active)
     }
 
-    pub fn is_pending(&self) -> bool {
-        self.starting.is_some()
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.active.is_some()
-    }
-
     pub fn is_requested(&self) -> bool {
         self.starting.is_some() || self.active.is_some()
     }
@@ -176,6 +168,7 @@ impl CaptureOwnership {
         self.active.or(self.starting).map(CaptureLease::owner)
     }
 
+    #[cfg(test)]
     pub fn token(&self) -> Option<CaptureToken> {
         self.starting.or(self.active).map(CaptureLease::token)
     }

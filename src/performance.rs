@@ -21,9 +21,6 @@ impl Span {
     pub fn id(&self) -> u64 {
         self.id
     }
-    pub fn elapsed(&self) -> std::time::Duration {
-        self.start.elapsed()
-    }
     pub fn elapsed_ms(&self) -> u64 {
         u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
     }

@@ -48,7 +48,7 @@ pub const FLOWS: &[Flow] = &[
     Flow {
         id: "history",
         name: "本机历史对话",
-        data: "消息、任务步骤、工具结果、文件路径与用量",
+        data: "消息、任务步骤、工具参数与回执摘要、文件路径、用量，以及用于恢复上下文与待核验状态的有序会话检查点",
         destination: "~/Library/Application Support/WaLi-Skydive/wali.db（SQLite，0600，目录 0700）",
         leaves_device: false,
         retention: "一直保留，直到用户删除单条或全部历史；可开启临时对话不保存",

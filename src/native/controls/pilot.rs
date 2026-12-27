@@ -899,6 +899,9 @@ impl ResolvedWindow {
     }
 }
 
+pub(in crate::native) const NO_VISIBLE_WINDOW: &str =
+    "[BLOCKED_WINDOW_NOT_READY] 目标应用没有已核实的可见普通窗口";
+
 unsafe fn resolved_target(pid: i32) -> Result<ResolvedWindow, String> {
     let app = validated_app(pid)?;
     let ax_window = current_window(app.0)?;
@@ -909,19 +912,14 @@ unsafe fn resolved_target(pid: i32) -> Result<ResolvedWindow, String> {
         // 最小化窗口，再做有界重试；直接报错会让本步及其重试全部被拒。
         super::observe::unminimize_windows(pid);
         for attempt in 0..5 {
-            std::thread::sleep(Duration::from_millis(if attempt == 0 {
-                80
-            } else {
-                120
-            }));
+            std::thread::sleep(Duration::from_millis(if attempt == 0 { 80 } else { 120 }));
             if let Some(found) = cg_window(pid) {
                 cg = Some(found);
                 break;
             }
         }
     }
-    let cg =
-        cg.ok_or("[BLOCKED_WINDOW_NOT_READY] 目标应用没有已核实的可见普通窗口")?;
+    let cg = cg.ok_or(NO_VISIBLE_WINDOW)?;
     let frame = ax_window
         .as_ref()
         .and_then(|window| frame_of(window.0))
@@ -2238,7 +2236,6 @@ pub(in crate::native) struct PrefetchedWindow {
     web_area: Option<Owned>,
     region: NSRect,
     requested_content_only: bool,
-    sequence: u64,
     pixels: video::WindowPixels,
     text: String,
 }
@@ -2249,7 +2246,6 @@ pub(in crate::native) struct PrefetchedWindow {
 struct PrefetchedOcr {
     capture: video::CaptureStamp,
     region: NSRect,
-    sequence: u64,
     pixels: video::WindowPixels,
     text: String,
 }
@@ -2299,7 +2295,6 @@ impl WindowPrefetch {
                 .map(|area| Owned(unsafe { CFRetain(area.0) })),
             region: ocr.region,
             requested_content_only: self.requested_content_only,
-            sequence: ocr.sequence,
             pixels: ocr.pixels,
             text: ocr.text,
         })
@@ -2354,7 +2349,6 @@ impl WindowRead {
                 format_screen_text(&text).ok().map(|text| PrefetchedOcr {
                     capture,
                     region,
-                    sequence: pixels.sequence(),
                     pixels,
                     text,
                 })
@@ -2937,15 +2931,6 @@ pub(in crate::native) fn run_with_receipt(
 pub(in crate::native) struct ScreenRun {
     pub message: String,
     pub receipt: video::ActionReceipt,
-}
-
-impl ScreenRun {
-    pub(in crate::native) fn message_only(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            receipt: video::ActionReceipt::default(),
-        }
-    }
 }
 
 #[derive(Default)]

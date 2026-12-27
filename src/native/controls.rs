@@ -920,6 +920,7 @@ fn window_content_matches(
     }
 }
 
+#[cfg(test)]
 pub(super) fn window_text_confirms(expected: &str, scan: &WindowTextScan) -> bool {
     if !window_context_valid(scan) {
         return false;
@@ -1117,6 +1118,7 @@ pub(super) struct TextReadback {
 /// paste fallback, and only after a complete strict window scan proved there
 /// was no exact replacement node, no protected content, no truncation and no
 /// state change. Focus is rechecked by the caller immediately before paste.
+#[cfg(test)]
 pub(super) fn may_paste_after_strict_scan(
     result: FillResult,
     before: &str,
@@ -1186,6 +1188,7 @@ pub(super) enum WritePlan {
     RejectExistingDraft,
 }
 
+#[cfg(test)]
 pub(super) fn write_plan(
     role: &str,
     enabled: Option<bool>,
@@ -1243,27 +1246,6 @@ pub(super) fn write_plan_for_owner(
     } else {
         WritePlan::RejectExistingDraft
     }
-}
-
-/// The only permitted fallback after an AXValue write to an originally empty
-/// field returned success without producing a readable value. This predicate
-/// is deliberately narrower than `readonly_paste_preconditions`: it only
-/// applies to `DirectWrite`, never to an owned-draft replacement, and it
-/// requires direct writability instead of rejecting it.
-pub(super) fn strict_direct_paste_preconditions(
-    direct_write: bool,
-    before: &str,
-    target: &str,
-    role: &str,
-    enabled: Option<bool>,
-    protected: bool,
-) -> bool {
-    direct_write
-        && before.is_empty()
-        && before != target
-        && ax_text_role(role)
-        && enabled != Some(false)
-        && !protected
 }
 
 pub(super) fn write_plan_error(plan: WritePlan) -> &'static str {
@@ -1932,6 +1914,7 @@ impl ScanBudget {
         Ok(ScanAdmission::Visit)
     }
 
+    #[cfg(test)]
     fn admit_at(&mut self, key: usize, elapsed: Duration) -> Result<ScanAdmission, String> {
         if elapsed >= self.max_duration {
             return Err(OBSERVATION_INCOMPLETE.into());

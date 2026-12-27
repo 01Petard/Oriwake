@@ -67,7 +67,6 @@ struct Api {
     front: unsafe extern "C" fn(Handle) -> *const SpeechSegment,
     destroy_segment: unsafe extern "C" fn(*const SpeechSegment),
     pop: unsafe extern "C" fn(Handle),
-    clear: unsafe extern "C" fn(Handle),
     reset: unsafe extern "C" fn(Handle),
     flush: unsafe extern "C" fn(Handle),
 }
@@ -75,7 +74,6 @@ struct Api {
 const WINDOW: usize = 512;
 
 pub struct Segment {
-    pub start: i64,
     pub samples: Vec<f32>,
 }
 
@@ -156,10 +154,6 @@ impl Detector {
                 c"SherpaOnnxVoiceActivityDetectorPop",
                 unsafe extern "C" fn(Handle)
             ),
-            clear: api!(
-                c"SherpaOnnxVoiceActivityDetectorClear",
-                unsafe extern "C" fn(Handle)
-            ),
             reset: api!(
                 c"SherpaOnnxVoiceActivityDetectorReset",
                 unsafe extern "C" fn(Handle)
@@ -208,7 +202,6 @@ impl Detector {
                 let s = &*segment;
                 if s.n > 0 && !s.samples.is_null() {
                     out.push(Segment {
-                        start: s.start,
                         samples: std::slice::from_raw_parts(s.samples, s.n as usize).to_vec(),
                     });
                 }

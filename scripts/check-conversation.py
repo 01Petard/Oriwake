@@ -30,12 +30,12 @@ def main():
             raise RuntimeError(f"Dialogue check exited {result.returncode}: {result.stderr[-600:]}")
         status = report.read_text()
         records = [json.loads(line) for line in performance.read_text().splitlines()]
-        completions = [r for r in records if r["kind"] == "conversation_task" and r["phase"] == "complete"]
-        first = [r for r in records if r["kind"] == "conversation_task" and r["phase"] == "first_delta"]
+        completions = [r for r in records if r["kind"] == "agent_task" and r["phase"] == "complete"]
+        first = [r for r in records if r["kind"] == "agent_model" and r["phase"] == "first_delta"]
         print("Task status:", [line.strip() for line in status.splitlines() if line.startswith("   用时") or line.startswith("   超时")])
         print("Conversation completed:", [(r["metrics"]["ok"], r["elapsed_ms"]) for r in completions])
         print("First response:", [r["elapsed_ms"] for r in first])
-        assert len(completions) == 3 and all(r["metrics"]["ok"] for r in completions), "Three dialogue turns did not finish"
+        assert len(completions) == 3 and all(r["metrics"]["ok"] for r in completions), "Three model-driven turns did not finish"
         for index, task in enumerate(tasks[1:], start=1):
             block = status.split("== 任务 " + task, 1)[-1].split("== 任务 ", 1)[0].split("== 应用日志", 1)[0]
             replies = [line.strip() for line in block.splitlines() if line.startswith("   回复:")]

@@ -37,7 +37,7 @@ def main():
             if record["kind"] in {"calculator_action", "calculator_input"} and record["phase"] != "end":
                 print(record["kind"], record["phase"], record["elapsed_ms"], "ms")
         assert len(completed) == 2 and all(r["metrics"]["ok"] for r in completed), "Calculator did not verify both tasks"
-        assert requests == 0, "Explicit calculator request unexpectedly called a model"
+        assert requests >= 2, "Both calculator requests must reach the execution model"
         assert "计算器显示结果：888*199+4 = 176716" in status, "Verified main display result missing"
         assert "计算器显示结果：176716+1 = 176717" in status, "Verified follow-up result missing"
     return 0

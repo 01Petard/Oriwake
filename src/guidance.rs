@@ -48,6 +48,7 @@ impl Speed {
             Speed::Normal | Speed::Fast => 0,
         }
     }
+    #[cfg(test)]
     pub fn code(self) -> isize {
         match self {
             Speed::Slow => 0,
@@ -55,6 +56,7 @@ impl Speed {
             Speed::Fast => 2,
         }
     }
+    #[cfg(test)]
     pub fn from_code(code: isize) -> Option<Self> {
         match code {
             0 => Some(Speed::Slow),
@@ -118,36 +120,9 @@ pub enum Effect {
 impl Effect {
     /// Only an explicit switch to acting may lead to a click or write.
     /// Guidance, annotation and control commands never act.
+    #[cfg(test)]
     pub fn may_act(&self) -> bool {
         matches!(self, Effect::Act { target: Some(_) })
-    }
-    pub fn label(&self) -> String {
-        match self {
-            Effect::Annotate { target, shown } => {
-                if *shown {
-                    format!("只指引：圈出「{target}」，不点击")
-                } else {
-                    format!("只指引：定位「{target}」（屏幕标注已关闭）")
-                }
-            }
-            Effect::ClearAnnotation => "已清除标注".into(),
-            Effect::Act { target } => match target {
-                Some(target) => format!("替我操作：执行「{target}」"),
-                None => "已切换为替你操作，请指定目标".into(),
-            },
-            Effect::Continue { resumed } => {
-                if *resumed {
-                    "继续之前暂停的任务".into()
-                } else {
-                    "没有需要继续的任务".into()
-                }
-            }
-            Effect::StopReading => "已停止朗读，任务保持".into(),
-            Effect::StopTask => "已停止当前任务并清空队列".into(),
-            Effect::Restart => "已重新开始".into(),
-            Effect::ControlsChanged(message) => message.clone(),
-            Effect::Ignored => String::new(),
-        }
     }
 }
 

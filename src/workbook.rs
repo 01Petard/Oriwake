@@ -408,6 +408,7 @@ fn render_bytes(args: &Value, cancel: &crate::task::Cancel) -> Result<(String, V
     Ok((title, bytes))
 }
 
+#[cfg(test)]
 pub fn create(args: &Value, root: &Path, cancel: &crate::task::Cancel) -> Result<PathBuf, String> {
     let (title, bytes) = render_bytes(args, cancel)?;
     cancel.check()?;

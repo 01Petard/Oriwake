@@ -37,6 +37,11 @@ fn browser_search_target(args: &serde_json::Value) -> Result<&'static str, Strin
 }
 
 fn browser_search_abort(error: &str) -> bool {
+    // Launch Services has already accepted the URL and the foreground PID was
+    // verified. A missing compositor surface delays only the optional page read.
+    if error == controls::pilot::NO_VISIBLE_WINDOW {
+        return false;
+    }
     error.contains("已取消")
         || error.contains("意图已更新")
         || error
@@ -214,6 +219,7 @@ fn screen_task_image(args: &serde_json::Value) -> Result<bool, String> {
     }
 }
 
+#[cfg(test)]
 fn calculator_call_args(expression: &str, expected_previous: Option<&str>) -> serde_json::Value {
     let mut args = serde_json::json!({"expression": expression});
     if let Some(previous) = expected_previous {
@@ -1013,6 +1019,7 @@ impl App {
         }
     }
     pub(super) unsafe fn cancel_request(&mut self) {
+        self.input_router.cancel();
         if let Some(job) = self.job.as_ref() {
             job.cancel.stop();
         }
@@ -1034,6 +1041,11 @@ impl App {
         self.motion = None;
         if let Some(h) = self.http.take() {
             h.abort()
+        }
+        if let Some(job) = self.job.as_ref() {
+            self.session.journal().record(Some(job.task_id.get()), crate::session::events::Fact::TaskEnded {
+                outcome: "interrupted".into(), summary: "任务已中断，已提交但未知的动作必须重新核验。".into(),
+            });
         }
         // An interrupted task is still part of the conversation record.
         if let Some(goal) = self.job.as_ref().and_then(|j| j.goal.clone())
@@ -1136,7 +1148,7 @@ impl App {
             inbox: None,
             desktop_active: Arc::default(),
             verified_calculation: None,
-            progress: Arc::default(),
+            progress: Arc::new(AgentProgress::for_task(self.session.journal(), task_id.get())),
         });
         self.duplex.set_task(true);
     }
@@ -1236,32 +1248,7 @@ impl App {
         self.start_plan(plan);
     }
 
-    pub(super) fn browser_answer(&self, goal: &str) -> Option<crate::research::BrowserAnswer> {
-        if self.demo.active {
-            return None;
-        }
-        crate::research::search_answer(goal).or_else(|| {
-            crate::research::search_answer_follow_up(goal, &self.session.recent_turns(6))
-        })
-    }
-
     pub(super) unsafe fn start_agent(&mut self, goal: &str) {
-        if !self.demo.active {
-            let (need_ax, need_video) = if self.browser_answer(goal).is_some() {
-                permissions::agent_permissions("浏览器读取网页")
-            } else {
-                permissions::agent_permissions(goal)
-            };
-            let ready = (!need_ax || controls::ax_ready()) && (!need_video || video::allowed());
-            if !ready {
-                self.add("等待授权", goal);
-                return self.show_access(Some(permissions::Pending::Agent {
-                    goal: goal.into(),
-                    need_ax,
-                    need_video,
-                }));
-            }
-        }
         self.start_agent_authorized(goal);
     }
     pub(super) unsafe fn start_agent_authorized(&mut self, goal: &str) {
@@ -1276,28 +1263,14 @@ impl App {
         resume: Option<AgentState>,
         resume_pid: Option<i32>,
     ) {
-        let continuation = self.last_calculation.as_ref().and_then(|value| {
-            crate::calculator::continuation(goal, value)
-                .map(|expression| (expression, value.clone()))
-        });
-        let explicit = crate::calculator::requested(goal);
-        let source = crate::research::conversion_tool(goal).and_then(|_| self.session.search_source());
-        if crate::research::conversion_tool(goal).is_some() && source.is_none()
-            && ["搜索结果", "检索结果", "刚才查到", "刚才搜到"].iter().any(|v| goal.contains(v))
-        {
-            self.local_answer("没有找到这次搜索的可用资料。请告诉我搜索主题，或切回结果页让我读取。");
-            return;
-        }
-        let browser_answer = self.browser_answer(goal);
-        if let Some(crate::research::BrowserAnswer::ReadCurrent { browser, .. }) = &browser_answer
-            && !navigation::running_is(self.pid, browser)
-        {
-            let answer = "刚才的搜索页面现在不在目标浏览器中。切回那个页面后，我可以继续读出你要的结果。";
-            self.local_answer(answer);
-            return;
-        }
         self.begin_job();
         let mut context = self.session.recent(6);
+        let event_context = self.session.journal().context();
+        if !event_context.is_empty() { context.push_str(&format!("\n{event_context}")); }
+        if let Some(value) = self.session.journal().calculation() {
+            context.push_str(&format!("\n上一轮经计算器核验的显示值：{value}。若继续运算，调用 calculator_compute 时传 expected_previous，执行器会再次核对当前显示。"));
+        }
+
         if let Some(query) = &self.last_search {
             context.push_str(&format!("\n上次搜索关键词：{query}"));
         }
@@ -1315,7 +1288,8 @@ impl App {
             }
             context.push_str(&state.context());
         }
-        let verify_first = resume.as_ref().is_some_and(AgentState::needs_verification);
+        let resume_pending = resume.as_ref().is_some_and(AgentState::needs_verification);
+        let verify_first = resume_pending || self.session.journal().needs_recovery_observation();
         let Some(job) = self.job.as_mut() else { return };
         if let Some(pid) = resume_pid {
             job.pid = pid;
@@ -1329,6 +1303,9 @@ impl App {
         self.agent_steps = 0;
         let cancel = job.cancel.clone();
         let task_id = job.task_id;
+        let journal = self.session.journal();
+        journal.record(Some(task_id.get()), crate::session::events::Fact::TaskStarted { goal: goal.into() });
+
         let startup_pid = job.pid;
         let screen = screen_frame().size;
         let profile = self.profile.clone();
@@ -1359,11 +1336,11 @@ impl App {
                 view: None,
                 focus_watch: None,
                 model_observation: None,
-                open_presentation: crate::navigation::opens_powerpoint_first(&goal),
+                open_presentation: false,
                 has_model_turn: false,
                 ever_action_ready: false,
                 revision: 0,
-                pending: verify_first,
+                pending: resume_pending,
                 desktop_active,
                 tx: tx.clone(),
                 id,
@@ -1399,55 +1376,27 @@ impl App {
             };
             let timing = crate::performance::Span::new("agent_task");
             timing.record("begin", serde_json::json!({"task_id":id}));
-            // A complete, explicitly requested Calculator expression can be
-            // planned locally and verified against the actual app display.
-            let local = explicit.or_else(|| {
-                continuation
-                    .as_ref()
-                    .map(|(expression, _)| expression.clone())
-            });
-            let mut result = None;
-            if let Some(expression) = local {
-                let scope = cancel.scoped();
-                log("智能体 · 调用", "计算器 · 输入并核对完整算式");
-                let args = calculator_call_args(
-                    &expression,
-                    continuation.as_ref().map(|(_, value)| value.as_str()),
-                );
-                let outcome =
-                    crate::harness::Tools::call(&mut bridge, "calculator_compute", &args, &scope);
-                // An unverified action may block completion while its error still belongs to this intent.
-                if scope.try_finish() || (outcome.is_err() && scope.check().is_ok()) {
-                    match &outcome {
-                        Ok(receipt) => log("智能体 · 结果", receipt),
-                        Err(error) => log("智能体 · 结果", &format!("工具执行失败：{error}")),
+            let result = {
+                let mut recorded_brain = crate::harness::RecordedBrain { inner: &mut brain, journal: journal.clone(), task: task_id.get() };
+                let mut flush = |scope: &Cancel| {
+                    let (reply, result) = mpsc::channel();
+                    tx.send(Event::SessionCheckpoint(id, scope.clone(), reply)).map_err(|_| "界面通道已关闭".to_owned())?;
+                    let started = Instant::now();
+                    loop {
+                        scope.check()?;
+                        match result.recv_timeout(std::time::Duration::from_millis(20)) {
+                            Ok(result) => return result,
+                            Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed().as_secs() < 10 => {},
+                            _ => return Err("会话检查点未确认，本步工具未执行".into()),
+                        }
                     }
-                    result = Some(outcome.map(crate::harness::TaskAnswer::completed));
-                } else if scope.superseded() && cancel.check().is_ok() {
-                    crate::harness::Tools::intent_changed(&mut bridge, true);
-                    context.push_str(
-                        "\n旧计算器算式已被用户更正中断，先核对当前主显示区，避免重复提交。\n",
-                    );
-                    if let Ok(receipt) = outcome {
-                        context.push_str(&receipt);
-                    }
-                } else {
-                    result = Some(Err("已取消".into()));
-                }
-            }
-            let result = result.unwrap_or_else(|| {
-                crate::harness::run_report_with_browser_answer(
-                    &mut brain,
-                    &mut bridge,
-                    &goal,
-                    Some(&context),
-                    browser_answer.as_ref(),
-                    source.as_ref(),
-                    &cancel,
-                    &mut || inbox_rx.try_recv().ok(),
-                    &mut log,
+                };
+                let mut recorded_tools = crate::harness::RecordedTools { flush: Some(&mut flush), dispatched: Some(false), inner: &mut bridge, journal: journal.clone(), task: task_id.get() };
+                crate::harness::run_report(
+                    &mut recorded_brain, &mut recorded_tools, &goal, Some(&context), &cancel,
+                    &mut || inbox_rx.try_recv().ok(), &mut log,
                 )
-            });
+            };
             let cancelled = cancel.is_stopped();
             let status = result
                 .as_ref()
@@ -1769,6 +1718,10 @@ impl App {
         let Some(mut job) = self.job.take() else {
             return;
         };
+        self.session.journal().record(Some(job.task_id.get()), crate::session::events::Fact::TaskEnded {
+            outcome: outcome.code().into(), summary: result.as_ref().map_or_else(|e| e.clone(), |r| r.clone()),
+        });
+
         // A turn that stopped at a decision only the user can make keeps its
         // snapshot and the one pending action, so「确认」can resume it.
         let awaiting_approval = if outcome == TaskOutcome::WaitingForUser && job.agent {
@@ -1803,6 +1756,7 @@ impl App {
         } else {
             None
         };
+        self.session.journal().record(Some(job.task_id.get()), crate::session::events::Fact::Calculation { value: self.last_calculation.clone() });
         if !self.demo.active {
             self.last_action = match job.plan.as_ref() {
                 Some(plan) => Some(crate::agent::report(
@@ -2782,7 +2736,7 @@ impl AgentBridge {
     }
 
     fn browser_search_receipt(&mut self, browser: &str, query: &str, cancel: &Cancel) -> Result<String, String> {
-        let opened = format!("已在{browser}打开百度搜索「{query}」的页面");
+        let opened = format!("已向{browser}提交百度搜索「{query}」并核实浏览器在前台");
         // A freshly opened browser page can be readable a fraction of a second
         // after the window is activated. Retry the whole capture + read once,
         // while preserving cancellation, intent changes and capability blocks.
@@ -3097,6 +3051,7 @@ impl crate::harness::Tools for AgentBridge {
             // The pause-time pending flag is discharged: what the fresh
             // observation saw is now the basis for the next step.
             self.resume_guard = false;
+            self.progress.recovery_observed();
             self.set_pending(false);
         }
         // Keep only the tool's own report, never the untrusted window text
@@ -5015,7 +4970,7 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>, focus_c
                 let material = session.search_source().unwrap();
                 assert!(material.body.is_empty());
                 bridge.open_presentation = true;
-                let output = crate::harness::run_report_with_browser_answer(
+                let output = crate::harness::run_acceptance_fixture(
                     &mut FixturePlanner, &mut bridge, "把这个搜索结果的内容整理到一份 PPT 里。",
                     None, None, Some(&material), &cancel, &mut || None, &mut |_,_|{}
                 ).unwrap();
@@ -5303,21 +5258,6 @@ fn browser_read_until(
         "{label}: 未读到「{marker}」，最后内容：{}",
         last.chars().take(140).collect::<String>()
     ))
-}
-
-fn browser_observe(bridge: &mut AgentBridge) -> Result<(), String> {
-    let cancel = bridge.cancel.clone();
-    let scope = cancel.scoped();
-    match bridge.call("ui_inspect", &json!({}), &scope) {
-        Ok(_) => Ok(()),
-        Err(error)
-            if error.contains("请根据最新窗口观察重新规划")
-                || error.contains("请根据最新观察重新规划") =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(format!("浏览器观察失败：{error}")),
-    }
 }
 
 fn browser_capture(
@@ -5793,7 +5733,7 @@ unsafe fn vision_screens() -> crate::vision_targets::Screens {
 }
 
 pub(super) unsafe fn check_vision_targets(fixture_app: &str, mode: &str) {
-    use crate::vision_targets::{Relocation, Screens, Tracker};
+    use crate::vision_targets::{Relocation, Tracker};
     let fixture_dir = std::path::Path::new(fixture_app);
     let binary = fixture_dir.join("Contents/MacOS/WaliVisionFixture");
     let binary = if binary.exists() { binary } else { fixture_dir.to_path_buf() };
@@ -5937,7 +5877,7 @@ pub(super) unsafe fn check_vision_targets(fixture_app: &str, mode: &str) {
             .map_err(|relocation| format!("遮挡解除后重新定位失败：{}", relocation.label()))?
             .clone();
         vision_click(located.frame.center())?;
-        let second = vision_wait("遮挡解除后点击计数", 3000, |s| {
+        vision_wait("遮挡解除后点击计数", 3000, |s| {
             s.get("hits").and_then(|v| v.parse::<u32>().ok()) == Some(2)
         })?;
         println!(
@@ -6557,6 +6497,15 @@ impl App {
                 if !from_queue {
                     self.add("你", trimmed);
                 }
+                if !self.demo.active {
+                    let request = format!("{trimmed}\n用户刚才指引的目标：{target}。请重新观察当前窗口后决定工具，旧标注不代表当前定位。");
+                    if self.job.is_some() {
+                        self.route_during_task(request);
+                    } else {
+                        self.route_new_request(&request);
+                    }
+                    return;
+                }
                 self.clear_target();
                 set(self.status, &format!("替你操作：定位并点击「{target}」"));
                 match self.guidance_click_target(&target) {
@@ -6716,14 +6665,10 @@ pub(super) unsafe fn check_guidance(a: &mut App, fixture_app: &str) {
         let _ = std::fs::remove_file(VISION_STATE);
     };
     let result: Result<(), String> = (|| {
-        let state = vision_wait("视觉夹具就绪", 15000, |s| {
+        vision_wait("视觉夹具就绪", 15000, |s| {
             s.get("ready").map(String::as_str) == Some("1")
                 && s.get("mode").map(String::as_str) == Some("canvas")
         })?;
-        let pid: i32 = state
-            .get("pid")
-            .and_then(|v| v.parse().ok())
-            .ok_or("视觉夹具没有报告进程号")?;
         std::thread::sleep(std::time::Duration::from_millis(350));
         // Keep WaLi's own window out of the screenshot; only the overlay is
         // shown for annotation checks.
@@ -7278,7 +7223,7 @@ unsafe fn adapt_ime_fixture(
     _binary: &std::path::Path,
 ) -> Result<Vec<crate::adaptation::MatrixRow>, String> {
     use crate::adaptation::{probe, row};
-    let mut app = probe("ime").ok_or("缺少拼音输入法探测")?;
+    let app = probe("ime").ok_or("缺少拼音输入法探测")?;
     let model = "本地/AX+CGEvent";
     let os = crate::adaptation::os_version();
     let mut rows = Vec::new();
@@ -9088,6 +9033,7 @@ mod reliability_tests {
             assert!(browser_search_abort(error), "must propagate: {error}");
         }
         for error in [
+            controls::pilot::NO_VISIBLE_WINDOW,
             "暂时无法定位网页正文",
             "滚动核验期间窗口变化，无法确认结果",
             "页面文字包含 [BLOCKED_WINDOW_NOT_READY] 但不是首行错误",
@@ -9265,7 +9211,7 @@ mod reliability_tests {
         let receipt = b
             .browser_search_receipt(crate::navigation::DEFAULT_BROWSER, "编程资料", &Cancel::default())
             .unwrap();
-        assert_eq!(receipt, "已在默认浏览器打开百度搜索「编程资料」的页面");
+        assert_eq!(receipt, "已向默认浏览器提交百度搜索「编程资料」并核实浏览器在前台");
         assert_eq!(b.screen_reads, 8);
         assert!(!receipt.contains(BROWSER_SEARCH_READ_MARKER));
     }

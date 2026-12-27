@@ -478,7 +478,7 @@ const MAX_SYNTH_JOBS: usize = 4;
 const MAX_PENDING_BUFFERS: usize = 12;
 
 enum WorkerMsg {
-    Ready { ok: bool, worker: usize },
+    Ready { ok: bool },
     Chunk { seq: u64, epoch: u64, rate: i32, samples: Vec<f32> },
     Finished { seq: u64, epoch: u64 },
 }
@@ -522,7 +522,7 @@ impl AudioOut {
         if mixer.is_null() {
             return None;
         }
-        let _: () = msg_send![&*engine, connect:&*node to:mixer format:&*format];
+        let _: () = msg_send![&*engine, connect:&*node, to:mixer, format:&*format];
         let ok: Bool = msg_send![&*engine, startAndReturnError: std::ptr::null_mut::<Obj>()];
         if !ok.as_bool() {
             return None;
@@ -576,8 +576,8 @@ impl AudioOut {
             }
         });
         let _: () = msg_send![&*self.node,
-            scheduleBuffer:&*buf
-            completionCallbackType:2isize
+            scheduleBuffer:&*buf,
+            completionCallbackType:2isize,
             completionHandler:&*callback];
         true
     }
@@ -623,9 +623,6 @@ impl PcmPlayer {
         self.stop();
         self.out = None;
         self.shared = None;
-    }
-    pub fn busy(&self) -> bool {
-        self.played || self.pending.load(Ordering::Acquire) > 0
     }
     pub unsafe fn push(&mut self, samples: &[f32], rate: i32) {
         if samples.is_empty() || rate <= 0 {
@@ -690,8 +687,6 @@ impl PcmPlayer {
 
 pub(super) struct ReadingProgress {
     pub playing: bool,
-    pub pending: usize,
-    pub jobs: usize,
     pub underruns: usize,
     pub audio_secs: f64,
 }
@@ -765,7 +760,6 @@ impl Reader {
                     }
                     let _ = tx.send(WorkerMsg::Ready {
                         ok: engine.is_some(),
-                        worker,
                     });
                     let Some(engine) = engine else { return };
                     let rate = engine.sample_rate();
@@ -834,8 +828,6 @@ impl Reader {
     pub fn progress(&self) -> ReadingProgress {
         ReadingProgress {
             playing: self.playing,
-            pending: self.pending_buffers.load(Ordering::Acquire),
-            jobs: self.jobs.len(),
             underruns: self.underruns,
             audio_secs: self.audio_secs,
         }
@@ -1357,7 +1349,7 @@ impl App {
             v.last_audio = None;
             v.hint = "";
         }
-        self.submit(draft.text);
+        self.route_input_from(draft.text, false, "local_asr");
         self.resume_mic();
     }
 

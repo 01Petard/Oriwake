@@ -79,6 +79,7 @@ impl App {
         // context only carries execution state and durable corrections, so the
         // same six turns are not paid for twice.
         let mut context = self.task_progress();
+        context.push_str(&format!("\n{}", self.session.journal().context()));
         let notes = self.session.recent_notes();
         if !notes.is_empty() {
             context.push('\n');
@@ -341,6 +342,20 @@ impl App {
         assert!(self.job.is_some() && next_token.check().is_ok());
         self.mic_on = false;
         self.stop();
+        self.begin_job();
+        let checkpoint_revision = self.session.revision;
+        let checkpoint_scope = self.job.as_ref().unwrap().cancel.scoped();
+        let (reply, receipt) = mpsc::channel();
+        self.tx.send(Event::SessionCheckpoint(checkpoint_revision, checkpoint_scope.clone(), reply)).unwrap();
+        self.tick();
+        assert!(receipt.recv_timeout(std::time::Duration::from_secs(1)).unwrap().is_ok());
+        checkpoint_scope.stop();
+        let (reply, receipt) = mpsc::channel();
+        self.tx.send(Event::SessionCheckpoint(checkpoint_revision, checkpoint_scope, reply)).unwrap();
+        self.tick();
+        assert!(receipt.recv_timeout(std::time::Duration::from_secs(1)).unwrap().is_err());
+        self.cancel_execution();
+        println!("checkpoint check: main-thread acknowledgement and canceled-request fencing verified without model or desktop tools");
         println!(
             "duplex check: dialogue/task isolation, interleaved activity, addressed speech, local progress, generation fencing and stop verified"
         );

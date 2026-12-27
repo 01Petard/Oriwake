@@ -94,6 +94,14 @@ impl Store {
         self.temporary = false;
         Ok(())
     }
+    // Update the authoritative runtime checkpoint without inventing a UI row.
+    pub fn checkpoint(&mut self, context: &str) -> Result<()> {
+        if self.temporary { return Ok(()); }
+        let id = self.current.ok_or("会话尚未建立，不能保存执行检查点")?;
+        let updated = self.db.execute("UPDATE chats SET context=? WHERE id=? AND scope=?", params![context, id, self.scope]).map_err(err)?;
+        if updated != 1 { return Err("会话检查点目标已改变，本步工具未执行".into()); }
+        Ok(())
+    }
     pub fn append(&mut self, item: &Item, context: &str) -> Result<()> {
         if self.temporary {
             return Ok(());
@@ -272,5 +280,20 @@ mod tests {
         assert_eq!(s.list("").unwrap().len(), 1);
         drop(s);
         std::fs::remove_file(file).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+    #[test]
+    fn checkpoint_requires_a_persistent_chat_and_respects_temporary_mode() {
+        let mut store = Store::memory().unwrap();
+        store.scope("model").unwrap();
+        assert!(store.checkpoint("events").is_err());
+        store.temporary = true;
+        store.checkpoint("private events").unwrap();
+        assert!(store.current.is_none());
+        assert!(store.list("").unwrap().is_empty());
     }
 }

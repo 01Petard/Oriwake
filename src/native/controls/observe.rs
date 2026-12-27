@@ -132,9 +132,6 @@ impl View {
         }
         Ok(())
     }
-    pub(in crate::native) fn snapshot_id(&self) -> u64 {
-        self.snapshot.map_or(0, |snapshot| snapshot.id.get())
-    }
     pub(in crate::native) fn snapshot(&self) -> Option<crate::coordinator::ObservationSnapshot> {
         self.snapshot
     }
@@ -156,11 +153,6 @@ impl View {
             && !self.sparse
             && self.snapshot.is_some_and(|snapshot| snapshot.is_valid())
     }
-    pub(in crate::native) fn focus_role(&self) -> Option<String> {
-        self.focus
-            .as_ref()
-            .map(|focus| unsafe { string(focus.0, "AXRole") })
-    }
     // Semantic-relocation guard comparisons between the observation a plan was
     // made on and a fresh rescan. Window identity must hold for every action;
     // focus identity only matters for actions that target the focused element.
@@ -169,9 +161,6 @@ impl View {
     }
     pub(in crate::native) fn same_focus_as(&self, other: &View) -> bool {
         unsafe { same_element(self.focus.as_ref(), other.focus.as_ref()) }
-    }
-    pub(in crate::native) fn selection(&self) -> Option<[isize; 2]> {
-        self.selection
     }
     pub(in crate::native) fn window_matches(&self, window: &Owned) -> bool {
         unsafe { CFEqual(self.window.0, window.0) }
@@ -1579,7 +1568,7 @@ pub(in crate::native) unsafe fn window_available(pid: i32) -> Result<bool, Strin
 pub(in crate::native) unsafe fn unminimize_windows(pid: i32) -> usize {
     unsafe extern "C" {
         fn AXUIElementCreateApplication(pid: i32) -> Obj;
-        fn AXUIElementSetMessagingTimeout(el: Obj, timeout: f32);
+        fn AXUIElementSetMessagingTimeout(el: Obj, timeout: f32) -> i32;
         fn AXUIElementPerformAction(el: Obj, action: Obj) -> i32;
     }
     if !settled() {
@@ -1592,7 +1581,7 @@ pub(in crate::native) unsafe fn unminimize_windows(pid: i32) -> usize {
             return 0;
         }
         let app = Owned(app_ptr);
-        AXUIElementSetMessagingTimeout(app.0, 0.12);
+        let _ = AXUIElementSetMessagingTimeout(app.0, 0.12);
         let Some(windows) = attr(app.0, "AXWindows") else {
             return 0;
         };

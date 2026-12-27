@@ -21,6 +21,7 @@ mod archive;
 use crate::history::Item;
 mod controls;
 mod conversation;
+mod input_router;
 mod doubao_voice;
 mod events;
 mod launch_request;
@@ -96,11 +97,14 @@ enum Event {
     ScopedNotice(u64, crate::task::Cancel, crate::task::Notice),
     VerifiedCalculation(u64, crate::task::Cancel, String),
     Completed(u64, Result<String, String>),
+    SessionCheckpoint(u64, crate::task::Cancel, Sender<Result<(), String>>),
     AgentCompleted(u64, Result<crate::harness::TaskAnswer, String>),
     Delta(u64, String),
     AgentLog(u64, String, String),
     AgentCapture(u64, crate::task::Cancel, navigation::Reply),
     Usage(u64, u64, u64),
+    DoubaoRoute(u64, u64, Result<doubao_voice::VoiceRoute, String>),
+    InputDecision(u64, Option<crate::coordinator::TaskId>, String, Result<input_router::Decision, String>),
     ConversationDelta(u64, String),
     ConversationReply(u64, Result<(String, crate::model::Usage), String>),
     Hot,
@@ -203,12 +207,14 @@ struct App {
     doubao_ready: bool,
     doubao_text: String,
     doubao_turn: doubao_voice::VoiceTurn,
+    voice_routing: doubao_voice::VoiceRouting,
     doubao_tool: Option<doubao_voice::PendingTool>,
     query: Option<Instant>,
     agent_steps: usize,
     run_prompt: u64,
     run_completion: u64,
     conversation: conversation::Channel,
+    input_router: input_router::Router,
     task_activity: String,
     attention: crate::attention::Attention,
     attention_clock: Instant,
@@ -547,10 +553,17 @@ impl App {
     // Classify an utterance against what is running and route it: noise is
     // dropped, follow-ups queue behind the active task, corrections replace it.
     unsafe fn route_input(&mut self, shown: String, from_queue: bool) {
+        self.route_input_from(shown, from_queue, if from_queue { "queue" } else { "text" });
+    }
+    unsafe fn route_input_from(&mut self, shown: String, from_queue: bool, source: &str) {
         let trimmed = shown.trim().to_owned();
         if trimmed.is_empty() {
             return;
         }
+        self.session.journal().record(self.job.as_ref().map(|job| job.task_id.get()), crate::session::events::Fact::Input {
+            source: source.into(), text: trimmed.clone(),
+        });
+
         // New input is a barge-in: any new content typed or spoken during
         // reading stops the current speech at once before it is handled.
         // Speed and annotation controls are not conversation and keep reading.
@@ -629,39 +642,13 @@ impl App {
         if !busy && !replying {
             self.start = Instant::now();
         }
-        // Format requests depend on the in-flight browser read. Revising
-        // it would discard the evidence and leave a read-only tool set.
-        if task_active && crate::research::conversion_tool(&trimmed).is_some()
-            && self.job.as_ref().and_then(|job| job.goal.as_deref())
-                .is_some_and(|goal| crate::research::search_answer(goal).is_some())
-        {
+        if !self.demo.active && !matches!(act, Act::Stop | Act::Pause | Act::Resume | Act::Filler) {
             if !from_queue { self.add("你", &trimmed); }
-            self.session.enqueue(trimmed.clone(), trimmed);
-            set(self.status, "正在读取搜索结果，读完后继续制作文件");
-            return;
-        }
-        if !busy && !replying && !self.demo.active && self.browser_answer(&trimmed).is_some() {
-            if !from_queue {
-                self.add("你", &trimmed);
+            if busy || self.input_router.busy() {
+                self.route_during_task(trimmed);
+            } else {
+                self.route_new_request(&trimmed);
             }
-            self.start_agent(&trimmed);
-            return;
-        }
-        // Historical questions about a completed task are answered from the
-        // recorded result. Route before the normal task branch so mentioning
-        // "网页" or "浏览器" does not open a new full desktop-agent session.
-        if !busy
-            && !replying
-            && !self.demo.active
-            && self.last_action.is_some()
-            && intent::retrospective_question(&trimmed)
-            && !crate::research::needs_planning(&trimmed)
-            && !crate::agent::asks_result(&trimmed)
-        {
-            if !from_queue {
-                self.add("你", &trimmed);
-            }
-            self.start_conversation(&trimmed);
             return;
         }
         match act {
@@ -724,6 +711,9 @@ impl App {
                 if !from_queue {
                     self.add("你", &trimmed);
                 }
+                if !self.demo.active {
+                    return self.route_new_request(&trimmed);
+                }
                 if self.last_turn_was_conversation {
                     return self.start_conversation(
                         "用户说“继续”。沿用上文接着回答尚未讲完的内容；若上一条回答已完整，简短询问想继续哪方面。不要重复或编造之前的对话。",
@@ -765,18 +755,18 @@ impl App {
                     }
                     self.add("改口", &format!("按新要求执行：{}", rest.trim()));
                     set(self.status, "已改口 · 正在按新要求执行");
-                    return self.dispatch(&rest, false);
+                    return self.route_new_request(&rest);
                 }
                 if rest.trim().is_empty() {
                     if !from_queue {
                         self.add("你", &trimmed);
                     }
-                    return self.dispatch(&trimmed, false);
+                    return self.route_new_request(&trimmed);
                 }
                 if !from_queue {
                     self.add("你", &trimmed);
                 }
-                self.dispatch(&rest, false);
+                self.route_new_request(&rest);
             }
             Act::Next(text) => {
                 if task_active {
@@ -803,7 +793,7 @@ impl App {
                     self.add("你", &trimmed);
                 }
                 let cleaned = intent::strip_connector(&text);
-                self.dispatch(&cleaned, false);
+                self.route_new_request(&cleaned);
             }
             Act::Chat(_) if busy && crate::intent::progress_question(&trimmed) => {
                 if !from_queue {
@@ -814,26 +804,7 @@ impl App {
             }
             Act::Chat(_)
                 if crate::intent::concurrent_question(&trimmed)
-                    && (busy
-                        || self.conversation.session.busy
-                        || (!self.demo.active
-                            && !crate::research::needs_planning(&trimmed)
-                            && !crate::agent::asks_result(&trimmed)
-                            && ![
-                                "屏幕",
-                                "窗口",
-                                "浏览器",
-                                "网页",
-                                "当前应用",
-                                "桌面",
-                                "计算器",
-                                "文件",
-                                "查一下",
-                                "搜索",
-                                "查询",
-                            ]
-                            .iter()
-                            .any(|w| trimmed.contains(w)))) =>
+                    && (busy || self.conversation.session.busy) =>
             {
                 if !from_queue {
                     self.add("你", &trimmed);
@@ -875,7 +846,7 @@ impl App {
                 if !from_queue {
                     self.add("你", &trimmed);
                 }
-                self.dispatch(&trimmed, false);
+                self.route_new_request(&trimmed);
             }
         }
     }
@@ -996,6 +967,18 @@ impl App {
     unsafe fn submit(&mut self, s: String) {
         self.route_input(s, false);
     }
+    // Text and local ASR share the model-first entry. Explicit controls are
+    // handled before this point; demo fixtures keep their local runner.
+    unsafe fn route_new_request(&mut self, goal: &str) {
+        if self.demo.active {
+            return self.dispatch(goal, false);
+        }
+        self.cancel_execution();
+        self.last_utterance = None;
+        self.last_input = Instant::now();
+        self.start = self.last_input;
+        self.start_agent(goal);
+    }
     // Run the next queued follow-up once nothing is running, replying or paused.
     unsafe fn advance_queue(&mut self) {
         if self.job.is_some()
@@ -1006,6 +989,7 @@ impl App {
         {
             return;
         }
+        if self.input_router.busy() { return; }
         let Some((_, text)) = self.session.next_queued() else {
             return;
         };
@@ -1515,6 +1499,14 @@ impl App {
                     self.task_activity = busy.clone();
                     set(self.status, &busy);
                 }
+                Event::SessionCheckpoint(id, token, reply) => {
+                    let result = if id == self.session.revision && token.check().is_ok() {
+                        self.persist_session_context_result()
+                    } else { Err("已取消或任务已改变，未保存旧任务检查点".into()) };
+                    let _ = reply.send(result);
+                }
+                Event::DoubaoRoute(turn, revision, result) => self.voice_route_decision(turn, revision, result),
+                Event::InputDecision(generation, task, input, result) => self.input_decision(generation, task, input, result),
                 Event::ConversationDelta(id, delta) => self.conversation_delta(id, &delta),
                 Event::ConversationReply(id, result) => self.finish_conversation(id, result),
                 Event::Notice(id, n) if id == self.session.revision => self.notice(n),

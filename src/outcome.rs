@@ -108,10 +108,12 @@ impl TaskOutcome {
     }
 
     /// True when the result may be presented as verified content.
+    #[cfg(test)]
     pub fn has_result(self) -> bool {
         matches!(self, Self::Completed | Self::Partial)
     }
 
+    #[cfg(test)]
     pub fn from_code(code: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|outcome| outcome.code() == code)
     }

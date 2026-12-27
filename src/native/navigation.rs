@@ -126,22 +126,6 @@ pub(super) unsafe fn running_name(pid: i32) -> Option<String> {
     (!name.is_null()).then(|| (*name).to_string())
 }
 
-pub(super) unsafe fn running_is(pid: i32, name: &str) -> bool {
-    let Ok(expected) = installed(name) else { return false };
-    let process: Obj =
-        msg_send![class!(NSRunningApplication),runningApplicationWithProcessIdentifier:pid];
-    if process.is_null() {
-        return false;
-    }
-    let url: Obj = msg_send![process, bundleURL];
-    if url.is_null() {
-        return false;
-    }
-    let path: *const NSString = msg_send![url, path];
-    !path.is_null()
-        && PathBuf::from((*path).to_string()).canonicalize().is_ok_and(|actual| actual == expected)
-}
-
 // No window titles or document contents are needed for app discovery.
 pub(super) fn running_apps() -> String {
     objc2::rc::autoreleasepool(|_| unsafe {
@@ -154,7 +138,9 @@ pub(super) fn running_apps() -> String {
             let app: Obj = msg_send![items, objectAtIndex:i];
             let pid: i32 = msg_send![app, processIdentifier];
             let policy: isize = msg_send![app, activationPolicy];
-            if policy != 0 || pid == std::process::id() as i32 { continue; }
+            if policy != 0 || pid == std::process::id() as i32 {
+                continue;
+            }
             if let Some(name) = running_name(pid) {
                 apps.push(serde_json::json!({"name": name, "frontmost": pid == front}));
             }
@@ -626,8 +612,12 @@ impl App {
         lease: crate::coordinator::ActionLease,
         reply: Reply,
     ) -> Result<(), &'static str> {
-        if screen_locked() { return Err(locked_error()); }
-        if name.is_empty() || name.len() > 192 { return Err("请输入正在运行的应用全名"); }
+        if screen_locked() {
+            return Err(locked_error());
+        }
+        if name.is_empty() || name.len() > 192 {
+            return Err("请输入正在运行的应用全名");
+        }
         let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
         let key = app_query(name).ok_or("请输入正在运行的应用名称")?;
         let literal = app_key(name);
@@ -702,7 +692,9 @@ impl App {
             matches.retain(|(rank, _)| *rank >= AppRank::Product);
         }
         let (pid, app) = match select_app(matches)? {
-            None if running_only => return Err("[BLOCKED_APP_NOT_FOUND] 未找到匹配的运行中应用，未启动新应用"),
+            None if running_only => {
+                return Err("[BLOCKED_APP_NOT_FOUND] 未找到匹配的运行中应用，未启动新应用");
+            }
             Some(found) => found,
             None => {
                 // Not running: a human would just open it —「切换到备忘录」
@@ -807,7 +799,12 @@ impl App {
         if !front {
             target.front_since = None;
         } else if target.running_only
-            && target.front_since.get_or_insert_with(Instant::now).elapsed().as_millis() < 350
+            && target
+                .front_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                .as_millis()
+                < 350
             && target.start.elapsed().as_secs() < 4
         {
             return;
@@ -832,7 +829,9 @@ impl App {
             }
         }
         let settled_front = !target.running_only
-            || target.front_since.is_some_and(|at| at.elapsed().as_millis() >= 350);
+            || target
+                .front_since
+                .is_some_and(|at| at.elapsed().as_millis() >= 350);
         if front && settled_front && (!target.verify_window || window_ready) {
             let target = self.switching.take().unwrap();
             self.pid = pid;
@@ -993,7 +992,11 @@ pub(super) unsafe fn check_document(a: &mut App) {
     let material = "## 本地测试资料\n\n- 搜索结果原文。\n";
     a.session.remember(
         "打开电脑浏览器，搜索WaLi测试样本。",
-        &format!("{}{}", crate::outcome::TaskOutcome::Completed.record_prefix(), material),
+        &format!(
+            "{}{}",
+            crate::outcome::TaskOutcome::Completed.record_prefix(),
+            material
+        ),
     );
     a.submit("把资料保存到我的电脑桌面，新的 md".into());
     assert!(a.http.is_none() && a.job.as_ref().is_some_and(|job| !job.agent));
@@ -1008,7 +1011,6 @@ pub(super) unsafe fn check_document(a: &mut App) {
     assert_eq!(saved, material.trim());
     assert!(a.job.is_none() && text(a.status).contains("文本编辑已激活"));
     println!("previous search answer exported as Markdown without model or browser search");
-
 }
 
 // Explicit integration check. Exercise the same action as Return in the composer.
@@ -1047,6 +1049,23 @@ pub(super) unsafe fn check_open(a: &mut App, kind: &str) {
         "--check-open-waliapi" => ("你好打开瓦砾一片", "瓦砾一片", Some("waliapi")),
         _ => unreachable!(),
     };
+    if kind == "--check-doubao-desktop" {
+        use crate::realtime::doubao::VoiceEvent;
+        a.headless = true;
+        a.demo.active = false;
+        a.settings.speak_enabled = false;
+        a.doubao_event(VoiceEvent::UserStarted);
+        a.doubao_event(VoiceEvent::UserDone(command.into()));
+        assert!(a.job.is_none(), "最终转写不能绕过语音模型直接启动桌面任务");
+        a.doubao_event(VoiceEvent::FunctionCall {
+            call_id: "mismatched-check".into(),
+            name: crate::realtime::doubao::TOOL_NAME.into(),
+            arguments: r#"{"instruction":"打开另一个应用"}"#.into(),
+        });
+        assert!(a.job.is_none(), "工具参数与最终转写不一致时不能启动桌面任务");
+        println!("豆包桌面入口已核验：无自动派发，拒绝不匹配工具调用");
+        return;
+    }
     assert_eq!(route(command), Route::Sequence);
     let path = installed(name).expect("应用未安装或名称不唯一");
     if let Some(expected) = expected {
@@ -1066,11 +1085,7 @@ pub(super) unsafe fn check_open(a: &mut App, kind: &str) {
     a.headless = true;
     a.demo.active = false;
     a.settings.speak_enabled = false;
-    if kind == "--check-doubao-desktop" {
-        use crate::realtime::doubao::VoiceEvent;
-        a.doubao_event(VoiceEvent::UserStarted);
-        a.doubao_event(VoiceEvent::UserDone(command.into()));
-    } else if let Some(pcm) = super::cli_args()
+    if let Some(pcm) = super::cli_args()
         .get(2)
         .filter(|_| kind != "--check-open-chrome")
     {

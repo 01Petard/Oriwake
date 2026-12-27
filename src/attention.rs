@@ -132,24 +132,9 @@ pub fn hear_during_task(raw: &str, done: bool) -> Speech {
             Speech::Text(command.to_owned())
         };
     }
-    // No wake prefix is required: a complete, actionable instruction spoken
-    // during a task is handled directly (queue, correction, pause/resume, or
-    // a progress / delivery-format follow-up). Pure chatter and noise still
-    // stay out so background conversation cannot steer the desktop task.
-    let actionable = match crate::intent::classify(raw) {
-        crate::intent::Act::Task(_)
-        | crate::intent::Act::Next(_)
-        | crate::intent::Act::Pause
-        | crate::intent::Act::Resume => true,
-        crate::intent::Act::Correction(rest) => !rest.trim().is_empty(),
-        crate::intent::Act::Chat(core) => {
-            crate::intent::progress_question(raw)
-                || crate::intent::concurrent_question(raw)
-                || crate::intent::task_delivery_follow_up(&core)
-        }
-        _ => false,
-    };
-    if actionable && !crate::intent::is_ignorable(raw) {
+    // Final speech enters the semantic router. Local recognition must not
+    // discard city names, indirect corrections or questions based on verbs.
+    if !crate::intent::is_ignorable(raw) {
         Speech::Text(raw.trim().to_owned())
     } else {
         Speech::Ignore
@@ -235,10 +220,13 @@ mod tests {
 
     #[test]
     fn desktop_task_accepts_addressed_finals_and_explicit_stop() {
-        for words in ["[BLANK_AUDIO]", "算了", "停止播放电视", "今天天气真好"] {
+        for words in ["[BLANK_AUDIO]", "嗯", "好的"] {
             assert_eq!(hear_during_task(words, true), Speech::Ignore);
         }
-        // No wake prefix is needed for an actionable instruction.
+        for words in ["北京", "明天", "今天天气真好", "换个更合适的"] {
+            assert_eq!(hear_during_task(words, true), Speech::Text(words.into()));
+        }
+        // Final speech is interpreted by the model.
         assert_eq!(
             hear_during_task("你帮我打开微信", false),
             Speech::Ignore

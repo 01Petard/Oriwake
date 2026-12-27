@@ -53,7 +53,6 @@ pub(crate) fn requested(goal: &str) -> bool {
 
 const WORD_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-const PACKAGE_REL_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 
 /// What reopening the saved document actually found.
 #[derive(Debug, PartialEq, Eq)]

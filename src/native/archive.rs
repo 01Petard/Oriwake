@@ -235,6 +235,14 @@ impl App {
         }
         Ok(())
     }
+    pub(super) unsafe fn persist_session_context_result(&self) -> Result<(), String> {
+        if self.demo.active || self.headless { return Ok(()); }
+        let context = self.session.checkpoint();
+        self.archive.store(|store| store.checkpoint(&context))
+    }
+    pub(super) unsafe fn persist_session_context(&self) {
+        if let Err(error) = self.persist_session_context_result() { set(self.status, &error); }
+    }
     pub(super) unsafe fn remember_item(&self, item: Item) {
         if self.demo.active || self.headless {
             return;
@@ -263,7 +271,7 @@ impl App {
         self.stop();
         self.archive.store(|db| db.select(Some(id)))?;
         self.reset_chat();
-        self.session.restore_checkpoint(&record.context);
+        self.session.restore_checkpoint(&record.context)?;
         let mut transcript = self.transcript.borrow_mut();
         transcript.replaying = true;
         let mut pending = false;

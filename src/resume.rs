@@ -7,14 +7,15 @@
 //! tools actually verified, and whether a submitted action still needs a
 //! read-only check before any write may happen again.
 
+use crate::session::events::{Fact, Journal};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::approval::Request as ApprovalRequest;
 use crate::task::Plan;
 
 /// How many verified results survive a pause. Enough to orient the resumed
 /// turn, short enough to stay a summary rather than a second transcript.
+#[cfg(test)]
 pub(crate) const MAX_VERIFIED: usize = 4;
 const MAX_ITEM_CHARS: usize = 160;
 
@@ -31,25 +32,28 @@ fn clip(text: &str, max: usize) -> String {
 /// reads a snapshot when it pauses the task.
 #[derive(Default)]
 pub(crate) struct AgentProgress {
-    inner: Mutex<Progress>,
+    journal: Journal,
+    task: u64,
     /// The action waiting for the user's own confirmation, if any.
     approval: Mutex<Option<ApprovalRequest>>,
-    /// Mirrors the worker's pending flag: a write was submitted (or its
-    /// receipt is unknown) and no observation confirmed the effect yet.
-    awaiting_verification: AtomicBool,
-}
-
-#[derive(Default)]
-struct Progress {
-    last_call: Option<String>,
-    verified: Vec<String>,
 }
 
 impl AgentProgress {
+    pub(crate) fn for_task(journal: Journal, task: u64) -> Self {
+        Self {
+            journal,
+            task,
+            approval: Mutex::new(None),
+        }
+    }
     pub(crate) fn record_call(&self, tool: &str, args: &str) {
-        let summary = clip(&format!("{tool} {args}"), MAX_ITEM_CHARS);
-        let mut progress = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        progress.last_call = Some(summary);
+        self.journal.record(
+            Some(self.task),
+            Fact::ToolCall {
+                name: tool.into(),
+                arguments: args.into(),
+            },
+        );
     }
 
     /// Only a successful tool result counts as progress. A failed call is
@@ -63,15 +67,13 @@ impl AgentProgress {
         if text.is_empty() || text.starts_with("工具执行失败") || text.contains("[BLOCKED_") {
             return;
         }
-        let mut progress = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        progress.verified.push(text);
-        let overflow = progress.verified.len().saturating_sub(MAX_VERIFIED);
-        progress.verified.drain(..overflow);
+        self.journal
+            .record(Some(self.task), Fact::VerifiedResult { text });
     }
 
     pub(crate) fn set_awaiting_verification(&self, awaiting: bool) {
-        self.awaiting_verification
-            .store(awaiting, Ordering::Release);
+        self.journal
+            .record(Some(self.task), Fact::Verification { pending: awaiting });
     }
 
     pub(crate) fn set_approval(&self, request: Option<ApprovalRequest>) {
@@ -90,16 +92,16 @@ impl AgentProgress {
         approval.take()
     }
 
+    pub(crate) fn recovery_observed(&self) {
+        self.journal.reobserved();
+    }
     pub(crate) fn snapshot(&self, goal: &str, unknown_outcome: bool) -> AgentState {
-        let (verified, last_call) = {
-            let progress = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            (progress.verified.clone(), progress.last_call.clone())
-        };
+        let progress = self.journal.task(self.task).unwrap_or_default();
         AgentState {
             goal: goal.trim().to_owned(),
-            verified,
-            last_call,
-            awaiting_verification: self.awaiting_verification.load(Ordering::Acquire),
+            verified: progress.verified,
+            last_call: progress.last_call,
+            awaiting_verification: progress.pending || progress.in_flight,
             unknown_outcome,
             approval: None,
         }
@@ -264,6 +266,7 @@ mod tests {
     fn unknown_outcome_requires_verification_even_when_flag_was_clear() {
         let progress = AgentProgress::default();
         progress.record_call("open_file", r#"{"path":"报告.pptx"}"#);
+        progress.set_awaiting_verification(false);
         let state = progress.snapshot("生成演示文稿", true);
         assert!(!state.awaiting_verification);
         assert!(state.needs_verification());

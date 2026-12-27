@@ -309,6 +309,7 @@ pub unsafe fn build() -> App {
     let session = Session::default();
     let conversation = conversation::Channel::with_session_id(session.session_id());
     let mut app = App {
+        input_router: input_router::Router::default(),
         headless: false,
         archive: archive::Archive::build(chat, d),
         demo,
@@ -371,6 +372,7 @@ pub unsafe fn build() -> App {
         doubao_ready: false,
         doubao_text: String::new(),
         doubao_turn: Default::default(),
+        voice_routing: Default::default(),
         doubao_tool: None,
         query: None,
         agent_steps: 0,

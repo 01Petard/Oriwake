@@ -289,6 +289,7 @@ pub fn external_account(app_key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
+#[cfg(test)]
 pub fn required_apps() -> Vec<&'static str> {
     APPS.iter().map(|app| app.key).collect()
 }

@@ -395,7 +395,6 @@ impl Reference {
         })?;
         Ok(WindowPixels {
             capture: self.capture,
-            sequence: self.sequence,
             region,
             bytes,
         })
@@ -633,15 +632,10 @@ impl PixelRegion {
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::native) struct WindowPixels {
     capture: CaptureStamp,
-    sequence: u64,
     region: PixelRegion,
     bytes: Vec<u8>,
 }
 impl WindowPixels {
-    pub(in crate::native) fn sequence(&self) -> u64 {
-        self.sequence
-    }
-
     pub(in crate::native) fn matches(
         &self,
         reference: &Reference,
