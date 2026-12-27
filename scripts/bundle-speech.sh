@@ -1,4 +1,10 @@
 #!/bin/bash
+# CI notarization needs the hardened runtime and secure timestamps on every
+# piece of nested code; local builds keep --timestamp=none (stable TCC identity).
+sign_args=(--timestamp=none)
+if [[ "${CODESIGN_HARDENED:-}" == "1" ]]; then
+    sign_args=(--options runtime --timestamp)
+fi
 # Only build-time downloads. The app itself never fetches speech assets.
 set -euo pipefail
 contents="$1"
@@ -25,7 +31,7 @@ checked chinese.zip 8fc4e24c5a6b108d2d0e8466f3c57b1464d5147d927de410b6226de0f1c2
 lib="$contents/Frameworks/libvosk.dylib"
 unzip -p "$cache/vosk.jar" darwin/libvosk.dylib > "$lib"
 chmod 755 "$lib"
-codesign --force --sign "${CODESIGN_IDENTITY:--}" --timestamp=none "$lib"
+codesign --force --sign "${CODESIGN_IDENTITY:--}" "${sign_args[@]}" "$lib"
 # Extract the vosk model once into the build cache; staging then uses APFS
 # clones (zero-copy), so a rebuild needs no extra scratch space on a full disk.
 model="vosk-model-cn-kaldi-multicn-0.15"
@@ -82,7 +88,7 @@ if [[ "$(uname -m)" == arm64 ]]; then
     cp -R "$cache/tts-melo/." "$contents/Resources/tts/"
     for lib in libonnxruntime libsherpa-onnx-c-api; do
         cp "$cache/$lib.dylib" "$contents/Frameworks/"
-        codesign --force --sign "${CODESIGN_IDENTITY:--}" --timestamp=none "$contents/Frameworks/$lib.dylib"
+        codesign --force --sign "${CODESIGN_IDENTITY:--}" "${sign_args[@]}" "$contents/Frameworks/$lib.dylib"
     done
 fi
 
@@ -92,7 +98,7 @@ if [[ "${sdk%%.*}" =~ ^[0-9]+$ ]] && (( ${sdk%%.*} >= 26 )); then
     mkdir -p "$contents/MacOS"
     xcrun --sdk macosx swiftc -parse-as-library -O -target "$(uname -m)-apple-macosx15.0" \
         src/native/voice/AppleSpeech.swift -o "$helper"
-    codesign --force --sign "${CODESIGN_IDENTITY:--}" --timestamp=none "$helper"
+    codesign --force --sign "${CODESIGN_IDENTITY:--}" "${sign_args[@]}" "$helper"
 elif [[ -f "$helper" ]]; then
     mv "$helper" "$cache/wali-apple-speech.previous"
 fi

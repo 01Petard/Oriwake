@@ -1,0 +1,129 @@
+name: Release macOS
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  release:
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            suffix: arm64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            suffix: intel
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: setup macOS keychain
+        run: |
+          set -euo pipefail
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+
+          # 创建临时钥匙串
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          # 导入证书（包含私钥的 .p12）
+          (echo "${{ secrets.APPLE_CERTIFICATE }}" | base64 --decode > certificate.p12) || (echo "${{ secrets.APPLE_CERTIFICATE }}" | base64 -D > certificate.p12)
+          security import certificate.p12 -k "$KEYCHAIN_PATH" -P "${{ secrets.APPLE_CERTIFICATE_PASSWORD }}" -T /usr/bin/codesign -T /usr/bin/security -A
+
+          # 重要：设置钥匙串分区列表，授予 codesign 访问权限
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          # 将钥匙串添加到搜索列表，并设为默认钥匙串
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+          security default-keychain -s "$KEYCHAIN_PATH"
+
+          # 校验：必须至少有一个可用的 codesigning identity，并且与 APPLE_SIGNING_IDENTITY 匹配
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -Fq "${{ secrets.APPLE_SIGNING_IDENTITY }}" || (echo "APPLE_SIGNING_IDENTITY not found in imported keychain identities." && exit 1)
+
+      - name: install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: cache cargo build
+        uses: Swatinem/rust-cache@v2
+
+      # build.sh 完成 cargo build、语音资源打包、Developer ID 签名。
+      # CODESIGN_HARDENED=1 启用 hardened runtime + 安全时间戳（公证必需）。
+      - name: build and sign app
+        env:
+          CODESIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          CODESIGN_HARDENED: '1'
+        run: bash scripts/build.sh
+
+      - name: verify signing
+        run: |
+          codesign --verify --strict --deep dist/WaLi-Skydive.app
+          codesign -d -vv dist/WaLi-Skydive.app
+
+      - name: extract version
+        run: |
+          VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
+              echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version v$VERSION" >&2
+              exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      # 公证前先压缩；notarytool 接受 zip。ditto 保留签名与符号链接。
+      - name: zip app for notarization
+        run: |
+          ditto -c -k --keepParent dist/WaLi-Skydive.app \
+              "WaLi-Skydive-${VERSION}-macos-${{ matrix.suffix }}.zip"
+
+      - name: notarize and staple
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          xcrun notarytool submit "WaLi-Skydive-${VERSION}-macos-${{ matrix.suffix }}.zip" \
+              --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          xcrun stapler staple dist/WaLi-Skydive.app
+          xcrun stapler validate dist/WaLi-Skydive.app
+          spctl -a -t exec -vv dist/WaLi-Skydive.app
+          # 重新打包盖过章的 .app
+          ditto -c -k --keepParent dist/WaLi-Skydive.app \
+              "WaLi-Skydive-${VERSION}-macos-${{ matrix.suffix }}.zip"
+
+      - name: extract release notes
+        if: env.VERSION
+        run: |
+          LAST_TAG="$(git describe --tags --abbrev=0 --match 'v*' --exclude "$GITHUB_REF_NAME" 2>/dev/null || true)"
+          if [[ -n "$LAST_TAG" ]]; then
+              BODY=$(git log "$LAST_TAG"..HEAD --pretty='- %h %s')
+          else
+              BODY=$(git log -n 10 --pretty='- %h %s')
+          fi
+          {
+              echo "body<<NOTES_EOF"
+              echo "$BODY"
+              echo "NOTES_EOF"
+          } >> "$GITHUB_OUTPUT"
+        id: notes
+
+      - name: create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION }}
+          name: WaLi-Skydive v${{ env.VERSION }}
+          body: ${{ steps.notes.outputs.body }}
+          draft: false
+          prerelease: false
+          files: WaLi-Skydive-${{ env.VERSION }}-macos-${{ matrix.suffix }}.zip

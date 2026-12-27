@@ -33,6 +33,12 @@ if [[ -z "$identity" ]]; then
 fi
 export CODESIGN_IDENTITY="$identity"
 echo "signing with: $identity"
+# Local builds keep --timestamp=none for a stable TCC identity. CI notarization
+# sets CODESIGN_HARDENED=1 to require the hardened runtime and a secure timestamp.
+sign_args=(--timestamp=none)
+if [[ "${CODESIGN_HARDENED:-}" == "1" ]]; then
+    sign_args=(--options runtime --timestamp)
+fi
 # Avoid rewriting libraries mapped by a running copy.
 mkdir -p dist
 stage="$(mktemp -d dist/.build.XXXXXXXX)"
@@ -45,11 +51,11 @@ cp target/release/wali-skydive "$app/Contents/MacOS/"
 # Record the compiler output before codesign changes the Mach-O signature.
 # This allows a rebuild to be checked against the installed app bundle.
 shasum -a 256 target/release/wali-skydive > "$app/Contents/Resources/build-source.sha256"
-codesign --force --sign "$identity" --timestamp=none "$app/Contents/MacOS/wali-skydive"
+codesign --force --sign "$identity" "${sign_args[@]}" "$app/Contents/MacOS/wali-skydive"
 for lib in "$app/Contents/Frameworks/"*.dylib; do
-    [[ -f "$lib" ]] && codesign --force --sign "$identity" --timestamp=none "$lib"
+    [[ -f "$lib" ]] && codesign --force --sign "$identity" "${sign_args[@]}" "$lib"
 done
-codesign --force --sign "$identity" --timestamp=none "$app"
+codesign --force --sign "$identity" "${sign_args[@]}" "$app"
 codesign --verify --strict --deep "$app"
 
 if [[ -n "$previous_requirement" && "$previous_requirement" != "$(codesign -d -r- "$app" 2>&1 | grep "^designated =>")" ]]; then
