@@ -29,22 +29,30 @@ extern "C" fn wake(_: *mut c_void) {
     objc2::rc::autoreleasepool(|_| dispatch(|app| guarded_tick(app)));
 }
 
-// 主线程事件处理在 extern "C" 回调里运行：panic 无法跨 FFI unwind，会
-// 直接 abort 整个应用（对话当场消失）。这里捕获后记录并继续，应用状态
-// 的完整范围由各处理器自己保证；panic 详情由全局 hook 落系统日志。
+// 主线程事件处理在 extern "C" 回调里运行：Rust panic 无法跨 FFI unwind，
+// Objective-C NSException 更是 Rust 无法接住的外来异常（__rust_foreign_exception
+// 直接 abort 整个应用，对话当场消失）。这里外层用 objc2 的 @try/@catch 接住
+// NSException，内层 catch_unwind 接住 Rust panic，都只记录并继续；异常详情
+// （含 NSException name/reason/调用栈）由全局 hook 或本处落系统日志。
 fn guarded_tick(app: &mut App) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        app.tick()
+        objc2::exception::catch(std::panic::AssertUnwindSafe(|| app.tick()))
     }));
-    if let Err(panic) = result {
-        let message = if let Some(s) = panic.downcast_ref::<&str>() {
-            (*s).to_owned()
-        } else if let Some(s) = panic.downcast_ref::<String>() {
-            s.clone()
-        } else {
-            "unknown panic payload".to_owned()
-        };
-        super::nslog_line(&format!("[wali-panic] tick survived: {message}"));
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(exception)) => {
+            super::nslog_line(&format!("[wali-panic] tick objc exception: {exception:?}"));
+        }
+        Err(panic) => {
+            let message = if let Some(s) = panic.downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = panic.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic payload".to_owned()
+            };
+            super::nslog_line(&format!("[wali-panic] tick survived: {message}"));
+        }
     }
 }
 // An idle cadence for work that must progress without UI events: the file
