@@ -10,23 +10,81 @@ pub enum Speech {
     Text(String),
 }
 
+// The local recognizer has no context for the name "瓦力" and routinely
+// writes it with a homophone (瓦丽/瓦砾/wa利), or turns "嘿瓦力" into
+// "黑瓦力". Accept those spellings as the same invocation so the wake word
+// works reliably offline; ordinary words that only share one character
+// (瓦解, 瓦片) never match.
+const WAKE_PREFIXES: &[&str] = &["你好", "您好", "嘿", "黑", "嗨", "喂", "哎", "诶"];
+const WAKE_STEMS: &[&str] = &[
+    "hey wali",
+    "小瓦力",
+    "小瓦丽",
+    "wall-e",
+    "wally",
+    "walle",
+    "wali",
+    "小瓦",
+    "瓦力",
+    "瓦丽",
+    "瓦莉",
+    "瓦利",
+    "瓦砾",
+    "瓦里",
+    "瓦立",
+    "瓦粒",
+    "瓦厉",
+    "瓦励",
+    "瓦历",
+    "瓦例",
+    "瓦俐",
+    "瓦栗",
+    "瓦笠",
+    "瓦荔",
+    "娃力",
+    "哇力",
+    "挖力",
+    "袜力",
+    "wa利",
+    "wa力",
+    "wa丽",
+    "wa莉",
+    "wa里",
+    "wa砾",
+];
+fn wake_stem(raw: &str) -> Option<usize> {
+    for stem in WAKE_STEMS {
+        if stem.is_ascii() {
+            if raw.len() >= stem.len()
+                && raw.is_char_boundary(stem.len())
+                && raw[..stem.len()].eq_ignore_ascii_case(stem)
+            {
+                // Don't treat names such as Waline as an invocation.
+                if raw[stem.len()..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+                    continue;
+                }
+                return Some(stem.len());
+            }
+        } else if raw.starts_with(stem) {
+            return Some(stem.len());
+        }
+    }
+    None
+}
+fn wake_tail(tail: &str) -> &str {
+    tail.trim_start_matches(|c: char| c.is_whitespace() || "，,。.!！:：?？、".contains(c))
+}
 pub fn invocation(raw: &str) -> Option<&str> {
     let raw = raw.trim_start();
-    for name in ["嘿瓦力", "你好瓦力", "小瓦", "瓦力", "hey wali", "wali"] {
-        if raw
-            .get(..name.len())
-            .is_some_and(|s| s.eq_ignore_ascii_case(name))
-        {
-            let tail = &raw[name.len()..];
-            // Don't treat names such as Waline as an invocation.
-            if name.is_ascii() && tail.starts_with(|c: char| c.is_ascii_alphabetic()) {
-                continue;
+    if let Some(len) = wake_stem(raw) {
+        return Some(wake_tail(&raw[len..]));
+    }
+    for prefix in WAKE_PREFIXES {
+        if let Some(after) = raw.strip_prefix(prefix) {
+            let rest = wake_tail(after);
+            if let Some(len) = wake_stem(rest) {
+                return Some(wake_tail(&rest[len..]));
             }
-            return Some(
-                tail.trim_start_matches(|c: char| {
-                    c.is_whitespace() || "，,。.!！:：?？".contains(c)
-                }),
-            );
         }
     }
     None
@@ -258,6 +316,39 @@ mod tests {
         assert!(invocation("WALI，打开计算器").is_some());
         assert!(invocation("打开瓦力 API").is_none());
         assert!(invocation("Waline 网站").is_none());
+    }
+    #[test]
+    fn recognizer_homophones_still_invoke_the_wake_word() {
+        for (spoken, tail) in [
+            ("瓦丽", ""),
+            ("wa利", ""),
+            ("瓦砾", ""),
+            ("娃力", ""),
+            ("黑瓦力", ""),
+            ("你好，瓦丽", ""),
+            ("嘿，瓦力", ""),
+            ("瓦丽别读了", "别读了"),
+            ("瓦砾停止任务", "停止任务"),
+            ("瓦丽，帮我打开计算器", "帮我打开计算器"),
+            ("你好，瓦丽，打开计算器", "打开计算器"),
+            ("小瓦丽，继续", "继续"),
+            ("WaLi，打开计算器", "打开计算器"),
+        ] {
+            assert_eq!(invocation(spoken), Some(tail), "{spoken}");
+        }
+        for ordinary in ["瓦解", "瓦片有什么用途", "瓷砖"] {
+            assert!(invocation(ordinary).is_none(), "{ordinary}");
+        }
+        let mut gate = Attention::default();
+        assert_eq!(
+            gate.hear("瓦丽", Duration::ZERO, true, false),
+            Speech::Wake
+        );
+        assert!(!gate.awaiting_invocation());
+        assert_eq!(
+            gate.hear("瓦砾，别读了", Duration::ZERO, true, true),
+            Speech::Silence
+        );
     }
     #[test]
     fn follow_up_after_long_answer_does_not_require_wake_word() {
