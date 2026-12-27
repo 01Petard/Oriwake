@@ -381,6 +381,11 @@ pub unsafe fn build() -> App {
     if let Err(e) = app.init_archive() {
         app.history_error(&e)
     }
+    // Normal launches prepare the speech engines while the window settles, so
+    // the first spoken reply does not also pay for loading the TTS model.
+    if super::cli_args().len() == 1 && app.settings.speak_enabled {
+        app.reader.prewarm();
+    }
     app.refresh_surface();
     let used: bool = {
         let key = ns("useIsland");

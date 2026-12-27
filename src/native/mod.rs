@@ -401,6 +401,9 @@ impl App {
     // sync: whenever playback has speakable work (buffered or queued) the
     // answering side holds an active reply the recognizer can interrupt.
     unsafe fn feed_reply(&mut self, text: &str, done: bool) {
+        if !text.is_empty() && self.settings.speak_enabled {
+            self.reader.prewarm();
+        }
         self.playback.feed(text, done);
         if self.playback.has_pending() || self.resume_voice.is_some() {
             self.duplex.reply(text);
@@ -1917,6 +1920,9 @@ pub fn run() {
                 let text = cli.get(2).expect("合成文本");
                 let out = cli.get(3).expect("输出 wav 路径");
                 return voice::tts::check(text, out);
+            }
+            if arg(1) == Some("--check-reading-flow") {
+                return voice::check_reading();
             }
             if cli.iter().any(|s| s == "--vision-bench") {
                 return vision_bench::bench();

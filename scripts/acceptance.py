@@ -178,6 +178,14 @@ SCENARIOS = [
         "timeout": 100,
     },
     {
+        "id": "reading-flow",
+        "title": "连续朗读（断句清理 / 首音延迟 / 并行预取合成 / 无间断播放）",
+        "mode": "command",
+        "args": ["--check-reading-flow"],
+        "expect": "连续朗读验证通过",
+        "timeout": 120,
+    },
+    {
         "id": "chinese-adaptation",
         "title": "中国应用与模型适配矩阵（中文控件/拼音输入/弹窗/文件回读/网络波动，按模型×应用版本×系统版本记录）",
         "mode": "command",

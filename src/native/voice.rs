@@ -331,122 +331,571 @@ pub(super) fn speech_fragment(s: &str) -> bool {
 pub(super) fn draft_timed_out(offline: bool, since_partial_ms: u128) -> bool {
     since_partial_ms > if offline { 1300 } else { 650 }
 }
-// The spoken-reply output path. Neural generation (MeloTTS via sherpa-onnx)
-// runs off-thread and the finished waveform is promoted to an AVAudioPlayer
-// on the main thread; the system synthesizer remains the fallback when the
-// model is missing. `speak` never blocks the main thread.
-use std::{ffi::CString, sync::mpsc, sync::OnceLock};
+// The spoken-reply output path. MeloTTS runs on a small pool of background
+// workers; each worker streams PCM chunks back as they are synthesized and
+// the main thread feeds a single AVAudioPlayerNode, so consecutive sentences
+// queue without waiting for each synthesis to finish. The system synthesizer
+// remains the fallback when the model is missing. `speak` never blocks the
+// main thread.
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::mpsc;
+
+const TTS_WORKERS: usize = 2;
+// Start speaking only once this much audio is buffered, or shortly after a
+// short reply has fully rendered, so a small first chunk never starves.
+const PREBUFFER_SECS: f64 = 0.6;
+const IDLE_START_MS: u128 = 350;
+const MAX_SYNTH_JOBS: usize = 4;
+const MAX_PENDING_BUFFERS: usize = 12;
+
+enum WorkerMsg {
+    Ready { ok: bool, worker: usize },
+    Chunk { seq: u64, epoch: u64, rate: i32, samples: Vec<f32> },
+    Finished { seq: u64, epoch: u64 },
+}
+struct Job {
+    seq: u64,
+    epoch: u64,
+    text: String,
+}
+struct SynthPool {
+    tx: mpsc::Sender<Job>,
+}
+struct JobState {
+    seq: u64,
+    text: String,
+    done: bool,
+    queued: Vec<(Vec<f32>, i32)>,
+}
+struct AudioOut {
+    engine: Retained<AnyObject>,
+    node: Retained<AnyObject>,
+    format: Retained<AnyObject>,
+    rate: i32,
+    running: bool,
+}
+impl AudioOut {
+    unsafe fn open(rate: i32) -> Option<Self> {
+        let engine: Retained<AnyObject> = msg_send![class!(AVAudioEngine), new];
+        let node: Retained<AnyObject> = msg_send![class!(AVAudioPlayerNode), new];
+        let alloc: Allocated<AnyObject> = msg_send![class!(AVAudioFormat), alloc];
+        let format: Option<Retained<AnyObject>> =
+            msg_send![alloc, initStandardFormatWithSampleRate: rate as f64, channels: 1u32];
+        let format = format?;
+        let _: () = msg_send![&*engine, attachNode:&*node];
+        let mixer: Obj = msg_send![&*engine, mainMixerNode];
+        if mixer.is_null() {
+            return None;
+        }
+        let _: () = msg_send![&*engine, connect:&*node to:mixer format:&*format];
+        let ok: Bool = msg_send![&*engine, startAndReturnError: std::ptr::null_mut::<Obj>()];
+        if !ok.as_bool() {
+            return None;
+        }
+        Some(Self {
+            engine,
+            node,
+            format,
+            rate,
+            running: true,
+        })
+    }
+    unsafe fn ensure_running(&mut self) -> bool {
+        if self.running {
+            let on: Bool = msg_send![&*self.engine, isRunning];
+            if on.as_bool() {
+                return true;
+            }
+        }
+        let ok: Bool = msg_send![&*self.engine, startAndReturnError: std::ptr::null_mut::<Obj>()];
+        self.running = ok.as_bool();
+        self.running
+    }
+    unsafe fn schedule(
+        &self,
+        samples: &[f32],
+        pending: &Arc<AtomicUsize>,
+        cancel: &Arc<AtomicU64>,
+        epoch: u64,
+    ) -> bool {
+        let alloc: Allocated<AnyObject> = msg_send![class!(AVAudioPCMBuffer), alloc];
+        let buf: Option<Retained<AnyObject>> =
+            msg_send![alloc, initWithPCMFormat:&*self.format, frameCapacity:samples.len() as u32];
+        let Some(buf) = buf else {
+            return false;
+        };
+        let _: () = msg_send![&*buf, setFrameLength:samples.len() as u32];
+        let data: *const *mut f32 = msg_send![&*buf, floatChannelData];
+        if data.is_null() || (*data).is_null() {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(samples.as_ptr(), *data, samples.len());
+        let pending = pending.clone();
+        let cancel = cancel.clone();
+        let callback = RcBlock::new(move |_: isize| {
+            if cancel.load(Ordering::Acquire) == epoch {
+                let _ = pending.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(1))
+                });
+            }
+        });
+        let _: () = msg_send![&*self.node,
+            scheduleBuffer:&*buf
+            completionCallbackType:2isize
+            completionHandler:&*callback];
+        true
+    }
+    unsafe fn halt(&mut self) {
+        let _: () = msg_send![&*self.node, stop];
+        let _: () = msg_send![&*self.engine, stop];
+        self.running = false;
+    }
+}
+pub(super) struct ReadingProgress {
+    pub playing: bool,
+    pub pending: usize,
+    pub jobs: usize,
+    pub underruns: usize,
+    pub audio_secs: f64,
+}
 pub(super) struct Reader {
     speaker: Obj,
-    engine: OnceLock<Option<Arc<tts::Engine>>>,
-    player: Option<Retained<AnyObject>>,
-    chunks: Option<mpsc::Receiver<Vec<u8>>>,
-    cancel: Arc<AtomicBool>,
+    epoch: u64,
+    cancel: Arc<AtomicU64>,
+    pool: Option<SynthPool>,
+    msg_rx: Option<mpsc::Receiver<WorkerMsg>>,
+    workers: usize,
+    ready_ok: usize,
+    ready_failures: usize,
+    next_seq: u64,
+    jobs: VecDeque<JobState>,
+    out: Option<AudioOut>,
+    pending_buffers: Arc<AtomicUsize>,
+    playing: bool,
+    buffered: f64,
+    starved: bool,
+    underruns: usize,
+    audio_secs: f64,
+    idle_since: Option<Instant>,
+    fallback: bool,
+    fallback_queue: VecDeque<String>,
 }
 impl Reader {
     pub unsafe fn new(speaker: Obj) -> Self {
         Self {
             speaker,
-            engine: OnceLock::new(),
-            player: None,
-            chunks: None,
-            cancel: Arc::new(AtomicBool::new(false)),
+            epoch: 0,
+            cancel: Arc::new(AtomicU64::new(0)),
+            pool: None,
+            msg_rx: None,
+            workers: 0,
+            ready_ok: 0,
+            ready_failures: 0,
+            next_seq: 1,
+            jobs: VecDeque::new(),
+            out: None,
+            pending_buffers: Arc::new(AtomicUsize::new(0)),
+            playing: false,
+            buffered: 0.0,
+            starved: false,
+            underruns: 0,
+            audio_secs: 0.0,
+            idle_since: None,
+            fallback: false,
+            fallback_queue: VecDeque::new(),
         }
     }
-    // Returns true while a reply is being synthesized or played. Finished
-    // generations are promoted to the player here.
-    pub unsafe fn busy(&mut self) -> bool {
-        if let Some(rx) = &self.chunks {
-            match rx.try_recv() {
-                Ok(data) => {
-                    self.chunks = None;
-                    let bytes: Obj = msg_send![class!(NSData),
-                        dataWithBytes: data.as_ptr(), length: data.len()];
-                    let alloc: Allocated<AnyObject> = msg_send![class!(AVAudioPlayer), alloc];
-                    let player: Option<Retained<AnyObject>> = msg_send![alloc,
-                        initWithData: &*bytes, error: std::ptr::null_mut::<Obj>()];
-                    if let Some(player) = player {
-                        let ok: Bool = msg_send![&player, play];
-                        if ok.as_bool() {
-                            self.player = Some(player);
-                            return true;
+    // Open the TTS engines in the background before the first sentence is
+    // ready, so model loading overlaps with the model's own streaming reply.
+    pub unsafe fn prewarm(&mut self) {
+        if self.pool.is_some() || self.fallback {
+            return;
+        }
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let (msg_tx, msg_rx) = mpsc::channel::<WorkerMsg>();
+        let shared = Arc::new(Mutex::new(job_rx));
+        let mut workers = 0usize;
+        for worker in 0..TTS_WORKERS {
+            let shared = shared.clone();
+            let tx = msg_tx.clone();
+            let cancel = self.cancel.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("wali-tts-{worker}"))
+                .spawn(move || {
+                    let engine = tts::Engine::open().map(Arc::new);
+                    if worker == 0 && engine.is_some() {
+                        eprintln!("TTS: neural (MeloTTS zh-en)");
+                    }
+                    let _ = tx.send(WorkerMsg::Ready {
+                        ok: engine.is_some(),
+                        worker,
+                    });
+                    let Some(engine) = engine else { return };
+                    let rate = engine.sample_rate();
+                    loop {
+                        let job = {
+                            let rx = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            rx.recv()
+                        };
+                        let Ok(job) = job else { break };
+                        if cancel.load(Ordering::Acquire) != job.epoch {
+                            let _ = tx.send(WorkerMsg::Finished {
+                                seq: job.seq,
+                                epoch: job.epoch,
+                            });
+                            continue;
                         }
-                        return false;
+                        let _ = engine.speak(&job.text, tts::RATE, |pcm| {
+                            if cancel.load(Ordering::Acquire) != job.epoch {
+                                return false;
+                            }
+                            tx.send(WorkerMsg::Chunk {
+                                seq: job.seq,
+                                epoch: job.epoch,
+                                rate,
+                                samples: pcm.to_vec(),
+                            })
+                            .is_ok()
+                        });
+                        let _ = tx.send(WorkerMsg::Finished {
+                            seq: job.seq,
+                            epoch: job.epoch,
+                        });
                     }
-                    return false;
-                }
-                Err(mpsc::TryRecvError::Empty) => return true,
-                Err(mpsc::TryRecvError::Disconnected) => self.chunks = None,
-            }
-        }
-        if let Some(player) = &self.player {
-            let playing: Bool = msg_send![player, isPlaying];
-            if playing.as_bool() {
-                return true;
-            }
-            self.player = None;
-        }
-        let speaking: Bool = msg_send![self.speaker, isSpeaking];
-        speaking.as_bool()
-    }
-    // Start rendering `part`. Returns false only when nothing can speak it.
-    pub unsafe fn speak(&mut self, part: &str) -> bool {
-        self.cancel.store(false, Ordering::Release);
-        self.player = None;
-        let engine = self.engine.get_or_init(|| {
-            let opened = tts::Engine::open().map(Arc::new);
-            eprintln!(
-                "TTS: {}",
-                if opened.is_some() {
-                    "neural (MeloTTS zh-en)"
-                } else {
-                    "system voice"
-                }
-            );
-            opened
-        });
-        let Some(engine) = engine else {
-            let ok: Bool = msg_send![self.speaker, startSpeakingString:&*ns(part)];
-            return ok.as_bool();
-        };
-        let Ok(text) = CString::new(part) else {
-            return false;
-        };
-        let text = text.to_str().expect("CString 来自 &str").to_owned();
-        let (tx, rx) = mpsc::channel();
-        let cancel = self.cancel.clone();
-        let engine = engine.clone();
-        let spawned = std::thread::Builder::new()
-            .name("wali-tts".into())
-            .spawn(move || {
-                let rate = engine.sample_rate();
-                let mut buf: Vec<f32> = Vec::new();
-                let mut aborted = false;
-                engine.speak(&text, tts::RATE, |pcm| {
-                    if cancel.load(Ordering::Relaxed) {
-                        aborted = true;
-                        return false;
-                    }
-                    buf.extend_from_slice(pcm);
-                    true
                 });
-                if !aborted && !buf.is_empty() {
-                    let _ = tx.send(tts::wav(&buf, rate));
-                }
-            });
-        if spawned.is_err() {
-            return false;
+            if spawned.is_ok() {
+                workers += 1;
+            }
         }
-        self.chunks = Some(rx);
+        if workers == 0 {
+            self.enter_fallback();
+            return;
+        }
+        self.workers = workers;
+        self.pool = Some(SynthPool { tx: job_tx });
+        self.msg_rx = Some(msg_rx);
+    }
+    // Block until the prewarmed engines finish loading (used by the synthetic
+    // reading check; the interactive app lets this happen during startup).
+    pub unsafe fn warm(&mut self) -> bool {
+        self.prewarm();
+        let start = Instant::now();
+        while !self.fallback && self.ready_ok < self.workers && start.elapsed().as_secs() < 15 {
+            if self.pool.is_none() {
+                break;
+            }
+            self.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        self.ready_ok > 0 && !self.fallback
+    }
+    // Room for another sentence while keeping synthesis bounded ahead of play.
+    pub fn wants_more(&self) -> bool {
+        self.jobs.len() < MAX_SYNTH_JOBS
+            && self.pending_buffers.load(Ordering::Acquire) < MAX_PENDING_BUFFERS
+    }
+    pub fn progress(&self) -> ReadingProgress {
+        ReadingProgress {
+            playing: self.playing,
+            pending: self.pending_buffers.load(Ordering::Acquire),
+            jobs: self.jobs.len(),
+            underruns: self.underruns,
+            audio_secs: self.audio_secs,
+        }
+    }
+    unsafe fn enter_fallback(&mut self) {
+        if self.fallback {
+            return;
+        }
+        self.fallback = true;
+        eprintln!("TTS: system voice");
+        let pending: Vec<String> = self.jobs.drain(..).map(|j| j.text).collect();
+        // Invalidate any in-flight neural job so its late chunks are ignored.
+        self.epoch = self.epoch.wrapping_add(1);
+        self.cancel.store(self.epoch, Ordering::Release);
+        for text in pending {
+            self.fallback_queue.push_back(text);
+        }
+        self.buffered = 0.0;
+        self.playing = false;
+        self.idle_since = None;
+        self.pending_buffers.store(0, Ordering::Release);
+        if let Some(out) = &mut self.out {
+            out.halt();
+        }
+    }
+    unsafe fn drive_fallback(&mut self) {
+        loop {
+            let speaking: Bool = msg_send![self.speaker, isSpeaking];
+            if speaking.as_bool() {
+                break;
+            }
+            let Some(next) = self.fallback_queue.pop_front() else {
+                break;
+            };
+            let ok: Bool = msg_send![self.speaker, startSpeakingString:&*ns(&next)];
+            if !ok.as_bool() {
+                continue;
+            }
+            break;
+        }
+    }
+    // Enqueue `part` for synthesis and playback. Returns false only when
+    // nothing can speak it. Never blocks on synthesis or audio hardware.
+    pub unsafe fn speak(&mut self, part: &str) -> bool {
+        let text = part.trim();
+        if text.is_empty() {
+            return true;
+        }
+        if self.fallback {
+            self.fallback_queue.push_back(text.to_owned());
+            return true;
+        }
+        self.prewarm();
+        if self.fallback {
+            self.fallback_queue.push_back(text.to_owned());
+            return true;
+        }
+        if self.pool.is_none() {
+            self.enter_fallback();
+            self.fallback_queue.push_back(text.to_owned());
+            return true;
+        }
+        // A fresh burst starts from a stopped node so the prebuffer threshold
+        // applies to the first words instead of leaking them out immediately.
+        if self.jobs.is_empty()
+            && self.pending_buffers.load(Ordering::Acquire) == 0
+            && self.playing
+        {
+            self.playing = false;
+            self.buffered = 0.0;
+            if let Some(out) = &mut self.out {
+                out.halt();
+            }
+        }
+        let seq = self.next_seq;
+        let sent = self
+            .pool
+            .as_ref()
+            .is_some_and(|p| {
+                p.tx.send(Job {
+                    seq,
+                    epoch: self.epoch,
+                    text: text.to_owned(),
+                })
+                .is_ok()
+            });
+        if !sent {
+            self.enter_fallback();
+            self.fallback_queue.push_back(text.to_owned());
+            return true;
+        }
+        self.next_seq += 1;
+        self.jobs.push_back(JobState {
+            seq,
+            text: text.to_owned(),
+            done: false,
+            queued: Vec::new(),
+        });
+        self.idle_since = None;
         true
     }
-    pub unsafe fn stop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
-        self.chunks = None;
-        if let Some(player) = &self.player {
-            let _: () = msg_send![player, stop];
+    // Drain worker events, schedule audio and maintain playback state.
+    pub unsafe fn poll(&mut self) {
+        let mut msgs = Vec::new();
+        if let Some(rx) = &self.msg_rx {
+            for _ in 0..512 {
+                match rx.try_recv() {
+                    Ok(m) => msgs.push(m),
+                    Err(_) => break,
+                }
+            }
         }
-        self.player = None;
+        for msg in msgs {
+            self.on_message(msg);
+        }
+        if self.fallback {
+            self.drive_fallback();
+        }
+        let pending = self.pending_buffers.load(Ordering::Acquire);
+        if self.playing && !self.fallback {
+            if pending == 0 && !self.jobs.is_empty() {
+                if !self.starved {
+                    self.starved = true;
+                    self.underruns += 1;
+                }
+            } else if pending > 0 {
+                self.starved = false;
+            }
+        }
+        self.maybe_start();
+        if self.playing && self.jobs.is_empty() && self.pending_buffers.load(Ordering::Acquire) == 0
+        {
+            self.playing = false;
+            self.buffered = 0.0;
+            self.starved = false;
+            if let Some(out) = &mut self.out {
+                out.halt();
+            }
+        }
+        let pending = self.pending_buffers.load(Ordering::Acquire);
+        if pending == 0 {
+            self.idle_since = None;
+        } else if !self.playing && !self.fallback && self.jobs.is_empty() {
+            match self.idle_since {
+                None => self.idle_since = Some(Instant::now()),
+                Some(since) if since.elapsed().as_millis() >= IDLE_START_MS => {
+                    if let Some(out) = &mut self.out {
+                        if out.ensure_running() {
+                            let _: () = msg_send![&*out.node, play];
+                            self.playing = true;
+                            self.buffered = 0.0;
+                            self.idle_since = None;
+                        }
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    unsafe fn on_message(&mut self, msg: WorkerMsg) {
+        match msg {
+            WorkerMsg::Ready { ok, .. } => {
+                if ok {
+                    self.ready_ok += 1;
+                } else {
+                    self.ready_failures += 1;
+                    if !self.fallback && self.ready_failures >= self.workers {
+                        self.enter_fallback();
+                    }
+                }
+            }
+            WorkerMsg::Chunk {
+                seq,
+                epoch,
+                rate,
+                samples,
+            } => {
+                if epoch != self.epoch {
+                    return;
+                }
+                let Some(pos) = self.jobs.iter().position(|j| j.seq == seq) else {
+                    return;
+                };
+                if pos == 0 {
+                    self.schedule_chunk(samples, rate);
+                } else if let Some(job) = self.jobs.get_mut(pos) {
+                    job.queued.push((samples, rate));
+                }
+            }
+            WorkerMsg::Finished { seq, epoch } => {
+                if epoch != self.epoch {
+                    return;
+                }
+                let Some(pos) = self.jobs.iter().position(|j| j.seq == seq) else {
+                    return;
+                };
+                self.jobs[pos].done = true;
+                self.drain_finished();
+            }
+        }
+    }
+    // Chunks of later sentences wait in their slot until every earlier
+    // sentence has been handed to the player, keeping spoken order exact.
+    unsafe fn drain_finished(&mut self) {
+        loop {
+            let Some(front) = self.jobs.front_mut() else {
+                break;
+            };
+            if front.queued.is_empty() && !front.done {
+                break;
+            }
+            let chunks = std::mem::take(&mut front.queued);
+            let done = front.done;
+            for (samples, rate) in chunks {
+                self.schedule_chunk(samples, rate);
+            }
+            if done {
+                self.jobs.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+    unsafe fn schedule_chunk(&mut self, samples: Vec<f32>, rate: i32) {
+        if samples.is_empty() || rate <= 0 || self.fallback {
+            return;
+        }
+        if self.out.as_ref().is_none_or(|o| o.rate != rate) {
+            self.out = AudioOut::open(rate);
+            if self.out.is_none() {
+                self.enter_fallback();
+                return;
+            }
+        }
+        let Some(out) = &self.out else { return };
+        let secs = samples.len() as f64 / rate as f64;
+        self.pending_buffers.fetch_add(1, Ordering::AcqRel);
+        if !out.schedule(
+            &samples,
+            &self.pending_buffers,
+            &self.cancel,
+            self.epoch,
+        ) {
+            self.pending_buffers
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(1))
+                })
+                .ok();
+            self.enter_fallback();
+            return;
+        }
+        self.audio_secs += secs;
+        if !self.playing {
+            self.buffered += secs;
+        }
+    }
+    unsafe fn maybe_start(&mut self) {
+        if self.playing || self.fallback {
+            return;
+        }
+        if self.pending_buffers.load(Ordering::Acquire) == 0
+            || self.buffered < PREBUFFER_SECS
+        {
+            return;
+        }
+        let Some(out) = &mut self.out else { return };
+        if out.ensure_running() {
+            let _: () = msg_send![&*out.node, play];
+            self.playing = true;
+            self.buffered = 0.0;
+            self.idle_since = None;
+        }
+    }
+    // Returns true while a reply is still being synthesized or played.
+    pub unsafe fn busy(&mut self) -> bool {
+        self.poll();
+        if self.fallback {
+            self.drive_fallback();
+            let speaking: Bool = msg_send![self.speaker, isSpeaking];
+            return !self.fallback_queue.is_empty() || speaking.as_bool();
+        }
+        !self.jobs.is_empty() || self.pending_buffers.load(Ordering::Acquire) > 0
+    }
+    pub unsafe fn stop(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.cancel.store(self.epoch, Ordering::Release);
+        self.jobs.clear();
+        self.fallback_queue.clear();
+        self.buffered = 0.0;
+        self.playing = false;
+        self.starved = false;
+        self.idle_since = None;
+        self.pending_buffers.store(0, Ordering::Release);
+        if let Some(out) = &mut self.out {
+            out.halt();
+        }
         let _: () = msg_send![self.speaker, stopSpeaking];
     }
 }
@@ -454,6 +903,70 @@ impl Drop for Reader {
     fn drop(&mut self) {
         unsafe { self.stop() };
     }
+}
+// Synthetic-only check: no microphone, no screen access. Splits a reply the
+// way the chat does, streams it through the real neural voice and measures
+// time to first sound, total audio, gaps and starvation.
+pub(super) unsafe fn check_reading() {
+    let speaker: Retained<AnyObject> = msg_send![class!(NSSpeechSynthesizer), new];
+    let speaker = Retained::into_raw(speaker);
+    let mut reader = Reader::new(speaker);
+    let reply = "你好！我是 WaLi 的即时对话助手，可以：\n• 日常问答、解释概念、写作、翻译、总结、头脑风暴\n• 陪你讨论问题、帮你整理思路\n• 在你直接描述指令后，操作桌面应用；是否完成以本机回执为准\n\n目前没有正在执行的任务。之前有几项未完成或被中断的事项（打开计算器算 1+1、做英语讲解 PPT、打断朗读核验等），需要继续的话直接告诉我具体指令即可。";
+    let mut playback = crate::dialogue::Playback::default();
+    playback.feed(reply, true);
+    let parts: Vec<String> = std::iter::from_fn(|| playback.next()).collect();
+    assert!(parts.len() >= 6, "断句过少: {}", parts.len());
+    let warm_start = Instant::now();
+    assert!(reader.warm(), "TTS 引擎不可用");
+    println!("TTS 引擎预热 {} ms", warm_start.elapsed().as_millis());
+    let start = Instant::now();
+    for part in &parts {
+        assert!(reader.speak(part), "无法开始朗读");
+    }
+    let mut first_audio_ms: Option<u128> = None;
+    let mut ended = false;
+    while start.elapsed().as_secs() < 90 {
+        let p = reader.progress();
+        if p.playing && first_audio_ms.is_none() {
+            first_audio_ms = Some(start.elapsed().as_millis());
+        }
+        if !reader.busy() {
+            ended = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(ended, "朗读超时");
+    let elapsed = start.elapsed().as_secs_f64();
+    let p = reader.progress();
+    let first_ms = first_audio_ms.expect("没有开始播放");
+    let gaps_ms = ((elapsed - first_ms as f64 / 1000.0 - p.audio_secs) * 1000.0).max(0.0);
+    for part in &parts {
+        println!("  · {part}");
+    }
+    println!(
+        "断句 {} 段；首音 {} ms；音频 {:.2}s；总时长 {:.2}s；间断 {:.0} ms；欠载 {} 次",
+        parts.len(),
+        first_ms,
+        p.audio_secs,
+        elapsed,
+        gaps_ms,
+        p.underruns
+    );
+    assert!(first_ms < 3000, "首音过慢: {first_ms} ms");
+    assert!(
+        gaps_ms < 900.0,
+        "朗读间断过长: {gaps_ms:.0} ms（欠载 {} 次）",
+        p.underruns
+    );
+    println!(
+        "连续朗读验证通过：断句 {} 段 · 首音 {} ms · 音频 {:.2}s · 总时长 {:.2}s · 间断 {:.0} ms",
+        parts.len(),
+        first_ms,
+        p.audio_secs,
+        elapsed,
+        gaps_ms
+    );
 }
 impl App {
     pub(super) unsafe fn input_tick(&mut self) {
@@ -723,36 +1236,13 @@ impl App {
         if let Some(voice) = &self.voice {
             voice.onset.store(false, Ordering::Release);
         }
-        self.reader.busy();
-        if let Some(start) = self.resume_voice {
-            if start.elapsed().as_millis() < 180 {
-                return;
-            }
-            if self.reader.busy() {
-                return;
-            }
-            self.resume_voice = None;
-            if self.mic_on {
-                self.attention.refresh(self.attention_clock.elapsed());
-                self.last_input = Instant::now();
-            }
-            self.echo_tail = Some(Instant::now());
-            if self.voice.is_some()
-                && !self.session.busy
-                && !self.conversation.session.busy
-                && self.job.is_none()
-            {
-                set(
-                    self.status,
-                    if self.attention.awaiting_invocation() {
-                        "正在听 · 请以「瓦力」开头继续"
-                    } else {
-                        "正在听 · 可以继续提问"
-                    },
-                )
-            }
-        }
-        if let Some(part) = self.playback.next() {
+        self.reader.poll();
+        // Hand queued sentences to the synthesizer ahead of playback so the
+        // next sentence renders while the current one is still being spoken.
+        while self.reader.wants_more() {
+            let Some(part) = self.playback.next() else {
+                break;
+            };
             let live = self.voice.as_ref().is_some_and(|l| l.processed);
             let requires_invocation = self.job.is_some()
                 || self.suspended.is_some()
@@ -797,10 +1287,38 @@ impl App {
                     },
                 );
             }
-        } else {
-            // The queue is drained: if the last sentence has finished reading
-            // (resume_voice cleared in the branch above) the answering side
-            // is done with this reply.
+        }
+        if let Some(start) = self.resume_voice {
+            if start.elapsed().as_millis() < 180 {
+                return;
+            }
+            if self.reader.busy() {
+                return;
+            }
+            self.resume_voice = None;
+            if self.mic_on {
+                self.attention.refresh(self.attention_clock.elapsed());
+                self.last_input = Instant::now();
+            }
+            self.echo_tail = Some(Instant::now());
+            if self.voice.is_some()
+                && !self.session.busy
+                && !self.conversation.session.busy
+                && self.job.is_none()
+            {
+                set(
+                    self.status,
+                    if self.attention.awaiting_invocation() {
+                        "正在听 · 请以「瓦力」开头继续"
+                    } else {
+                        "正在听 · 可以继续提问"
+                    },
+                );
+            }
+        }
+        // The queue is drained: if the last sentence has finished reading the
+        // answering side is done with this reply.
+        if !self.reader.busy() && !self.playback.has_pending() {
             if self.duplex.active_reply().is_some() && self.resume_voice.is_none() {
                 self.duplex.reply_done();
             }
@@ -816,7 +1334,6 @@ impl App {
         }
     }
 }
-
 // The tap supplies a non-interleaved AVAudioPCMBuffer owned by AVAudioEngine.
 unsafe fn channel(pcm: &AnyObject) -> &[f32] {
     let n: u32 = msg_send![pcm, frameLength];
