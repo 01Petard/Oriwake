@@ -1544,7 +1544,14 @@ pub(in crate::native) unsafe fn window_available(pid: i32) -> Result<bool, Strin
         }
         let app = Owned(app_ptr);
         AXUIElementSetMessagingTimeout(app.0, 0.12);
-        let valid = |window: Obj| !window.is_null() && pilot::frame_of(window).is_some();
+        // 最小化的窗口在 AX 里有 frame，但不在 CG on-screen 列表里（执行器
+        // 核验用 kCGWindowListOptionOnScreenOnly），若不排除会带着一个最小化
+        // 窗口提前放行，后续每一步动作都被 BLOCKED_WINDOW_NOT_READY 拒绝。
+        let valid = |window: Obj| {
+            !window.is_null()
+                && pilot::frame_of(window).is_some()
+                && !boolean(window, "AXMinimized").unwrap_or(false)
+        };
         if let Some(focused) = attr(app.0, "AXFocusedWindow")
             && valid(focused.0)
         {
@@ -1562,6 +1569,52 @@ pub(in crate::native) unsafe fn window_available(pid: i32) -> Result<bool, Strin
             }
         }
         Ok(pilot::has_visible_window(pid))
+    })
+}
+
+// 还原目标应用被最小化的窗口。activate 只把应用拉到前台，不会还原 Dock 里的
+// 最小化窗口；而执行器侧的 CG on-screen 核验看不到最小化窗口，会在「已打开
+// 应用」之后以 BLOCKED_WINDOW_NOT_READY 拒绝全部后续步骤。对已核实的目标
+// 应用执行 AXDeminiaturize 是可逆的标准界面操作。
+pub(in crate::native) unsafe fn unminimize_windows(pid: i32) -> usize {
+    unsafe extern "C" {
+        fn AXUIElementCreateApplication(pid: i32) -> Obj;
+        fn AXUIElementSetMessagingTimeout(el: Obj, timeout: f32);
+        fn AXUIElementPerformAction(el: Obj, action: Obj) -> i32;
+    }
+    if !settled() {
+        return 0;
+    }
+    objc2::rc::autoreleasepool(|_| unsafe {
+        controls::awaken_accessibility(pid);
+        let app_ptr = AXUIElementCreateApplication(pid);
+        if app_ptr.is_null() {
+            return 0;
+        }
+        let app = Owned(app_ptr);
+        AXUIElementSetMessagingTimeout(app.0, 0.12);
+        let Some(windows) = attr(app.0, "AXWindows") else {
+            return 0;
+        };
+        if CFGetTypeID(windows.0) != CFArrayGetTypeID() {
+            return 0;
+        }
+        let count: usize = msg_send![windows.0, count];
+        let mut restored = 0;
+        for i in 0..count.min(32) {
+            let window: Obj = msg_send![windows.0, objectAtIndex:i];
+            if window.is_null() || !boolean(window, "AXMinimized").unwrap_or(false) {
+                continue;
+            }
+            if AXUIElementPerformAction(
+                window,
+                Retained::as_ptr(&ns("AXDeminiaturize")) as Obj,
+            ) == 0
+            {
+                restored += 1;
+            }
+        }
+        restored
     })
 }
 

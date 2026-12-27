@@ -248,7 +248,7 @@ pub fn schemas() -> Value {
         ),
         func(
             crate::workbook::TOOL,
-            "在桌面新建带原生可编辑图表的工作簿并交给 Microsoft Excel 打开。仅限用户要求新建 Excel 图表。保留原始数据，用户允许模拟时才用示例数据并设 sample=true。",
+            "在桌面新建带原生可编辑图表的工作簿并交给 Microsoft Excel 打开。用户要求把数据做成 Excel 图表时调用；只是询问做法或明确说不要时不要调用。保留原始数据，用户允许模拟时才用示例数据并设 sample=true。",
             json!({
                 "title":{"type":"string","description":"简短标题，不含路径或扩展名"},
                 "kind":{"type":"string","enum":["column","bar","line","pie"]},
@@ -264,7 +264,7 @@ pub fn schemas() -> Value {
         ),
         func(
             crate::workbook::TABLE_TOOL,
-            "在桌面新建普通 .xlsx 表格，校验文件内容后返回路径。用已核实资料填表，来源可单列。仅用于未指定现有工作簿的 Excel 交付。",
+            "在桌面新建普通 .xlsx 表格，校验文件内容后返回路径。用户要把资料整理/发送/保存成新的 Excel 表格时调用，口语说法（发到、放到、存到、记成 Excel 等）都算。表格数据必须来自本轮已取得的资料或用户给出的内容，不在对话中时先搜索或读取核实，不要凭记忆填数。用户只是询问做法、明确说不要生成文件、或要修改已有工作簿时不要调用，改为文字回答。",
             json!({
                 "title":{"type":"string"},
                 "headers":{"type":"array","items":{"type":"string"}},
@@ -274,7 +274,7 @@ pub fn schemas() -> Value {
         ),
         func(
             crate::presentation::TOOL,
-            "创建并保存可编辑的 PowerPoint .pptx，返回已核对的文件路径和页数。只用于明确请求新制作演示文稿。",
+            "创建并保存可编辑的 PowerPoint .pptx，返回已核对的文件路径和页数。用户要新建演示文稿时调用，口语说法（做个 PPT、整理成幻灯片等）都算；只是询问做法或明确说不要时不要调用。内容依据对话中已取得的资料，资料不足时先搜索核实，不编造。",
             json!({
                 "title":{"type":"string","description":"演示文稿名，不含路径"},
                 "slides":{"type":"array","minItems":1,"maxItems":20,"items":{
@@ -307,7 +307,7 @@ pub fn schemas() -> Value {
         ),
         func(
             crate::word::TOOL,
-            "创建并保存可编辑的 Word .docx 文档，返回已核对的文件路径。只用于明确请求新制作 Word 文档。",
+            "创建并保存可编辑的 Word .docx 文档，返回已核对的文件路径。用户要新建 Word 文档时调用，口语说法（写成文档、发到 Word、整理成 docx 等）都算；只是询问做法或明确说不要时不要调用。内容依据对话中已取得的资料，资料不足时先搜索核实，不编造。",
             json!({
                 "title":{"type":"string","description":"文档文件名，不含路径"},
                 "heading":{"type":"string","description":"文档标题，可省略"},
@@ -3003,24 +3003,13 @@ pub(crate) fn run_report_with_browser_answer<B: Brain, T: Tools>(
                 }));
                 continue;
             }
-            if call.name == crate::presentation::TOOL && !deck_delivery {
-                messages.push(json!({"role":"tool","tool_call_id":call.id,
-                    "content":"未创建文件。此工具需要用户明确要求制作新的 PowerPoint。"}));
-                continue;
-            }
-            if call.name == crate::word::TOOL && !word_delivery {
-                messages.push(json!({"role":"tool","tool_call_id":call.id,
-                    "content":"未创建文件。此工具需要用户明确要求制作新的 Word 文档。"}));
-                continue;
-            }
             if call.name == crate::workbook::TABLE_TOOL
-                && (!table_delivery
-                    || (browser_first
-                        && !browser_evidence
-                        && !has_partial_result_material(&research_material, &research_queries)))
+                && browser_first
+                && !browser_evidence
+                && !has_partial_result_material(&research_material, &research_queries)
             {
                 messages.push(json!({"role":"tool","tool_call_id":call.id,
-                    "content":"未创建表格。需要明确的新工作簿交付意图，并先取得用户要求搜索的资料。"}));
+                    "content":"未创建表格。请先用 browser_search 或 web_search 取得用户要求的资料，再调用 create_excel_table。"}));
                 continue;
             }
             if table_delivery
@@ -7017,6 +7006,49 @@ mod tests {
         );
         assert!(result.contains("资料.xlsx"));
         assert_eq!(receipts.last(), Some(&result));
+    }
+
+    #[test]
+    fn general_mode_allows_table_delivery_without_keyword_hit() {
+        // 词表未命中（「记成一张 Excel 表」不在 table_requested/conversion_tool
+        // 的动词表里）时走通用模式；模型自己判断要建表并调用工具，必须放行。
+        let goal = "帮我把今天的天气记成一张 Excel 表";
+        assert!(!crate::workbook::table_requested(goal));
+        assert_eq!(crate::research::conversion_tool(goal), None);
+        struct GeneralTools(Vec<String>);
+        impl Tools for GeneralTools {
+            fn call(&mut self, name: &str, _: &Value, _: &Cancel) -> Result<String, String> {
+                self.0.push(name.to_owned());
+                match name {
+                    crate::workbook::TABLE_TOOL => Ok("Excel 表格已保存并核对：资料.xlsx".into()),
+                    other => panic!("unexpected tool: {other}"),
+                }
+            }
+        }
+        let mut brain = Script(VecDeque::from([
+            write_turn(
+                "1",
+                crate::workbook::TABLE_TOOL,
+                json!({
+                    "title": "天气", "headers": ["城市", "天气"],
+                    "rows": [["天津", "晴"]]
+                }),
+            ),
+            finish_turn("2", "已生成表格"),
+        ]));
+        let mut tools = GeneralTools(Vec::new());
+        let result = run(
+            &mut brain,
+            &mut tools,
+            goal,
+            None,
+            &Cancel::default(),
+            &mut || None,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(tools.0, [crate::workbook::TABLE_TOOL]);
+        assert!(result.contains("资料.xlsx"));
     }
 
     #[test]

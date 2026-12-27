@@ -228,6 +228,47 @@ fn dispatch(f: impl FnOnce(&mut App)) {
         }
     })
 }
+
+// 统一日志出口（Console.app / log stream 可查）。panic 这类没有持久 UI
+// 痕迹的故障必须落到系统日志，否则崩溃后无从定位。
+unsafe extern "C" {
+    fn NSLog(format: Obj, ...);
+}
+pub(super) fn nslog_line(text: &str) {
+    let Ok(line) = std::ffi::CString::new(text.to_owned()) else {
+        return;
+    };
+    unsafe {
+        let s: Obj = msg_send![class!(NSString), stringWithUTF8String: line.as_ptr()];
+        let fmt: Obj = msg_send![class!(NSString),
+            stringWithUTF8String: b"%@\n".as_ptr().cast::<std::ffi::c_char>()];
+        NSLog(fmt, s);
+    }
+}
+
+// 主线程事件回调不可跨 FFI unwind，任何 panic 都会直接 abort 整个应用
+// （2026-12-27 15:13 崩溃实例）。全局钩子把 panic 位置和消息写进系统日志
+// 与 stderr；事件回调另有 catch_unwind 兜底保住会话。
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let payload = info.payload();
+        let message = if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unknown panic payload".to_owned()
+        };
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown location".to_owned());
+        let text = format!("[wali-panic] {message} @ {location}");
+        eprintln!("{text}");
+        nslog_line(&text);
+    }));
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FrontOwner {
     pub pid: i32,
@@ -1907,6 +1948,7 @@ fn redirect_output(path: &str) {
 }
 
 pub fn run() {
+    install_panic_hook();
     unsafe {
         objc2::rc::autoreleasepool(|_| {
             let mut cli = launch_args();

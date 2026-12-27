@@ -902,7 +902,26 @@ impl ResolvedWindow {
 unsafe fn resolved_target(pid: i32) -> Result<ResolvedWindow, String> {
     let app = validated_app(pid)?;
     let ax_window = current_window(app.0)?;
-    let cg = cg_window(pid).ok_or("[BLOCKED_WINDOW_NOT_READY] 目标应用没有已核实的可见普通窗口")?;
+    let mut cg = cg_window(pid);
+    if cg.is_none() && ax_window.is_some() {
+        // AX 报告有窗口而 CG on-screen 列表看不到：典型是窗口被最小化（activate
+        // 不会还原它），或刚发生空间切换、合成器尚未把它列入 on-screen。先还原
+        // 最小化窗口，再做有界重试；直接报错会让本步及其重试全部被拒。
+        super::observe::unminimize_windows(pid);
+        for attempt in 0..5 {
+            std::thread::sleep(Duration::from_millis(if attempt == 0 {
+                80
+            } else {
+                120
+            }));
+            if let Some(found) = cg_window(pid) {
+                cg = Some(found);
+                break;
+            }
+        }
+    }
+    let cg =
+        cg.ok_or("[BLOCKED_WINDOW_NOT_READY] 目标应用没有已核实的可见普通窗口")?;
     let frame = ax_window
         .as_ref()
         .and_then(|window| frame_of(window.0))

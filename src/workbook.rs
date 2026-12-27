@@ -21,6 +21,13 @@ pub fn table_requested(goal: &str) -> bool {
             "生成",
             "新建",
             "做成",
+            "发到",
+            "放到",
+            "放进",
+            "存到",
+            "存进",
+            "记到",
+            "录入",
         ])
         && !any(&[
             "这张",
@@ -549,6 +556,10 @@ mod tests {
         ));
         assert!(!table_requested("把结果写入已有的 Excel 工作簿"));
         assert!(!table_requested("不要生成 Excel 文件"));
+        // 口语里的「发到 / 放到 Excel」同样是新工作簿交付；曾因动词表缺项
+        // 被拒后模型反问用户要路径，白白浪费一轮。
+        assert!(table_requested("把天气信息发到本地的 Excel 里。"));
+        assert!(table_requested("把这些数据放到 Excel"));
         let args = json!({"title":"资料", "headers":["项目", "数量", "状态", "备注"],
             "rows":[["=1+1", 3, true, null]]});
         let root = test_dir("table");

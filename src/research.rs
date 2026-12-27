@@ -129,10 +129,12 @@ pub(crate) fn conversion_tool(goal: &str) -> Option<&'static str> {
     if crate::navigation::baidu_request(command_body(goal)).is_some() { return None; }
     let has = |words: &[&str]| words.iter().any(|word| compact.contains(word));
     if has(&["重新搜", "重新查", "再搜", "补充搜索", "联网", "更新资料", "最新", "读取文件", "本地文件", "已有", "现有", "修改", "追加", "覆盖", "插入", "别", "不要", "不用", "怎么", "如何", "教我", "?", "？"])
-        || !has(&["搜索结果", "检索结果", "刚才查到", "刚才搜到", "刚才的资料", "上面的资料", "这些资料", "这个结果", "这些内容", "刚才的内容", "上面的内容", "上面这些", "上一轮", "这份资料", "刚才的结果", "查询结果"])
-            && !["把资料", "把结果", "把它", "整理成", "整理到", "做成", "转成"].iter().any(|v| compact.starts_with(v))
+        || !has(&["搜索结果", "检索结果", "刚才查到", "刚才搜到", "刚才的资料", "上面的资料", "这些资料", "这个结果", "这些内容", "刚才的内容", "上面的内容", "上面这些", "上一轮", "这份资料", "刚才的结果", "查询结果",
+            // 「把这个天气的信息发到 Excel 里」：指代上一轮结果的自然说法。
+            "的信息", "的资料", "的内容", "这条信息", "这些信息"])
+            && !["把资料", "把结果", "把它", "把这个", "把这条", "把这些", "整理成", "整理到", "做成", "转成"].iter().any(|v| compact.starts_with(v))
     { return None; }
-    let verb = ["整理到", "整理成", "做成", "制作成", "汇总成", "汇总到", "转成", "生成", "做一", "制作", "输出为", "保存为", "导出为", "放到", "写成"]
+    let verb = ["整理到", "整理成", "做成", "制作成", "汇总成", "汇总到", "转成", "生成", "做一", "制作", "输出为", "保存为", "导出为", "放到", "写成", "发到", "放进", "存到", "记到", "录入"]
         .iter().filter_map(|v| compact.find(v).map(|i| i + v.len())).min()?;
     let target = &compact[verb..];
     if target.contains("这份") || target.contains("当前") || target.contains("刚才的") { return None; }
@@ -738,6 +740,20 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn send_to_excel_follow_up_converts_the_previous_search_result() {
+        // 用户原话（曾被拒后反问路径）：指代上一轮搜索结果 + 口语动词「发到」。
+        let goal = "把这个天气的信息给我发到本地的 Excel 里。";
+        assert_eq!(conversion_tool(goal), Some(crate::workbook::TABLE_TOOL));
+        assert_eq!(
+            conversion_tool("把这个放到 Excel 里"),
+            Some(crate::workbook::TABLE_TOOL)
+        );
+        // 自带搜索请求的首次交付不走追问复用，仍按「先搜再建表」执行。
+        assert_eq!(conversion_tool("打开浏览器搜索小傅哥的信息，发到 Excel 里"), None);
+        assert_eq!(conversion_tool("这个信息怎么发到 Excel？"), None);
     }
 
     #[test]

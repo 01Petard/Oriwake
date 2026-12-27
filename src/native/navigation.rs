@@ -26,6 +26,9 @@ pub(super) struct Switch {
     start: Instant,
     last_activation: Option<Instant>,
     front_since: Option<Instant>,
+    // 上次尝试还原最小化窗口的时间：activate 不会还原 Dock 里的最小化窗口，
+    // 等待就绪期间按节奏主动执行 AXDeminiaturize，而不是等到截止直接报错。
+    last_restore: Option<Instant>,
     running_only: bool,
     verify_window: bool,
 }
@@ -582,6 +585,7 @@ impl App {
             start: Instant::now(),
             last_activation: None,
             front_since: None,
+            last_restore: None,
             running_only: false,
             verify_window: true,
         });
@@ -725,6 +729,7 @@ impl App {
             start: Instant::now(),
             last_activation: Some(Instant::now()),
             front_since: None,
+            last_restore: None,
             verify_window: true,
         });
         set(self.status, "正在确认前台应用…");
@@ -814,6 +819,16 @@ impl App {
                 Ok(true) => window_ready = true,
                 Ok(false) => {}
                 Err(e) => window_problem = Some(e),
+            }
+            if !window_ready
+                && target
+                    .last_restore
+                    .is_none_or(|at| at.elapsed().as_millis() >= 400)
+            {
+                // 应用带着最小化窗口被拉到前台：核验等不到就绪，等截止报错
+                // 只会让后续步骤全部被拒。主动还原一次（无可还原窗口时为空操作）。
+                controls::observe::unminimize_windows(target.pid);
+                target.last_restore = Some(Instant::now());
             }
         }
         let settled_front = !target.running_only
