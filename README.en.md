@@ -1,3 +1,7 @@
+<div align="center">
+
+<img src="resources/logo/AppIcon.png" width="140" alt="WaLi-Skydive Logo"/>
+
 # WaLi-Skydive
 
 **Say it. Your Mac does it.**
@@ -8,6 +12,8 @@
 ![version](https://img.shields.io/badge/version-0.8.0-blue)
 
 **Language: [简体中文](README.md) · [English](README.en.md) · [日本語](README.ja.md)**
+
+</div>
 
 WaLi-Skydive is a native macOS AI desktop agent: a floating island lives in the corner of your screen, you describe what you want with a sentence or a voice command, and it observes windows, clicks controls, reads web pages and generates Office documents — verifying every step before moving on. Bring any model you already have: an API key from OpenAI, DeepSeek, Zhipu GLM or any OpenAI-compatible gateway. Voice, history and diagnostics stay on your machine by default.
 

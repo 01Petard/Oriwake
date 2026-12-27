@@ -1,3 +1,7 @@
+<div align="center">
+
+<img src="resources/logo/AppIcon.png" width="140" alt="WaLi-Skydive Logo"/>
+
 # WaLi-Skydive
 
 **言えば、Mac が動く。**
@@ -8,6 +12,8 @@
 ![version](https://img.shields.io/badge/version-0.8.0-blue)
 
 **言語：[简体中文](README.md) · [English](README.en.md) · [日本語](README.ja.md)**
+
+</div>
 
 WaLi-Skydive は macOS ネイティブの AI デスクトップエージェントです。画面の隅に常駐するフローティングアイランドに、目的を一文か音声で伝えると、ウィンドウを観察し、コントロールをクリックし、Web ページを読み、Office ドキュメントを生成します。しかも毎ステップの結果を検証してから次へ進みます。モデルは OpenAI・DeepSeek・智谱 GLM など、OpenAI 互換の任意の API キーを使えます。音声・履歴・診断データはデフォルトで端末外に出ません。
 
