@@ -3142,7 +3142,7 @@ fn drive(
     Err("已达 12 轮上限，未核实整个任务".into())
 }
 
-pub(in crate::native) fn workbook_visible(
+pub(in crate::native) fn office_document_visible(
     pid: i32,
     file: &std::path::Path,
     cancel: &Cancel,

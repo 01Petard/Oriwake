@@ -182,6 +182,24 @@ pub(super) unsafe fn awaken_accessibility(pid: i32) {
     AXUIElementSetAttributeValue(app, Retained::as_ptr(&key) as Obj, kCFBooleanTrue);
 }
 
+// Request activation of an existing PID without a LaunchServices reopen.
+// The caller independently checks the foreground PID and window afterwards.
+pub(super) unsafe fn request_frontmost(pid: i32) {
+    if pid <= 0 || !ax_ready() {
+        return;
+    }
+    let raw = AXUIElementCreateApplication(pid);
+    if raw.is_null() {
+        return;
+    }
+    let app = Owned(raw);
+    AXUIElementSetMessagingTimeout(app.0, 0.12);
+    AXUIElementSetAttributeValue(app.0, Retained::as_ptr(&ns("AXFrontmost")) as Obj, kCFBooleanTrue);
+    if let Some(window) = attr(app.0, "AXFocusedWindow") {
+        AXUIElementPerformAction(window.0, Retained::as_ptr(&ns("AXRaise")) as Obj);
+    }
+}
+
 // Diagnostics: print the AX tree of another process. Used during development
 // to see how a third-party app exposes its controls.
 pub(super) unsafe fn dump_tree(pid: i32, limit: usize, needle: &str, out: Option<&str>) {

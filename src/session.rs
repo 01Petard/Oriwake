@@ -7,6 +7,7 @@ pub struct Session {
     pub revision: u64,
     pub busy: bool,
     history: VecDeque<(String, String)>,
+    search: Option<(String, crate::research::SearchMaterial)>,
     pending: String,
     // Corrections and unfinished items survive history trimming so long
     // conversations keep what the user changed and what is still open.
@@ -23,6 +24,7 @@ impl Default for Session {
             revision: 0,
             busy: false,
             history: VecDeque::new(),
+            search: None,
             pending: String::new(),
             notes: VecDeque::new(),
             queue: VecDeque::new(),
@@ -84,6 +86,9 @@ impl Session {
                 self.notes.remove(i);
             }
         }
+        if self.search.as_ref().is_some_and(|(goal,_)| goal == &request) || crate::navigation::baidu_request(crate::navigation::command_body(&request)).is_some() {
+            self.search = None;
+        }
         self.history.push_back((request, answer));
         while self.history.len() > 20 {
             self.history.pop_front();
@@ -102,6 +107,39 @@ impl Session {
     pub fn remember(&mut self, request: &str, outcome: &str) {
         self.push_history(request.into(), outcome.into());
     }
+    pub fn remember_search(&mut self, material: crate::research::SearchMaterial) {
+        self.search = self.history.back().map(|(goal,_)| (goal.clone(),material));
+    }
+
+    pub fn search_source(&self) -> Option<crate::research::SearchMaterial> {
+        use crate::research::SearchMaterial;
+        for (goal, answer) in self.history.iter().rev().take(6) {
+            if let Some((request, source)) = &self.search
+                && request == goal && answer.starts_with(crate::outcome::TaskOutcome::Completed.record_prefix())
+            {
+                return Some(source.clone());
+            }
+            if let Some((_, query)) = crate::navigation::baidu_request(crate::navigation::command_body(goal)) {
+                if query.is_empty() { return None; }
+                if let Some(body) = answer.strip_prefix(crate::outcome::TaskOutcome::Completed.record_prefix()) {
+                    if !body.starts_with("已向浏览器提交") && !body.starts_with("已打开百度搜索")
+                        && !body.starts_with("浏览器已打开") && body.trim().chars().count() >= 20 {
+                        return Some(SearchMaterial { query: query.into(), body: body.into() });
+                    }
+                }
+                // Older versions opened the browser without reading. Only
+                // allow a fresh, query-matched page read in this case.
+                return answer.contains("已向浏览器提交百度搜索").then(|| SearchMaterial {
+                    query: query.into(), body: String::new()
+                });
+            }
+            if crate::research::conversion_tool(goal).is_none()
+                && !["没有具体要求", "你决定", "好看就行", "按默认", "你看着办"]
+                    .iter().any(|v| goal.contains(v)) { break; }
+        }
+        None
+    }
+
     // A correction replaces the running goal; keep it in the conversation
     // context even after the old turns fall out of the window.
     pub fn note_correction(&mut self, old: &str, utterance: &str) {
@@ -165,6 +203,7 @@ impl Session {
     pub fn reset(&mut self) {
         self.interrupt();
         self.history.clear();
+        self.search = None;
         self.notes.clear();
         self.queue.clear();
     }

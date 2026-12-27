@@ -24,6 +24,18 @@ fn combine_browser_search_receipt(read: Option<String>, opened: String) -> Strin
 // blocks are different: they must reach the harness so it can stop or start
 // the one-time recovery/fallback path instead of treating them as a page that
 // merely could not be read yet.
+fn browser_search_target(args: &serde_json::Value) -> Result<&'static str, String> {
+    match args.get("browser") {
+        None => Ok(crate::navigation::DEFAULT_BROWSER),
+        Some(browser) => match browser.as_str() {
+            Some(crate::navigation::DEFAULT_BROWSER) => Ok(crate::navigation::DEFAULT_BROWSER),
+            Some("Google Chrome") => Ok("Google Chrome"),
+            Some("Safari") => Ok("Safari"),
+            _ => Err("请选择默认浏览器、Google Chrome 或 Safari".into()),
+        },
+    }
+}
+
 fn browser_search_abort(error: &str) -> bool {
     error.contains("已取消")
         || error.contains("意图已更新")
@@ -103,6 +115,19 @@ fn validate_read_request(args: &serde_json::Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+// AX labels are untrusted. Only an exact, unique focused control in an
+// uncapped observation can attest to focus navigation, never to submission.
+fn exact_focus(summary: &str, expected: &str) -> bool {
+    let Ok(view) = serde_json::from_str::<serde_json::Value>(summary) else { return false };
+    let Some(controls) = view["控件"].as_array() else { return false };
+    if view["部分列表"] != false || view["控件数"].as_u64() != Some(controls.len() as u64) {
+        return false;
+    }
+    let mut matched = controls.iter().filter(|item| item["名称"] == expected);
+    matched.next().is_some_and(|item| item["焦点"] == true && item["不可用"] != true)
+        && matched.next().is_none()
 }
 
 fn action_sets_pending(name: &str, plan_verified: bool) -> bool {
@@ -345,6 +370,15 @@ fn validate_action(name: &str, args: &serde_json::Value) -> Result<(), String> {
         "key_press" => {
             let key = trimmed_arg(args, "key", "缺少按键名")?.to_ascii_lowercase();
             controls::pilot::validate_key(&key)?;
+            if args.get("expected_focus").is_some() {
+                let label = trimmed_arg(args, "expected_focus", "缺少目标焦点名称")?;
+                if !matches!(key.as_str(), "cmd+l" | "cmd+f" | "tab" | "shift+tab")
+                    || read_content_requested(args)
+                    || label.chars().count() > 64 || label.chars().any(char::is_control)
+                {
+                    return Err("焦点核验仅适用于导航按键，需提供完整控件名称且不能同时读取正文".into());
+                }
+            }
         }
         "browser_tabs" => {
             let action = trimmed_arg(args, "action", "缺少 action")?;
@@ -390,7 +424,7 @@ struct CallPreflight {
 
 fn tool_requires_action_slot(name: &str, args: &serde_json::Value) -> Result<bool, String> {
     match name {
-        "ui_find" | "ui_wait" | "ui_inspect" | "screen_read" | "list_windows" | "list_folder"
+        "list_running_apps" | "ui_find" | "ui_wait" | "ui_inspect" | "screen_read" | "list_windows" | "list_folder"
         | "read_file" | "find_files" | "web_search" | "read_page" | "find_apps" | "finish" => {
             Ok(false)
         }
@@ -415,6 +449,9 @@ fn prepare_call(
         return Err("滚动参数未解析，本步未执行".into());
     }
     validate_action(name, args)?;
+    if name == "open_app" && args.get("running_only").is_some_and(|v| !v.is_boolean()) {
+        return Err("running_only 必须为布尔值，未打开应用".into());
+    }
 
     let calculator_args = if name == "calculator_compute" {
         let raw = args["expression"].as_str().ok_or("缺少完整算式")?;
@@ -452,6 +489,7 @@ fn prepare_call(
     };
 
     let search_query = if name == "browser_search" {
+        browser_search_target(args)?;
         let query = args["query"]
             .as_str()
             .map(str::trim)
@@ -582,6 +620,7 @@ fn controls_desktop(tool: &str) -> bool {
                 | "ui_wait"
                 | "screen_read"
                 | "list_windows"
+                | "list_running_apps"
                 | "switch_window"
                 | crate::workbook::TOOL
                 | crate::workbook::TABLE_TOOL
@@ -629,6 +668,7 @@ fn desktop_tool_category(name: &str) -> &'static str {
         "web_search" => "web_search",
         "read_page" => "read_page",
         "find_apps" => "find_apps",
+        "list_running_apps" => "list_running_apps",
         "list_windows" => "list_windows",
         "switch_window" => "switch_window",
         "create_excel_chart" => "create_excel_chart",
@@ -1156,9 +1196,38 @@ impl App {
     // Run the tool-calling agent loop on a worker thread. Actions reach the
     // main thread through the same Resource/Switch requests the plan runner
     // uses, so every launch, file write and app open stays verified there.
+    pub(super) fn previous_search_export_plan(&self, goal: &str) -> Option<Plan> {
+        if self.demo.active {
+            return None;
+        }
+        let recent = self.session.recent_turns(1);
+        Plan::document(crate::research::previous_search_markdown(goal, recent.last()?)?).ok()
+    }
+
+    pub(super) unsafe fn start_user_plan(&mut self, goal: &str, plan: Plan) {
+        self.begin_job();
+        if let Some(job) = self.job.as_mut() {
+            job.goal = Some(goal.to_owned());
+        }
+        self.start_plan(plan);
+    }
+
+    pub(super) fn browser_answer(&self, goal: &str) -> Option<crate::research::BrowserAnswer> {
+        if self.demo.active {
+            return None;
+        }
+        crate::research::search_answer(goal).or_else(|| {
+            crate::research::search_answer_follow_up(goal, &self.session.recent_turns(6))
+        })
+    }
+
     pub(super) unsafe fn start_agent(&mut self, goal: &str) {
         if !self.demo.active {
-            let (need_ax, need_video) = permissions::agent_permissions(goal);
+            let (need_ax, need_video) = if self.browser_answer(goal).is_some() {
+                permissions::agent_permissions("浏览器读取网页")
+            } else {
+                permissions::agent_permissions(goal)
+            };
             let ready = (!need_ax || controls::ax_ready()) && (!need_video || video::allowed());
             if !ready {
                 self.add("等待授权", goal);
@@ -1188,6 +1257,21 @@ impl App {
                 .map(|expression| (expression, value.clone()))
         });
         let explicit = crate::calculator::requested(goal);
+        let source = crate::research::conversion_tool(goal).and_then(|_| self.session.search_source());
+        if crate::research::conversion_tool(goal).is_some() && source.is_none()
+            && ["搜索结果", "检索结果", "刚才查到", "刚才搜到"].iter().any(|v| goal.contains(v))
+        {
+            self.local_answer("没有找到这次搜索的可用资料。请告诉我搜索主题，或切回结果页让我读取。");
+            return;
+        }
+        let browser_answer = self.browser_answer(goal);
+        if let Some(crate::research::BrowserAnswer::ReadCurrent { browser, .. }) = &browser_answer
+            && !navigation::running_is(self.pid, browser)
+        {
+            let answer = "刚才的搜索页面现在不在目标浏览器中。切回那个页面后，我可以继续读出你要的结果。";
+            self.local_answer(answer);
+            return;
+        }
         self.begin_job();
         let mut context = self.session.recent(6);
         if let Some(query) = &self.last_search {
@@ -1251,6 +1335,7 @@ impl App {
                 view: None,
                 focus_watch: None,
                 model_observation: None,
+                open_presentation: crate::navigation::opens_powerpoint_first(&goal),
                 has_model_turn: false,
                 revision: 0,
                 pending: verify_first,
@@ -1326,11 +1411,13 @@ impl App {
                 }
             }
             let result = result.unwrap_or_else(|| {
-                crate::harness::run_report(
+                crate::harness::run_report_with_browser_answer(
                     &mut brain,
                     &mut bridge,
                     &goal,
                     Some(&context),
+                    browser_answer.as_ref(),
+                    source.as_ref(),
                     &cancel,
                     &mut || inbox_rx.try_recv().ok(),
                     &mut log,
@@ -1650,6 +1737,7 @@ impl App {
             }
             Err(_) => TaskOutcome::Failed,
         };
+        let source = result.as_ref().ok().and_then(|a| a.source.clone());
         let result = result.map(|answer| answer.text);
         self.clear_confirm();
         self.end_task_capture();
@@ -1720,6 +1808,7 @@ impl App {
                     Err(e) => format!("{}{e}", outcome.record_prefix()),
                 };
                 self.session.remember(&goal, &record);
+                if let Some(source) = source { self.session.remember_search(source); }
             }
         }
         let fallback = job.fallback.take();
@@ -2207,6 +2296,7 @@ struct AgentBridge {
     view: Option<controls::observe::View>,
     focus_watch: Option<controls::focus::Watch>,
     model_observation: Option<crate::coordinator::ObservationPermit>,
+    open_presentation: bool,
     has_model_turn: bool,
     desktop_active: Arc<AtomicBool>,
     tx: UiSender,
@@ -2650,8 +2740,8 @@ impl AgentBridge {
         }
     }
 
-    fn browser_search_receipt(&mut self, query: &str, cancel: &Cancel) -> Result<String, String> {
-        let opened = format!("已在默认浏览器打开百度搜索「{query}」的页面");
+    fn browser_search_receipt(&mut self, browser: &str, query: &str, cancel: &Cancel) -> Result<String, String> {
+        let opened = format!("已在{browser}打开百度搜索「{query}」的页面");
         // A freshly opened browser page can be readable a fraction of a second
         // after the window is activated. Retry the whole capture + read once,
         // while preserving cancellation, intent changes and capability blocks.
@@ -2762,6 +2852,7 @@ impl crate::harness::Tools for AgentBridge {
         self.model_observation = None;
         self.revision += 1;
         self.reset_screen();
+        self.open_presentation = false;
         self.pending |= may_have_mutated || self.cancel.is_unknown();
         self.resume_guard = false;
         self.progress.set_awaiting_verification(self.pending);
@@ -2887,6 +2978,8 @@ impl crate::harness::Tools for AgentBridge {
         // The confirmation was spent on this call; a second one asks again.
         self.progress.set_approval(None);
         let needs_slot = prepared.write_slot;
+        let observes_window = prepared.launch || prepared.action;
+        let prior_snapshot = self.view.as_ref().and_then(|view| view.snapshot());
         let verifies_scroll = prepared.scroll.is_some_and(|(_, _, read)| read);
         let observed_action = self.has_model_turn
             && matches!(name, "key_press" | "ui_click")
@@ -2956,7 +3049,7 @@ impl crate::harness::Tools for AgentBridge {
         }
         self.last_call_dispatched = cancel.dispatched_since(checkpoint);
         self.track_confirmation_context(name, args, &result);
-        if result.is_ok() {
+        if result.is_ok() && name != "list_running_apps" {
             self.refresh_window_binding();
         }
         if resume_guard_discharged(self.resume_guard, name, result.is_ok()) {
@@ -2984,8 +3077,16 @@ impl crate::harness::Tools for AgentBridge {
             } else {
                 ActionOutcome::Failed
             };
+            // The coordinator clears the authorization snapshot on completion.
+            // Hand off only the newly settled, post-dispatch view. The gate
+            // checks task, intent, dispatch and snapshot identity atomically.
             let observation = if verifies_scroll {
                 self.last_screen.as_ref().map(|read| read.snapshot())
+            } else if observes_window && result.is_ok() && self.last_call_dispatched {
+                self.view.as_ref()
+                    .filter(|view| view.is_action_ready())
+                    .and_then(|view| view.snapshot())
+                    .filter(|snapshot| Some(*snapshot) != prior_snapshot)
             } else {
                 None
             };
@@ -3211,14 +3312,15 @@ impl AgentBridge {
         }
         if let Some(query) = prepared.search_query {
             let previous_pending = self.pending;
+            let browser = browser_search_target(args)?;
             self.switch_app(
-                crate::navigation::DEFAULT_BROWSER,
+                browser,
                 true,
                 Some(&query),
                 cancel,
                 lease,
             )?;
-            let receipt = self.browser_search_receipt(&query, cancel);
+            let receipt = self.browser_search_receipt(browser, &query, cancel);
             let result = self.protect_result(receipt);
             cancel.check()?;
             match &result {
@@ -3496,6 +3598,7 @@ impl AgentBridge {
                 && !(name == "key_press"
                     && read_content_requested(args)
                     && args["expected_text"].is_string()),
+            launch,
             expected,
         );
         if let Ok((view, _)) = &observed
@@ -3531,7 +3634,16 @@ impl AgentBridge {
                 ) {
                     self.set_pending(false);
                 }
-                let state = if !action || result.is_err() {
+                let focus_verified = name == "key_press" && result.is_ok()
+                    && args["expected_focus"].as_str().is_some_and(|expected| {
+                        view.is_action_ready() && exact_focus(&view.summary, expected.trim())
+                    }) && view.still_current(self.pid, true, cancel)?;
+                if focus_verified {
+                    self.set_pending(false);
+                }
+                let state = if focus_verified {
+                    "已核实焦点位于指定控件。"
+                } else if !action || result.is_err() {
                     ""
                 } else if name == "type_text" && !self.pending {
                     "已读回核对输入内容。"
@@ -3966,6 +4078,10 @@ impl AgentBridge {
             "open_app" => {
                 let target = text("name").ok_or("缺少应用名称")?;
                 let label = crate::navigation::app_label(&target);
+                if args["running_only"] == true {
+                    self.resource(navigation::Resource::Running(label.to_owned()), cancel, lease)?;
+                    return Ok(format!("已切换到「{target}」"));
+                }
                 self.switch_app(label, true, None, cancel, lease)?;
                 Ok(format!("已打开「{target}」"))
             }
@@ -3975,14 +4091,15 @@ impl AgentBridge {
                 if query.chars().count() > 120 {
                     return Err("搜索关键词过长".into());
                 }
+                let browser = browser_search_target(args)?;
                 self.switch_app(
-                    crate::navigation::DEFAULT_BROWSER,
+                    browser,
                     true,
                     Some(&query),
                     cancel,
                     lease,
                 )?;
-                self.browser_search_receipt(&query, cancel)
+                self.browser_search_receipt(browser, &query, cancel)
             }
             "open_url" => {
                 let address = text("url").ok_or("缺少网址")?;
@@ -4330,16 +4447,35 @@ impl AgentBridge {
             }
             "screen_task" => Err("screen_task 必须通过独立视觉执行链路运行".into()),
             crate::presentation::TOOL => {
-                let desktop =
+                let check = matches!(super::cli_args().get(1).map(String::as_str), Some("--check-ppt-delivery" | "--check-browser-ppt"));
+                let desktop = if check {
+                    navigation::test_dir()
+                } else {
                     std::path::PathBuf::from(std::env::var_os("HOME").ok_or("找不到用户主目录")?)
-                        .join("Desktop");
+                        .join("Desktop")
+                };
                 let (path, pages) =
                     crate::presentation::create_for_action(args, &desktop, cancel, lease)?;
-                crate::artifacts::record(crate::artifacts::Kind::Slides, &path);
-                Ok(format!(
-                    "PowerPoint 已保存并核对：{}（{pages} 页）",
-                    path.display()
-                ))
+                if !check {
+                    crate::artifacts::record(crate::artifacts::Kind::Slides, &path);
+                }
+                let saved = format!("PowerPoint 已保存并核对：{}（{pages} 页）", path.display());
+                if !self.open_presentation {
+                    return Ok(saved);
+                }
+                // Preserve the verified file even when Office shows a startup dialog.
+                // Never send the planner back to create a duplicate.
+                match self.resource(navigation::Resource::Presentation(path.clone()), cancel, lease) {
+                    Ok(()) if controls::pilot::office_document_visible(self.pid, &path, cancel) => {
+                        Ok(format!("{saved}，已在 Microsoft PowerPoint 打开。"))
+                    }
+                    result => {
+                        cancel.check()?;
+                        self.set_pending(true);
+                        let reason = result.err().unwrap_or_else(|| "未核实新文稿窗口".into());
+                        Ok(format!("{saved}。未确认 PowerPoint 已打开这份文件（{reason}）。文件已保留。"))
+                    }
+                }
             }
             crate::workbook_edit::EDIT_TOOL => {
                 let path = args["path"].as_str().unwrap_or("").trim().to_owned();
@@ -4465,7 +4601,7 @@ impl AgentBridge {
                         "文件已保存到 {}，但未能确认 Excel 打开（{e}）。",
                         path.display()
                     ),
-                    Ok(()) if controls::pilot::workbook_visible(self.pid, &path, cancel) => {
+                    Ok(()) if controls::pilot::office_document_visible(self.pid, &path, cancel) => {
                         "已在 Microsoft Excel 打开。".into()
                     }
                     Ok(()) => {
@@ -4532,6 +4668,7 @@ impl AgentBridge {
                     )),
                 }
             }
+            "list_running_apps" => Ok(navigation::running_apps()),
             "find_apps" => {
                 let keyword = text("keyword").unwrap_or_default();
                 let names = navigation::installed_names(&keyword);
@@ -4706,6 +4843,7 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>, focus_c
             view: None,
             focus_watch: None,
             model_observation: None,
+            open_presentation: false,
             has_model_turn: false,
             revision: 0,
             pending: false,
@@ -4738,8 +4876,20 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>, focus_c
             screen_lock_probe: || unsafe { navigation::screen_locked() },
             profile,
         };
+        if super::cli_args().get(1).is_some_and(|arg| arg == "--check-ppt-delivery") {
+            std::fs::create_dir(navigation::test_dir()).unwrap();
+            bridge.open_presentation = crate::navigation::opens_powerpoint_first("打开ppt，做个新的宣传java的技术的页面。");
+            let receipt = bridge.call(crate::presentation::TOOL, &json!({
+                "title":format!("Java 技术测试-{}", std::process::id()),
+                "slides":[{"title":"Java 技术","bullets":["跨平台运行","丰富的开源生态"]}]
+            }), &cancel).unwrap();
+            println!("{receipt}");
+            assert!(!bridge.needs_verification() && receipt.contains("已在 Microsoft PowerPoint 打开"));
+            return;
+        }
         if let Some(url) = fixture {
-            if focus_check || excel_check {
+            let ppt_check = super::cli_args().get(1).is_some_and(|arg| arg == "--check-browser-ppt");
+            if focus_check || excel_check || ppt_check {
                 assert!(reqwest::Url::parse(&url).is_ok_and(|url| crate::connection::local(&url)));
             }
             bridge
@@ -4781,6 +4931,41 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>, focus_c
                 !first.is_empty(),
                 "fixture marker missing from screen observation"
             );
+            if ppt_check {
+                struct FixturePlanner;
+                impl crate::harness::Brain for FixturePlanner {
+                    fn turn(&mut self, messages: &[serde_json::Value], tools: &serde_json::Value)
+                        -> Result<crate::harness::Turn, String>
+                    {
+                        assert_eq!(tools.as_array().unwrap().len(), 1);
+                        assert_eq!(tools[0]["function"]["name"], crate::presentation::TOOL);
+                        let data: serde_json::Value = serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+                        let row = data["来源资料"].as_str().unwrap().lines()
+                            .find(|line| line.contains("WALI FIXTURE ALPHA ROW 001")).unwrap();
+                        crate::harness::parse_turn(&json!({"message":{"tool_calls":[{"function":{
+                            "name":crate::presentation::TOOL,
+                            "arguments":{"title":format!("资料交接测试-{}",std::process::id()),
+                                "slides":[{"title":"网页资料","bollets":[row]}]}
+                        }}]}}))
+                    }
+                }
+                std::fs::create_dir(navigation::test_dir()).unwrap();
+                let mut session = crate::session::Session::default();
+                session.remember("打开浏览器，搜索一下 WALI FIXTURE ALPHA。", "[桌面任务] 计划：浏览器；结果：已向浏览器提交百度搜索");
+                let material = session.search_source().unwrap();
+                assert!(material.body.is_empty());
+                bridge.open_presentation = true;
+                let output = crate::harness::run_report_with_browser_answer(
+                    &mut FixturePlanner, &mut bridge, "把这个搜索结果的内容整理到一份 PPT 里。",
+                    None, None, Some(&material), &cancel, &mut || None, &mut |_,_|{}
+                ).unwrap();
+                assert!(output.outcome.is_success() && output.text.contains("已在 Microsoft PowerPoint 打开"), "{}", output.text);
+                let path = navigation::test_dir().join(format!("资料交接测试-{}.pptx",std::process::id()));
+                let deck = crate::presentation::reopen(&path).unwrap();
+                assert!(deck.bullets[0][0].contains("WALI FIXTURE ALPHA ROW 001"));
+                println!("Browser to PowerPoint verified: {}",output.text);
+                return;
+            }
             if excel_check {
                 let row = first
                     .lines()
@@ -4929,6 +5114,7 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>, focus_c
             );
             return;
         }
+        let mut calculator_pid = 0;
         for name in ["Calculator", "Google Chrome"] {
             let opened = bridge
                 .call("open_app", &json!({"name":name}), &cancel)
@@ -4951,6 +5137,7 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>, focus_c
                     .unwrap()
             );
             if name == "Calculator" {
+                calculator_pid = bridge.pid;
                 let content = bridge
                     .call("ui_inspect", &json!({"read_content":true}), &cancel)
                     .unwrap();
@@ -4967,6 +5154,20 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>, focus_c
             }
             if name == "Google Chrome" {
                 assert_eq!(parsed["弹窗"], false);
+                let chrome_pid = bridge.pid;
+                let checkpoint = cancel.dispatch_checkpoint();
+                let raw = bridge.call("list_running_apps", &json!({}), &cancel).unwrap();
+                let apps: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(apps["running"][0]["frontmost"], true);
+                assert_eq!(cancel.dispatch_checkpoint(), checkpoint);
+                for (target, expected) in [("Calculator", calculator_pid), ("Google Chrome", chrome_pid)] {
+                    println!("Verifying foreground switch to {target}");
+                    let receipt = bridge.call("open_app", &json!({"name":target,"running_only":true}), &cancel).unwrap();
+                    assert!(receipt.contains("已切换到") && receipt.contains("窗口观察"));
+                    assert_eq!(bridge.pid, expected);
+                    assert!(bridge.view.as_ref().unwrap().still_current(expected, true, &cancel).unwrap());
+                }
+                println!("Running app discovery and Chrome → Calculator → Chrome verified against original processes");
                 let response = bridge
                     .call("key_press", &json!({"key":"cmd+l"}), &cancel)
                     .unwrap();
@@ -5133,6 +5334,7 @@ pub(super) unsafe fn check_browser_sources(a: &mut App, base: Option<String>) {
             view: None,
             focus_watch: None,
             model_observation: None,
+            open_presentation: false,
             has_model_turn: false,
             revision: 0,
             pending: false,
@@ -8021,6 +8223,7 @@ fn observation_bridge(pid: i32) -> AgentBridge {
         view: None,
         focus_watch: None,
         model_observation: None,
+        open_presentation: false,
         has_model_turn: false,
         desktop_active: Default::default(),
         tx,
@@ -8953,6 +9156,22 @@ mod reliability_tests {
     }
 
     #[test]
+    fn navigation_focus_requires_a_complete_unique_live_label() {
+        let mut view = json!({"部分列表":false,"控件数":1,"控件":[{"名称":"联系人","焦点":true}]});
+        assert!(exact_focus(&view.to_string(), "联系人"));
+        assert!(!exact_focus(&view.to_string(), "联系"));
+        view["控件数"] = json!(2);
+        assert!(!exact_focus(&view.to_string(), "联系人"));
+        view["控件"].as_array_mut().unwrap().push(json!({"名称":"联系人"}));
+        assert!(!exact_focus(&view.to_string(), "联系人"));
+        for key in ["return", "cmd+v", "cmd+w"] {
+            assert!(validate_action("key_press", &json!({"key":key,"expected_focus":"联系人"})).is_err());
+        }
+        assert!(validate_action("key_press", &json!({"key":"tab","expected_focus":"联系人"})).is_ok());
+        assert!(prepare_call("open_app", &json!({"name":"Chrome","running_only":"true"}), None).is_err());
+    }
+
+    #[test]
     fn local_screen_lock_guard_covers_bridge_desktop_tools() {
         for tool in [
             "screen_read",
@@ -8982,7 +9201,7 @@ mod reliability_tests {
         let mut b = bridge();
         b.screen_reads = 8;
         let receipt = b
-            .browser_search_receipt("编程资料", &Cancel::default())
+            .browser_search_receipt(crate::navigation::DEFAULT_BROWSER, "编程资料", &Cancel::default())
             .unwrap();
         assert_eq!(receipt, "已在默认浏览器打开百度搜索「编程资料」的页面");
         assert_eq!(b.screen_reads, 8);
@@ -9049,6 +9268,7 @@ mod reliability_tests {
             view: None,
             focus_watch: None,
             model_observation: None,
+            open_presentation: false,
             has_model_turn: false,
             desktop_active: Default::default(),
             tx,
@@ -9456,6 +9676,7 @@ mod reliability_tests {
         let mut b = bridge();
         b.screen_lock_probe = || true;
         for (name, args) in [
+            ("list_running_apps", json!({})),
             ("calculator_compute", json!({"expression":"1+2"})),
             ("browser_search", json!({"query":"小傅哥 编程资料"})),
             ("screen_read", json!({"content_only":true})),

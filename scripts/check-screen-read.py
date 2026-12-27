@@ -15,8 +15,9 @@ from urllib.parse import parse_qs, urlparse
 def main():
     focus_check = sys.argv[1:] == ["--focus"]
     excel_check = sys.argv[1:] == ["--excel"]
-    if sys.argv[1:] and not (focus_check or excel_check):
-        raise SystemExit("Usage: check-screen-read.py [--focus | --excel]")
+    ppt_check = sys.argv[1:] == ["--ppt"]
+    if sys.argv[1:] and not (focus_check or excel_check or ppt_check):
+        raise SystemExit("Usage: check-screen-read.py [--focus | --excel | --ppt]")
     app = Path(__file__).resolve().parent.parent / "dist/WaLi-Skydive.app/Contents/MacOS/wali-skydive"
     positions = []
     phase = threading.Event()
@@ -136,6 +137,8 @@ poll();
             mode = "--check-focus-observation" if focus_check else "--check-screen-read"
             if excel_check:
                 mode = "--check-browser-excel"
+            if ppt_check:
+                mode = "--check-browser-ppt"
             result = subprocess.run(
                 [
                     str(app),
@@ -192,6 +195,8 @@ poll();
         if focus_check:
             assert focus_events == [(1, "first"), (2, "second"), (3, "first")]
             assert tabs == [3], "Expected exactly one Tab, from the fresh model observation"
+            return 0
+        if ppt_check:
             return 0
         if not phase.is_set():
             raise AssertionError("The controlled webpage update was not exercised.")

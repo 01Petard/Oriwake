@@ -316,6 +316,7 @@ fn role_name(role: &str) -> Option<&'static str> {
         "AXLink" => "链接",
         "AXTextField" => "文本框",
         "AXSearchField" => "搜索框",
+        "AXComboBox" => "组合框",
         "AXTextArea" => "编辑区",
         "AXMenuItem" => "菜单项",
         _ => return None,
@@ -625,6 +626,10 @@ unsafe fn scan(pid: i32, cancel: &Cancel) -> Result<View, String> {
     Ok(view)
 }
 pub(in crate::native) fn read(pid: i32, cancel: &Cancel, wait: bool) -> Result<View, String> {
+    read_window(pid, cancel, wait, false)
+}
+
+fn read_window(pid: i32, cancel: &Cancel, wait: bool, launching: bool) -> Result<View, String> {
     cancel.check()?;
     // Only a settled failure is a real permission problem; a single probe can
     // misfire while focus switches or a new app builds its window tree.
@@ -640,8 +645,12 @@ pub(in crate::native) fn read(pid: i32, cancel: &Cancel, wait: bool) -> Result<V
         let mut view = match &view {
             Err(e)
                 if wait
-                    && start.elapsed() < VIEW_WINDOW_RETRY_BUDGET
-                    && retryable_view_error(e) =>
+                    && retryable_view_error(e)
+                    && (start.elapsed() < VIEW_WINDOW_RETRY_BUDGET
+                        // A splash screen can be visible before AX publishes a document.
+                        // Only poll the original process. Never replay the launch.
+                        || (launching && e.contains("目标应用没有可操作的窗口")
+                            && start.elapsed() < Duration::from_secs(5))) =>
             {
                 std::thread::sleep(Duration::from_millis(70));
                 continue;
@@ -1212,6 +1221,7 @@ pub(in crate::native) fn after(
     cancel: &Cancel,
     prior: Option<&View>,
     posted: bool,
+    launching: bool,
     expected: Option<&str>,
 ) -> Result<(View, bool), String> {
     let start = Instant::now();
@@ -1219,10 +1229,11 @@ pub(in crate::native) fn after(
         if posted {
             std::thread::sleep(Duration::from_millis(60));
         }
-        let view = read(
+        let view = read_window(
             pid,
             cancel,
             !posted || start.elapsed() < Duration::from_millis(100),
+            launching,
         )?;
         let changed = prior.is_some_and(|old| {
             old.selection != view.selection

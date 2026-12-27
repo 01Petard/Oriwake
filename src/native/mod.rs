@@ -588,6 +588,24 @@ impl App {
         if !busy && !replying {
             self.start = Instant::now();
         }
+        // Format requests depend on the in-flight browser read. Revising
+        // it would discard the evidence and leave a read-only tool set.
+        if task_active && crate::research::conversion_tool(&trimmed).is_some()
+            && self.job.as_ref().and_then(|job| job.goal.as_deref())
+                .is_some_and(|goal| crate::research::search_answer(goal).is_some())
+        {
+            if !from_queue { self.add("你", &trimmed); }
+            self.session.enqueue(trimmed.clone(), trimmed);
+            set(self.status, "正在读取搜索结果，读完后继续制作文件");
+            return;
+        }
+        if !busy && !replying && !self.demo.active && self.browser_answer(&trimmed).is_some() {
+            if !from_queue {
+                self.add("你", &trimmed);
+            }
+            self.start_agent(&trimmed);
+            return;
+        }
         // Historical questions about a completed task are answered from the
         // recorded result. Route before the normal task branch so mentioning
         // "网页" or "浏览器" does not open a new full desktop-agent session.
@@ -1054,6 +1072,9 @@ impl App {
                 }
             }
         }
+        if let Some(plan) = self.previous_search_export_plan(goal) {
+            return self.start_user_plan(goal, plan);
+        }
         if !self.demo.active
             && (crate::calculator::requested(goal).is_some()
                 || self
@@ -1069,7 +1090,7 @@ impl App {
             return self.literal(crate::task::Op::Shortcut, key);
         }
         if !self.demo.active
-            && (crate::presentation::requested(goal) || crate::research::needs_planning(goal))
+            && (crate::research::conversion_tool(goal).is_some() || crate::presentation::requested(goal) || crate::research::needs_planning(goal))
         {
             return self.start_agent(goal);
         }
@@ -2021,7 +2042,7 @@ pub fn run() {
             if arg(1) == Some("--check-task-presentation") {
                 return a.check_task_presentation();
             }
-            if matches!(arg(1), Some("--check-screen-read" | "--check-browser-excel")) {
+            if matches!(arg(1), Some("--check-screen-read" | "--check-browser-excel" | "--check-browser-ppt")) {
                 return workflow::check_ui_loop(&mut a, cli.get(2).cloned(), false);
             }
             if arg(1) == Some("--check-vision-targets") {
@@ -2061,7 +2082,7 @@ pub fn run() {
                 let fixture = cli.get(2).expect("需要本地测试页面地址");
                 return workflow::check_ui_loop(&mut a, Some(fixture.clone()), true);
             }
-            if arg(1) == Some("--check-ui-loop") {
+            if matches!(arg(1), Some("--check-ui-loop" | "--check-ppt-delivery")) {
                 return workflow::check_ui_loop(&mut a, None, false);
             }
             if arg(1) == Some("--run") {

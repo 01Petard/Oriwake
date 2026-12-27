@@ -243,6 +243,9 @@ pub(crate) fn clause_cut(s: &str) -> &str {
         "并且",
         "并整理",
         "并保存",
+        "并切换",
+        "并点击",
+        "并打开",
         "并放",
         "再把",
         "把",
@@ -256,7 +259,11 @@ pub(crate) fn clause_cut(s: &str) -> &str {
     .filter_map(|marker| s.find(marker))
     .chain(s.match_indices(['，', ',']).filter_map(|(index, comma)| {
         let next = s[index + comma.len()..].trim_start();
-        ["把", "整理", "汇总", "保存", "打开", "搜索", "再", "输出", "生成", "制作", "写入"]
+        [
+            "把", "整理", "汇总", "保存", "打开", "搜索", "再", "输出", "生成", "制作", "写入",
+            "告诉我", "回答我", "报给我", "读给我听", "跟我说",
+            "切换到", "切到", "切回", "点击", "点开", "输入", "填写", "复制到", "滚动", "关闭",
+        ]
             .iter()
             .any(|verb| next.starts_with(verb))
             .then_some(index)
@@ -296,6 +303,22 @@ fn search_query(command: &str, named_browser: bool) -> Option<&str> {
                         .then_some(q)
                 })
         })
+}
+
+// A search scoped to an app or folder must not leak its query to web search.
+pub(crate) fn scoped_lookup(goal: &str) -> bool {
+    let body = command_body(goal);
+    let Some(index) = ["搜索", "查找", "搜一下", "查询", "查一下"]
+        .iter().filter_map(|word| body.find(word)).min() else { return false };
+    let prefix = body[..index].trim_end_matches(['，', ',', ' ', '。']);
+    let Some(scope) = ["在", "打开", "切换到", "切到", "进入"]
+        .iter().find_map(|verb| prefix.strip_prefix(verb)) else { return false };
+    let scope = scope.trim().to_ascii_lowercase();
+    !scope.is_empty() && scope.chars().count() <= 48
+        && !scope.contains(['，', ',', '；', ';', '。', '.'])
+        && !["google", "bing", "edge", "firefox", "网站", "官网", "站内"].iter().any(|word| scope.contains(word))
+        && !["浏览器", "上网", "联网", "网上", "网络", "百度", "谷歌", "必应", "网页", "chrome", "safari", "https://", "http://"]
+            .iter().any(|word| scope.contains(word))
 }
 
 pub(crate) fn baidu_request(s: &str) -> Option<(&'static str, &str)> {

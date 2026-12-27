@@ -731,6 +731,10 @@ fn tool_view(name: &str, args: &str) -> ToolView {
             "在浏览器搜索".into(),
             clip(&arg(args, "query"), 24),
         ),
+        "list_running_apps" => ("rectangle.stack", "查看运行中的应用".into(), String::new()),
+        "open_app" if args.contains("\"running_only\":true") => (
+            "arrow.left.arrow.right", "切换应用".into(), clip(&arg(args, "name"), 20),
+        ),
         "open_app" => (
             "arrow.up.forward.app",
             "打开应用".into(),

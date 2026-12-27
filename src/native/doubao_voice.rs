@@ -35,8 +35,19 @@ fn explicit_desktop_request(transcript: &str) -> bool {
     )
 }
 
+// Cloud tool calls can arrive late or never arrive. Only unambiguous
+// desktop requests may enter the regular input router on final ASR.
+fn route_desktop_transcript(text: &str) -> bool {
+    explicit_desktop_request(text)
+        && !text.trim().ends_with(['?', '？'])
+        && !["不要", "不用", "别", "禁止", "不想", "不需要", "假如", "如果", "举例", "教我"]
+            .iter().any(|word| text.contains(word))
+}
+
 fn local_voice_plan(transcript: &str) -> Option<Plan> {
     if !explicit_desktop_request(transcript)
+        || crate::navigation::scoped_lookup(transcript)
+        || crate::research::search_answer(transcript).is_some()
         || crate::research::digest_intent(transcript).is_some()
         || crate::presentation::requested(transcript)
     {
@@ -186,9 +197,15 @@ impl App {
                 }
             }
             VoiceEvent::ReplyText(delta) => {
-                self.doubao_text.push_str(&delta);
+                if !self.doubao_waiting_for_desktop_result() {
+                    self.doubao_text.push_str(&delta);
+                }
             }
             VoiceEvent::ReplyTextDone(text) => {
+                if self.doubao_waiting_for_desktop_result() {
+                    self.doubao_text.clear();
+                    return;
+                }
                 let answer = if text.trim().is_empty() {
                     std::mem::take(&mut self.doubao_text)
                 } else {
@@ -196,6 +213,14 @@ impl App {
                     text
                 };
                 if !answer.trim().is_empty() {
+                    if self.doubao_tool.is_none()
+                        && let VoiceTurn::Transcribed {
+                            text: question,
+                            local_result: None,
+                        } = &self.doubao_turn
+                    {
+                        self.session.remember(question, answer.trim());
+                    }
                     self.add("WaLi · 语音", answer.trim());
                     // 桌面任务进行中时，last_reply 留给本机执行结果回传给模型，
                     // 不被模型自己的过渡话术覆盖。
@@ -206,7 +231,9 @@ impl App {
             }
             VoiceEvent::AudioStarted => {}
             VoiceEvent::Audio { samples, rate } => {
-                self.doubao_player.push(&samples, rate as i32);
+                if !self.doubao_waiting_for_desktop_result() {
+                    self.doubao_player.push(&samples, rate as i32);
+                }
             }
             VoiceEvent::AudioDone => {}
             VoiceEvent::Canceled => {
@@ -254,8 +281,52 @@ impl App {
         }
     }
 
+    fn doubao_waiting_for_desktop_result(&self) -> bool {
+        let task = match &self.doubao_turn {
+            VoiceTurn::Transcribed {
+                local_result: Some(LocalVoiceResult::Running(task)),
+                ..
+            } => Some(*task),
+            VoiceTurn::Closed => self.doubao_tool.as_ref().and_then(|pending| pending.task),
+            _ => None,
+        };
+        self.job
+            .as_ref()
+            .is_some_and(|job| task == Some(job.task_id))
+    }
+
     unsafe fn doubao_local_task(&mut self, transcript: &str) -> Option<LocalVoiceResult> {
-        let plan = local_voice_plan(transcript)?;
+        if let Some(goal) = self.job.as_ref().and_then(|job| job.goal.as_ref())
+            && crate::research::search_answer(goal).is_some()
+            && crate::research::search_answer_follow_up(
+                transcript,
+                &[(goal.clone(), String::new())],
+            )
+            .is_some()
+        {
+            return Some(LocalVoiceResult::Finished(
+                "正在读取刚才的搜索结果，核实后会直接告诉你。".into(),
+            ));
+        }
+        if crate::research::conversion_tool(transcript).is_some()
+            && self.job.as_ref().and_then(|job| job.goal.as_deref())
+                .is_some_and(|goal| crate::research::search_answer(goal).is_some())
+        {
+            self.route_input(transcript.to_owned(), true);
+            return Some(LocalVoiceResult::Finished(text(self.status)));
+        }
+        let browser_answer = self.browser_answer(transcript).is_some();
+        let plan = (!browser_answer).then(|| {
+            self.previous_search_export_plan(transcript)
+                .or_else(|| local_voice_plan(transcript))
+        }).flatten();
+        let route = !browser_answer && plan.is_none();
+        if route && (!route_desktop_transcript(transcript) || self.demo.active
+            || self.doubao_tool.is_some() || self.approval_pending()
+            || self.conversation.session.busy || self.job.is_some() || self.suspended.is_some())
+        {
+            return None;
+        }
         // Existing work keeps ownership of the desktop. Stop and correction
         // still go through the local control path first.
         if self.job.is_some() || self.suspended.is_some() || self.session.busy {
@@ -265,13 +336,13 @@ impl App {
         }
         self.last_utterance = None;
         self.start = Instant::now();
-        self.begin_job();
-        // A voice command that already has a local plan needs no cloud
-        // rewriting or second planning pass.
-        if let Some(job) = self.job.as_mut() {
-            job.goal = Some(transcript.to_owned());
+        if let Some(plan) = plan {
+            self.start_user_plan(transcript, plan);
+        } else if route {
+            self.route_input(transcript.to_owned(), true);
+        } else {
+            self.start_agent(transcript);
         }
-        self.start_plan(plan);
         match self.job.as_ref() {
             Some(job) => Some(LocalVoiceResult::Running(job.task_id)),
             None => Some(LocalVoiceResult::Finished(text(self.status))),
@@ -488,6 +559,16 @@ mod tests {
     }
 
     #[test]
+    fn complex_desktop_commands_do_not_wait_for_cloud_dispatch() {
+        for command in ["把这个搜索结果的内容整理到一份 PPT 里。", "在邮件里搜索项目周报", "切换到日历，查看今天的安排，然后切回浏览器", "打开访达，找到下载目录里最新的图片并用预览打开"] {
+            assert!(route_desktop_transcript(command), "{command}");
+        }
+        for chat in ["如果打开日历会怎么样", "不要打开浏览器", "你好吗？", "教我切换到日历", "打开微信有什么用？"] {
+            assert!(!route_desktop_transcript(chat), "{chat}");
+        }
+    }
+
+    #[test]
     fn browser_commands_have_a_local_plan_from_the_final_transcript() {
         assert_eq!(
             local_voice_plan("你好，打开电脑浏览器。")
@@ -512,12 +593,14 @@ mod tests {
                 "技术 up 主，小富哥",
             ),
         ] {
-            let plan = local_voice_plan(transcript).unwrap();
-            assert_eq!(plan.last().op, Op::Baidu);
-            assert_eq!(plan.last().label, browser);
-            assert_eq!(plan.last_search_query().as_deref(), Some(query));
+            assert!(local_voice_plan(transcript).is_none());
+            assert_eq!(crate::research::search_answer(transcript),
+                Some(crate::research::BrowserAnswer::Search { browser, query:query.into() }));
         }
         assert!(local_voice_plan("怎么越来越差？").is_none());
+        assert!(
+            local_voice_plan("打开电脑浏览器，搜索一下今天的天气是多少温度，告诉我。").is_none()
+        );
         assert!(local_voice_plan("打开浏览器搜索天气，把结果保存到桌面").is_none());
     }
 

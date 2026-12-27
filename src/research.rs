@@ -28,10 +28,203 @@ const PUT_WORDS: [&str; 8] = [
 ];
 const FOLLOW_UP_WORDS: [&str; 7] = ["搜索", "搜到", "搜的", "查", "刚才", "内容", "资料"];
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BrowserAnswer {
+    Search {
+        browser: &'static str,
+        query: String,
+    },
+    ReadCurrent {
+        browser: &'static str,
+        query: String,
+    },
+}
+
+const ANSWER_VERBS: [&str; 5] = ["告诉我", "回答我", "报给我", "读给我听", "跟我说"];
+
+pub(crate) fn search_answer(goal: &str) -> Option<BrowserAnswer> {
+    let (browser, query) = crate::navigation::baidu_request(command_body(goal))?;
+    if query.is_empty() || digest_intent(goal).is_some() {
+        return None;
+    }
+    let (_, tail) = goal.rsplit_once(query)?;
+    // A read-only answer lane cannot perform a second desktop operation.
+    if ["切换", "切到", "切回", "点击", "点开", "打开", "保存", "写入", "填写", "输入",
+        "复制", "发送", "下载", "创建", "新建", "关闭", "滚动", "整理", "生成", "移动"]
+        .iter().any(|verb| tail.contains(verb))
+    {
+        return None;
+    }
+    // A plain search is a request for usable results. Only an explicit
+    // navigation-only request should stop at the browser receipt.
+    let plain_search = !["做成", "转成", "整理成", "写成", "制作成"].iter().any(|v| query.contains(v)) && tail.trim_matches(|c: char| c.is_whitespace() || "，,。！!吧啊呢".contains(c)).is_empty();
+    let wants_answer = plain_search || ANSWER_VERBS.iter().any(|verb| tail.contains(verb))
+        || ["多少度", "几度", "是多少", "是什么"]
+            .iter()
+            .any(|question| query.contains(question));
+    wants_answer.then(|| BrowserAnswer::Search {
+        browser: if browser == "浏览器" {
+            DEFAULT_BROWSER
+        } else {
+            browser
+        },
+        query: query.to_owned(),
+    })
+}
+
+fn follow_up_subject(goal: &str) -> Option<&str> {
+    let goal = command_body(goal).trim_end_matches(['。', '！', '？', '!', '?']);
+    if matches!(
+        goal,
+        "多少度" | "具体多少度" | "几度" | "温度是多少" | "具体是什么温度"
+    ) {
+        return Some("温度");
+    }
+    Some(
+        ANSWER_VERBS
+            .iter()
+            .find_map(|verb| goal.strip_suffix(verb))?
+            .trim_start_matches('把')
+            .trim()
+            .trim_end_matches("信息")
+            .trim_end_matches("数据"),
+    )
+}
+
+pub(crate) fn search_answer_follow_up(
+    goal: &str,
+    recent: &[(String, String)],
+) -> Option<BrowserAnswer> {
+    let subject = follow_up_subject(goal)?;
+    let (previous, outcome) = recent.iter().rev().find(|(turn, _)| {
+        follow_up_subject(turn).is_none()
+            || crate::navigation::baidu_request(command_body(turn)).is_some()
+    })?;
+    let (browser, query) = crate::navigation::baidu_request(command_body(previous))?;
+    let related = ["", "结果", "搜索结果", "刚才的结果", "刚才的搜索结果", "它"].contains(&subject)
+        || query.contains(subject)
+        || (subject == "温度" && query.contains("天气"));
+    // A canceled task does not establish which page is on screen.
+    (related && !query.is_empty() && !outcome.contains("已中断") && !outcome.contains("未完成"))
+        .then(|| BrowserAnswer::ReadCurrent {
+            browser: if browser == "浏览器" {
+                DEFAULT_BROWSER
+            } else {
+                browser
+            },
+            query: query.into(),
+        })
+}
+
+// Bounded browser evidence is kept in the live session only. A restored
+// chat can still use the completed answer, never a dispatch receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SearchMaterial {
+    pub query: String,
+    pub body: String,
+}
+
+pub(crate) fn conversion_tool(goal: &str) -> Option<&'static str> {
+    let compact = command_body(goal).to_ascii_lowercase().replace(char::is_whitespace, "");
+    if crate::navigation::baidu_request(command_body(goal)).is_some() { return None; }
+    let has = |words: &[&str]| words.iter().any(|word| compact.contains(word));
+    if has(&["重新搜", "重新查", "再搜", "补充搜索", "联网", "更新资料", "最新", "读取文件", "本地文件", "已有", "现有", "修改", "追加", "覆盖", "插入", "别", "不要", "不用", "怎么", "如何", "教我", "?", "？"])
+        || !has(&["搜索结果", "检索结果", "刚才查到", "刚才搜到", "刚才的资料", "上面的资料", "这些资料", "这个结果", "这些内容", "刚才的内容", "上面的内容", "上面这些", "上一轮", "这份资料", "刚才的结果", "查询结果"])
+            && !["把资料", "把结果", "把它", "整理成", "整理到", "做成", "转成"].iter().any(|v| compact.starts_with(v))
+    { return None; }
+    let verb = ["整理到", "整理成", "做成", "制作成", "汇总成", "汇总到", "转成", "生成", "做一", "制作", "输出为", "保存为", "导出为", "放到", "写成"]
+        .iter().filter_map(|v| compact.find(v).map(|i| i + v.len())).min()?;
+    let target = &compact[verb..];
+    if target.contains("这份") || target.contains("当前") || target.contains("刚才的") { return None; }
+    if ["ppt", "powerpoint", "幻灯片", "演示文稿"].iter().any(|f| target.contains(f)) {
+        Some(crate::presentation::TOOL)
+    } else if target.contains("word") || target.contains("docx") {
+        Some(crate::word::TOOL)
+    } else if target.contains("excel") || target.contains("xlsx") {
+        Some(crate::workbook::TABLE_TOOL)
+    } else { None }
+}
+
+pub(crate) fn previous_search_markdown(goal: &str, previous: &(String, String)) -> Option<Draft> {
+    let goal = command_body(goal).trim_end_matches(['。', '！', '!']);
+    let personal = ["我的电脑桌面", "我电脑桌面", "我的桌面", "电脑桌面", "桌面"];
+    let reference = [
+        "把资料",
+        "把这些资料",
+        "把刚才的资料",
+        "把上面的资料",
+        "把刚才查到的资料",
+        "把搜索结果",
+        "把刚才的搜索结果",
+        "把上面的搜索结果",
+        "把内容",
+        "把刚才的内容",
+    ];
+    let target = reference
+        .iter()
+        .find_map(|reference| goal.strip_prefix(reference))?
+        .trim_start();
+    let target = ["保存到", "存到", "写到", "放到"]
+        .iter()
+        .find_map(|verb| target.strip_prefix(verb))?
+        .trim_start();
+    let format = personal
+        .iter()
+        .find_map(|place| target.strip_prefix(place))?
+        .trim_start_matches(|c: char| c.is_whitespace() || "，,；;".contains(c))
+        .to_ascii_lowercase();
+    let format = [
+        "新的",
+        "新建一个",
+        "新建",
+        "另存为",
+        "另存",
+        "保存为",
+        "存成",
+        "作为",
+    ]
+    .iter()
+    .find_map(|lead| format.strip_prefix(lead))
+    .unwrap_or(&format)
+    .trim();
+    if !matches!(
+        format,
+        "md" | ".md" | "markdown" | "md文件" | "md 文件" | "markdown 文件" | "markdown 文档"
+    ) {
+        return None;
+    }
+
+    let (_, query) = crate::navigation::baidu_request(command_body(&previous.0))?;
+    let content = previous
+        .1
+        .strip_prefix(crate::outcome::TaskOutcome::Completed.record_prefix())?
+        .trim();
+    // A prior browser launch/search receipt is never the material to save.
+    if query.is_empty()
+        || content.is_empty()
+        || content.starts_with("已向浏览器提交")
+        || content.starts_with("已打开百度搜索")
+        || content.starts_with("浏览器已打开，但")
+    {
+        return None;
+    }
+
+    let title: String = query
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '.' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .take(44)
+        .collect();
+    Some(Draft {
+        title: format!("{}资料", title.trim()),
+        content: content.to_owned(),
+        ext: "md".into(),
+    })
+}
+
 // Search is a planning task even when a local grammar could open its page.
 // Preserve the complete utterance for the LLM, including delivery requirements.
 pub fn needs_planning(goal: &str) -> bool {
-    crate::navigation::baidu_request(command_body(goal)).is_some() || digest_intent(goal).is_some()
+    crate::navigation::scoped_lookup(goal) || crate::navigation::baidu_request(command_body(goal)).is_some() || digest_intent(goal).is_some()
 }
 
 // Reject an unsplit tool argument and let the LLM correct it from the full
@@ -503,6 +696,49 @@ pub async fn digest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_search_requests_keep_the_remaining_desktop_actions() {
+        for goal in ["打开浏览器搜索今天是多少度，切换到日历", "打开Chrome搜索天气，告诉我，再打开计算器"] {
+            assert!(search_answer(goal).is_none(), "{goal}");
+            let (_, query) = crate::navigation::baidu_request(goal).unwrap();
+            assert!(!query.contains("切换") && !query.contains("打开计算器"));
+        }
+    }
+
+    #[test]
+    fn save_follow_up_reuses_the_completed_search_answer() {
+        let goal = "把资料保存到我的电脑桌面，新的 md";
+        let body = "## 已查到的资料\n\n- 一条结论\n- [来源](https://example.test/)";
+        let previous = (
+            "打开电脑浏览器，搜索小傅哥。".into(),
+            format!(
+                "{}{}",
+                crate::outcome::TaskOutcome::Completed.record_prefix(),
+                body
+            ),
+        );
+        let draft = previous_search_markdown(goal, &previous).unwrap();
+        assert_eq!(draft.content, body);
+        assert_eq!(draft.ext, "md");
+        let plan = Plan::document(draft).unwrap();
+        assert_eq!(plan.last().op, Op::Document);
+        assert_eq!(plan.last().label, "小傅哥资料.md");
+        assert!(
+            previous_search_markdown("再查一下其他来源，把资料保存到桌面，新的 md", &previous)
+                .is_none()
+        );
+        assert!(
+            previous_search_markdown(
+                goal,
+                &(
+                    previous.0,
+                    "[桌面任务] 计划：搜索；结果：已向浏览器提交百度搜索".into()
+                )
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn spoken_search_delivery_uses_planner_and_rejects_unsplit_queries() {

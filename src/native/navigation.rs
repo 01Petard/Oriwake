@@ -6,8 +6,10 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 pub(super) type Reply = Sender<Result<i32, String>>;
 pub(super) enum Resource {
+    Running(String),
     Document(PathBuf),
     Workbook(PathBuf),
+    Presentation(PathBuf),
     File(PathBuf),
     Folder(PathBuf),
     Web(String),
@@ -23,10 +25,12 @@ pub(super) struct Switch {
     reply: Reply,
     start: Instant,
     last_activation: Option<Instant>,
+    front_since: Option<Instant>,
+    running_only: bool,
     verify_window: bool,
 }
 
-unsafe fn activate(app: Obj) {
+unsafe fn activate(app: Obj, running_only: bool) {
     let own: Obj = msg_send![class!(NSApplication), sharedApplication];
     let _: () = msg_send![own,yieldActivationToApplication:app];
     // activateIgnoringOtherApps: the request often comes from a background
@@ -34,6 +38,11 @@ unsafe fn activate(app: Obj) {
     // active app. A false return is not conclusive; the caller verifies the
     // frontmost PID and retries at a bounded rate.
     let _: Bool = msg_send![app,activateWithOptions:2usize];
+    if running_only {
+        let pid: i32 = msg_send![app, processIdentifier];
+        controls::request_frontmost(pid);
+        return;
+    }
     // Reinforce with LaunchServices (the `open -a` path): plain activate()
     // is refused for some apps even with the ignoring-other-apps flag.
     let bundle: Obj = msg_send![app, bundleURL];
@@ -112,6 +121,44 @@ pub(super) unsafe fn running_name(pid: i32) -> Option<String> {
     }
     let name: *const NSString = msg_send![process, localizedName];
     (!name.is_null()).then(|| (*name).to_string())
+}
+
+pub(super) unsafe fn running_is(pid: i32, name: &str) -> bool {
+    let Ok(expected) = installed(name) else { return false };
+    let process: Obj =
+        msg_send![class!(NSRunningApplication),runningApplicationWithProcessIdentifier:pid];
+    if process.is_null() {
+        return false;
+    }
+    let url: Obj = msg_send![process, bundleURL];
+    if url.is_null() {
+        return false;
+    }
+    let path: *const NSString = msg_send![url, path];
+    !path.is_null()
+        && PathBuf::from((*path).to_string()).canonicalize().is_ok_and(|actual| actual == expected)
+}
+
+// No window titles or document contents are needed for app discovery.
+pub(super) fn running_apps() -> String {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let items: Obj = msg_send![ws, runningApplications];
+        let count: usize = msg_send![items, count];
+        let front = active();
+        let mut apps = Vec::new();
+        for i in 0..count {
+            let app: Obj = msg_send![items, objectAtIndex:i];
+            let pid: i32 = msg_send![app, processIdentifier];
+            let policy: isize = msg_send![app, activationPolicy];
+            if policy != 0 || pid == std::process::id() as i32 { continue; }
+            if let Some(name) = running_name(pid) {
+                apps.push(serde_json::json!({"name": name, "frontmost": pid == front}));
+            }
+        }
+        apps.sort_by_key(|app| app["frontmost"] != true);
+        serde_json::json!({"running": apps}).to_string()
+    })
 }
 
 unsafe fn bundle_rank(
@@ -443,9 +490,16 @@ impl App {
     ) -> Result<(), &'static str> {
         let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
         let (path, page): (PathBuf, Obj) = match resource {
+            Resource::Running(name) => {
+                return self.switch_running(&name, true, cancel, lease, reply);
+            }
             Resource::Web(address) => (
                 default_browser()?,
                 msg_send![class!(NSURL),URLWithString:&*ns(&address)],
+            ),
+            Resource::Presentation(file) => (
+                installed("Microsoft PowerPoint")?,
+                msg_send![class!(NSURL),fileURLWithPath:&*ns(file.to_str().ok_or("无法读取文件名")?),isDirectory:Bool::NO],
             ),
             Resource::Workbook(file) => (
                 installed("Microsoft Excel")?,
@@ -527,6 +581,8 @@ impl App {
             reply,
             start: Instant::now(),
             last_activation: None,
+            front_since: None,
+            running_only: false,
             verify_window: true,
         });
         if page.is_null() {
@@ -555,6 +611,19 @@ impl App {
         if launch {
             return self.open_app(name, baidu_query, cancel, lease, reply);
         }
+        self.switch_running(name, false, cancel, lease, reply)
+    }
+
+    unsafe fn switch_running(
+        &mut self,
+        name: &str,
+        running_only: bool,
+        cancel: crate::task::Cancel,
+        lease: crate::coordinator::ActionLease,
+        reply: Reply,
+    ) -> Result<(), &'static str> {
+        if screen_locked() { return Err(locked_error()); }
+        if name.is_empty() || name.len() > 192 { return Err("请输入正在运行的应用全名"); }
         let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
         let key = app_query(name).ok_or("请输入正在运行的应用名称")?;
         let literal = app_key(name);
@@ -625,22 +694,27 @@ impl App {
                 matches.push((rank, (pid, app)));
             }
         }
+        if running_only {
+            matches.retain(|(rank, _)| *rank >= AppRank::Product);
+        }
         let (pid, app) = match select_app(matches)? {
+            None if running_only => return Err("[BLOCKED_APP_NOT_FOUND] 未找到匹配的运行中应用，未启动新应用"),
             Some(found) => found,
             None => {
                 // Not running: a human would just open it —「切换到备忘录」
                 // with Notes closed means launch Notes, not an error.
-                return self.open_app(name, baidu_query, cancel, lease, reply);
+                return self.open_app(name, None, cancel, lease, reply);
             }
         };
         let mut committed = false;
         if active() != pid {
             commit_switch(&cancel, lease, &mut committed).map_err(|_| "动作已失效")?;
-            activate(app);
+            activate(app, running_only);
         }
         self.last_label = None;
         self.switching = Some(Switch {
             launch: false,
+            running_only,
             cancel,
             lease,
             committed,
@@ -650,6 +724,7 @@ impl App {
             reply,
             start: Instant::now(),
             last_activation: Some(Instant::now()),
+            front_since: None,
             verify_window: true,
         });
         set(self.status, "正在确认前台应用…");
@@ -716,11 +791,22 @@ impl App {
                     return;
                 }
                 target.committed = committed;
-                activate(app);
+                activate(app, target.running_only);
                 target.last_activation = Some(Instant::now());
             }
         }
         let front = target.pid == pid;
+        // During rapid switches macOS may transiently report the requested
+        // PID and then restore the prior app. Wait for a continuous foreground
+        // interval before handing a running window back to the executor.
+        if !front {
+            target.front_since = None;
+        } else if target.running_only
+            && target.front_since.get_or_insert_with(Instant::now).elapsed().as_millis() < 350
+            && target.start.elapsed().as_secs() < 4
+        {
+            return;
+        }
         let mut window_ready = false;
         let mut window_problem = None;
         if front && target.verify_window {
@@ -730,7 +816,9 @@ impl App {
                 Err(e) => window_problem = Some(e),
             }
         }
-        if front && (!target.verify_window || window_ready) {
+        let settled_front = !target.running_only
+            || target.front_since.is_some_and(|at| at.elapsed().as_millis() >= 350);
+        if front && settled_front && (!target.verify_window || window_ready) {
             let target = self.switching.take().unwrap();
             self.pid = pid;
             self.add(
@@ -887,6 +975,25 @@ pub(super) unsafe fn check_document(a: &mut App) {
         assert!(!view.summary.contains("给未来的自己"));
         println!("TextEdit: focused field verified locally, value absent from model input");
     }
+    let material = "## 本地测试资料\n\n- 搜索结果原文。\n";
+    a.session.remember(
+        "打开电脑浏览器，搜索WaLi测试样本。",
+        &format!("{}{}", crate::outcome::TaskOutcome::Completed.record_prefix(), material),
+    );
+    a.submit("把资料保存到我的电脑桌面，新的 md".into());
+    assert!(a.http.is_none() && a.job.as_ref().is_some_and(|job| !job.agent));
+    let start = Instant::now();
+    while a.job.is_some() && start.elapsed().as_secs() < 12 {
+        let run: Obj = msg_send![class!(NSRunLoop), currentRunLoop];
+        let until: Obj = msg_send![class!(NSDate),dateWithTimeIntervalSinceNow:0.01f64];
+        let _: () = msg_send![run,runUntilDate:until];
+        a.tick();
+    }
+    let saved = std::fs::read_to_string(dir.join("WaLi测试样本资料.md")).unwrap();
+    assert_eq!(saved, material.trim());
+    assert!(a.job.is_none() && text(a.status).contains("文本编辑已激活"));
+    println!("previous search answer exported as Markdown without model or browser search");
+
 }
 
 // Explicit integration check. Exercise the same action as Return in the composer.

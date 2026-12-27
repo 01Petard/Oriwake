@@ -751,6 +751,7 @@ fn looks_like_task(core: &str) -> bool {
         ]
         .iter()
         .any(|p| core.starts_with(p))
+        || crate::navigation::scoped_lookup(core)
         || crate::agent::wants_action(core)
         || !matches!(
             crate::navigation::route(core),
@@ -758,6 +759,7 @@ fn looks_like_task(core: &str) -> bool {
         )
         || crate::research::digest_intent(core).is_some()
         || crate::document::requested(core)
+        || crate::research::conversion_tool(core).is_some()
         || crate::presentation::requested(core)
 }
 

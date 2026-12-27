@@ -12,6 +12,7 @@ const BASE: &[u8] = include_bytes!("../resources/presentation-base.pptx");
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
 pub(crate) fn requested(goal: &str) -> bool {
+    if crate::research::conversion_tool(goal) == Some(TOOL) { return true; }
     let goal = goal.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| goal.contains(word));
     let formats = ["powerpoint", "ppt", "演示文稿", "幻灯片"];
@@ -44,6 +45,7 @@ struct Deck {
 #[serde(deny_unknown_fields)]
 struct Slide {
     title: String,
+    #[serde(alias = "bollets")]
     bullets: Vec<String>,
 }
 
