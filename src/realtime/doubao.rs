@@ -589,6 +589,47 @@ fn send_audio_chunk(ws: &mut Ws, pcm: &[u8]) -> Result<(), String> {
     ws.send_text(&json!({"type": "input_audio_buffer.append", "audio": audio}).to_string())
 }
 
+// 招呼语播放窗口内的上行静音保护。外放时系统 AEC（voice processing）无法完全
+// 消除扬声器回声，残余回声随麦克风上行后，Seeduplex 服务端会把它当成用户说话，
+// 立刻打断自己的招呼语（表现为刚说「你好，我是 WaLi」就被掐断，状态仍停在
+// 「已连接」）。招呼语窗口内改发静音帧——20ms 保活节奏不变、协议不受影响，
+// 窗口结束（音频播完或超时）立即恢复透传，正常插话不受影响。
+const GREETING_GATE_WINDOW: Duration = Duration::from_millis(6000);
+const GREETING_GATE_TAIL: Duration = Duration::from_millis(250);
+
+struct MicGate {
+    until: Instant,
+}
+
+impl MicGate {
+    fn new() -> Self {
+        Self {
+            until: Instant::now(),
+        }
+    }
+    fn arm(&mut self, now: Instant) {
+        self.until = now + GREETING_GATE_WINDOW;
+    }
+    // 招呼语音频播完（或被打断）后只保留极短的尾部混响保护。
+    fn release(&mut self, now: Instant) {
+        self.until = now + GREETING_GATE_TAIL;
+    }
+    fn active(&self, now: Instant) -> bool {
+        now < self.until
+    }
+}
+
+fn greeting_gate_chunk(gate: &MicGate, queue: &mut VecDeque<u8>, now: Instant) -> [u8; 640] {
+    let mut chunk = [0u8; 640];
+    if gate.active(now) {
+        return chunk;
+    }
+    for b in chunk.iter_mut() {
+        *b = queue.pop_front().unwrap_or(0);
+    }
+    chunk
+}
+
 fn session_config(session_id: &str, voice: &str, instructions: &str, seq: u64) -> String {
     json!({
         "type": "session.create",
@@ -887,6 +928,8 @@ fn run_session(
     let mut resampler: Option<(u32, LinearResampler, Vec<f32>)> = None;
     let mut next_send = Instant::now();
     let mut greeting_sent = false;
+    let mut gate = MicGate::new();
+    let mut greeting_pending = false;
     loop {
         // 1. 处理麦克风与 UI 指令。
         loop {
@@ -909,13 +952,11 @@ fn run_session(
             }
         }
         // 2. 严格按 20ms 节奏发送一帧 16k/16bit 单声道 PCM（静音补零保活）。
+        //    招呼语窗口内上行固定静音，防止外放回声触发服务端自动打断。
         if ready {
             let now = Instant::now();
             if now >= next_send {
-                let mut chunk = [0u8; 640];
-                for b in chunk.iter_mut() {
-                    *b = queue.pop_front().unwrap_or(0);
-                }
+                let chunk = greeting_gate_chunk(&gate, &mut queue, now);
                 send_audio_chunk(&mut ws, &chunk)?;
                 next_send += Duration::from_millis(20);
                 if next_send + Duration::from_millis(80) < now {
@@ -942,11 +983,64 @@ fn run_session(
                     })
                     .to_string();
                     ws.send_text(&commit)?;
+                    gate.arm(Instant::now());
+                    greeting_pending = true;
                 }
+            }
+            if greeting_pending
+                && matches!(
+                    v["type"].as_str().unwrap_or(""),
+                    "response.output_audio.done" | "response.canceled" | "response.done"
+                )
+            {
+                greeting_pending = false;
+                gate.release(Instant::now());
             }
             if emit_parsed(emit, &v)? {
                 return Ok(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[test]
+    fn mic_gate_is_inactive_before_being_armed() {
+        let gate = MicGate::new();
+        assert!(!gate.active(Instant::now()));
+    }
+
+    #[test]
+    fn armed_gate_silences_upstream_and_releases_on_greeting_audio_done() {
+        let mut gate = MicGate::new();
+        let now = Instant::now();
+        gate.arm(now);
+        assert!(gate.active(now + Duration::from_secs(1)));
+        assert!(gate.active(now + GREETING_GATE_WINDOW - Duration::from_millis(1)));
+        assert!(!gate.active(now + GREETING_GATE_WINDOW));
+
+        let mut queue: VecDeque<u8> = (0u8..=255).collect();
+        let chunk = greeting_gate_chunk(&gate, &mut queue, now + Duration::from_millis(100));
+        assert!(chunk.iter().all(|b| *b == 0));
+        assert_eq!(queue.len(), 256);
+
+        gate.release(now + Duration::from_secs(2));
+        assert!(gate.active(now + Duration::from_secs(2) + Duration::from_millis(100)));
+        let chunk = greeting_gate_chunk(&gate, &mut queue, now + Duration::from_secs(3));
+        assert!(chunk.iter().any(|b| *b != 0));
+        assert!(queue.len() < 256);
+    }
+
+    #[test]
+    fn gate_releases_only_for_greeting_completion_events() {
+        let mut gate = MicGate::new();
+        let now = Instant::now();
+        gate.arm(now);
+        let mut queue: VecDeque<u8> = VecDeque::new();
+        let chunk = greeting_gate_chunk(&gate, &mut queue, now + Duration::from_millis(50));
+        assert!(chunk.iter().all(|b| *b == 0));
     }
 }

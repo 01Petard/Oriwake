@@ -11,6 +11,25 @@ pub(super) struct PendingTool {
     task: Option<crate::coordinator::TaskId>,
 }
 
+// 语音事件诊断日志（Console.app / log stream 可查）。打断、断开这类瞬态
+// 现象没有持久 UI 痕迹，排查时需要知道服务端到底发了哪些事件。
+unsafe extern "C" {
+    fn NSLog(format: Obj, ...);
+}
+
+fn voice_log(event: &str, detail: &str) {
+    let text = format!("[doubao] {event} {detail}");
+    let Ok(line) = std::ffi::CString::new(text) else {
+        return;
+    };
+    unsafe {
+        let s: Obj = msg_send![class!(NSString), stringWithUTF8String: line.as_ptr()];
+        let fmt: Obj = msg_send![class!(NSString),
+            stringWithUTF8String: b"%@\n".as_ptr().cast::<std::ffi::c_char>()];
+        NSLog(fmt, s);
+    }
+}
+
 #[derive(Default)]
 pub(super) enum VoiceTurn {
     #[default]
@@ -156,7 +175,8 @@ impl App {
         self.doubao_text.clear();
         self.doubao_tool = None;
         self.doubao_turn = VoiceTurn::Closed;
-        self.doubao_player.stop();
+        // 解绑并释放对输入引擎的引用（会话拆除，播放器回到独立状态）。
+        self.doubao_player.unbind();
     }
     pub(super) unsafe fn doubao_event(&mut self, event: VoiceEvent) {
         match event {
@@ -175,6 +195,7 @@ impl App {
                 // 用户开口：立刻停掉本地尚未播完的旧音频（模型侧也会自动打断）。
                 self.doubao_player.stop();
                 self.last_input = Instant::now();
+                voice_log("user-started", "服务端检测到说话（含回声误判可能）");
                 set(self.status, "正在听 · 可以直接说话打断");
             }
             VoiceEvent::UserPartial(_) => {}
@@ -237,6 +258,7 @@ impl App {
             }
             VoiceEvent::AudioDone => {}
             VoiceEvent::Canceled => {
+                voice_log("response-canceled", "服务端取消了当前回复");
                 self.doubao_player.stop();
             }
             VoiceEvent::ResponseDone => {
@@ -267,10 +289,12 @@ impl App {
                 arguments,
             } => self.doubao_tool_call(call_id, name, arguments),
             VoiceEvent::Error(msg) => {
+                voice_log("error", &msg);
                 set(self.status, &msg);
             }
             VoiceEvent::Closed(reason) => {
                 // 会话断开：保留当前对话记录，关闭麦克风，避免静默失败。
+                voice_log("closed", &reason);
                 self.mic += 1;
                 self.voice = None;
                 self.mic_on = false;

@@ -1856,6 +1856,63 @@ fn compact_control_history(messages: &mut [Value]) {
     }
 }
 
+// Long text observations (OCR pages, browser page bodies) are evidence at the
+// moment they are read, but a long visual task would otherwise grow the prompt
+// without bound — the main driver of slow, expensive planner turns. Keep the
+// two most recent reads verbatim; compact older ones to their receipt plus a
+// bounded body head. Fresh outcomes are evaluated before compaction, and
+// verified page material already lives in the research material, so evidence
+// extraction is unaffected.
+const TEXT_READ_COMPACT_MIN_CHARS: usize = 400;
+const TEXT_READ_COMPACT_KEEP_CHARS: usize = 240;
+
+// Split a tool result whose first「窗口观察：」block is an OCR or page-text
+// read: returns (receipt, header, body). JSON control snapshots are handled by
+// `compact_control_history` and never match here.
+fn split_text_read(content: &str) -> Option<(&str, &str, &str)> {
+    let marker = "\n窗口观察：";
+    let idx = content.find(marker)?;
+    let after = &content[idx + marker.len()..];
+    let line_end = after.find('\n').unwrap_or(after.len());
+    let header = &after[..line_end];
+    if !(header.starts_with("以下是当前窗口的 OCR 文字")
+        || header.starts_with("以下是当前网页"))
+    {
+        return None;
+    }
+    let body = if line_end >= after.len() {
+        ""
+    } else {
+        &after[line_end + 1..]
+    };
+    Some((&content[..idx], header, body))
+}
+
+fn compact_text_read_history(messages: &mut [Value]) {
+    let mut retained = 0;
+    for message in messages.iter_mut().rev() {
+        if message["role"] != "tool" {
+            continue;
+        }
+        let Some(content) = message["content"].as_str() else {
+            continue;
+        };
+        let Some((receipt, header, body)) = split_text_read(content) else {
+            continue;
+        };
+        if body.chars().count() <= TEXT_READ_COMPACT_MIN_CHARS {
+            continue;
+        }
+        retained += 1;
+        if retained > 2 {
+            let mut digest: String = body.trim().chars().take(TEXT_READ_COMPACT_KEEP_CHARS).collect();
+            digest.push_str("…（旧文字观察已压缩，需要时重新读取）");
+            message["content"] =
+                Value::String(format!("{receipt}\n窗口观察：{header}\n{digest}"));
+        }
+    }
+}
+
 // Condense tool observations for the final answer if the budget runs out.
 fn wrap_notes(messages: &[Value]) -> String {
     let mut items = Vec::new();
@@ -2187,6 +2244,7 @@ pub(crate) fn run_report_with_browser_answer<B: Brain, T: Tools>(
                 compact_tools = false;
             }
             compact_control_history(&mut messages);
+            compact_text_read_history(&mut messages);
             tools.before_model(&scope);
             let decision = brain.turn_scoped(&messages, &tools_schema, &scope);
             tools.after_model();
@@ -3540,6 +3598,53 @@ mod tests {
         let compacted = messages.clone();
         compact_control_history(&mut messages);
         assert_eq!(messages, compacted);
+    }
+
+    #[test]
+    fn old_text_reads_are_compacted_recent_two_stay_verbatim() {
+        let body = |seed: &str| {
+            std::iter::repeat_n(format!("第{seed}段页面正文内容"), 60)
+                .collect::<Vec<_>>()
+                .join("")
+        };
+        let ocr = |seed: &str| {
+            format!("已读取当前目标窗口文字\n窗口观察：以下是当前窗口的 OCR 文字。\n{}", body(seed))
+        };
+        let mut messages = vec![
+            json!({"role":"user","content":"读屏并回答"}),
+            json!({"role":"tool","tool_call_id":"1","content":ocr("a")}),
+            json!({"role":"tool","tool_call_id":"2","content":ocr("b")}),
+            json!({"role":"tool","tool_call_id":"3","content":ocr("c")}),
+            json!({"role":"tool","tool_call_id":"4","content":ocr("d")}),
+        ];
+        compact_text_read_history(&mut messages);
+        assert_eq!(messages[4]["content"], json!(ocr("d")));
+        assert_eq!(messages[3]["content"], json!(ocr("c")));
+        let old = messages[1..3]
+            .iter()
+            .map(|m| m["content"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(old.iter().all(|text| text.contains("已读取当前目标窗口文字")));
+        assert!(old.iter().all(|text| text.contains("旧文字观察已压缩")));
+        assert!(old.iter().all(|text| text.contains("第a段页面正文内容") || text.contains("第b段页面正文内容")));
+        // Compaction is idempotent: the digest is below the retention threshold.
+        let once = messages.clone();
+        compact_text_read_history(&mut messages);
+        assert_eq!(messages, once);
+    }
+
+    #[test]
+    fn short_reads_and_control_snapshots_never_get_text_compacted() {
+        let view = json!({"应用":"Calculator","弹窗":false,"部分列表":false,"控件":[{"名称":"结果"}]}).to_string();
+        let short = "已读取当前目标窗口文字\n窗口观察：以下是当前网页的可访问文字。\n正文很短";
+        let mut messages = vec![
+            json!({"role":"tool","tool_call_id":"1","content":short}),
+            json!({"role":"tool","tool_call_id":"2","content":format!("已观察\n窗口观察：{view}")}),
+            json!({"role":"tool","tool_call_id":"3","content":"已读取当前目标窗口文字\n窗口观察：网页正文 123"}),
+        ];
+        let original = messages.clone();
+        compact_text_read_history(&mut messages);
+        assert_eq!(messages, original);
     }
 
     #[test]

@@ -161,6 +161,15 @@ impl View {
             .as_ref()
             .map(|focus| unsafe { string(focus.0, "AXRole") })
     }
+    // Semantic-relocation guard comparisons between the observation a plan was
+    // made on and a fresh rescan. Window identity must hold for every action;
+    // focus identity only matters for actions that target the focused element.
+    pub(in crate::native) fn same_window_as(&self, other: &View) -> bool {
+        unsafe { CFEqual(self.window.0, other.window.0) }
+    }
+    pub(in crate::native) fn same_focus_as(&self, other: &View) -> bool {
+        unsafe { same_element(self.focus.as_ref(), other.focus.as_ref()) }
+    }
     pub(in crate::native) fn selection(&self) -> Option<[isize; 2]> {
         self.selection
     }
@@ -377,10 +386,14 @@ impl StructureHasher {
         match value {
             Some(frame) => {
                 self.bytes(&[1]);
-                self.f64("x", frame.origin.x);
-                self.f64("y", frame.origin.y);
-                self.f64("w", frame.size.width);
-                self.f64("h", frame.size.height);
+                // Quantize to whole points: sub-point frame jitter from
+                // animations or fractional layouts must not invalidate an
+                // otherwise identical tree. Real layout shifts (>= 1pt) and
+                // appear/disappear changes still change the fingerprint.
+                self.f64("x", frame.origin.x.round());
+                self.f64("y", frame.origin.y.round());
+                self.f64("w", frame.size.width.round());
+                self.f64("h", frame.size.height.round());
             }
             None => self.bytes(&[0]),
         }
@@ -438,7 +451,6 @@ fn hash_view_tail(
     partial: bool,
     focus_present: bool,
     focus_role: Option<&str>,
-    selection: Option<[isize; 2]>,
 ) {
     hasher.number("nodes", nodes as isize);
     hasher.number("controls", controls_count as isize);
@@ -447,13 +459,48 @@ fn hash_view_tail(
     hasher.flag("focus", Some(focus_present));
     hasher.tag("focus-role");
     hasher.tag(focus_role.unwrap_or(""));
-    hasher.tag("selection");
-    match selection {
-        Some(range) => {
-            hasher.number("start", range[0]);
-            hasher.number("length", range[1]);
-        }
-        None => hasher.tag("none"),
+    // The selected text range is intentionally excluded. A blinking caret or
+    // IME movement inside the very field an action targets would otherwise
+    // invalidate the whole tree between planning and execution. Selection is
+    // still compared explicitly by the settle loop (`view_identity_matches`)
+    // and by `after()` change detection, so nothing loses its change signal.
+}
+
+#[cfg(test)]
+mod fingerprint_tolerance_tests {
+    use super::*;
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> Option<NSRect> {
+        Some(NSRect {
+            origin: NSPoint { x, y },
+            size: NSSize {
+                width: w,
+                height: h,
+            },
+        })
+    }
+
+    fn hashed_rect(frame: Option<NSRect>) -> u64 {
+        let mut hasher = StructureHasher::new();
+        hasher.rect("frame", frame);
+        hasher.0
+    }
+
+    #[test]
+    fn sub_point_frame_jitter_does_not_change_the_fingerprint() {
+        let base = hashed_rect(rect(10.0, 20.0, 300.0, 44.0));
+        assert_eq!(hashed_rect(rect(10.4, 20.0, 300.0, 44.0)), base);
+        assert_eq!(hashed_rect(rect(10.0, 19.6, 300.0, 44.0)), base);
+        assert_eq!(hashed_rect(rect(10.0, 20.0, 300.49, 44.0)), base);
+        // A real layout shift (>= half a point past the rounding boundary)
+        // must still change the fingerprint.
+        assert_ne!(hashed_rect(rect(11.0, 20.0, 300.0, 44.0)), base);
+        assert_ne!(hashed_rect(rect(10.0, 20.0, 301.0, 44.0)), base);
+    }
+
+    #[test]
+    fn absent_and_present_frames_stay_distinguishable() {
+        assert_ne!(hashed_rect(None), hashed_rect(rect(0.0, 0.0, 0.0, 0.0)));
     }
 }
 
@@ -586,7 +633,6 @@ unsafe fn scan(pid: i32, cancel: &Cancel) -> Result<View, String> {
         partial,
         focus.is_some(),
         focus_role.as_deref(),
-        selection,
     );
     let summary = json!({
         "应用":navigation::running_name(pid),

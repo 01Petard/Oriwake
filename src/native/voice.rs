@@ -59,6 +59,8 @@ pub struct Listener {
     ready: bool,
     heard: bool,
     hint: &'static str,
+    // 看门狗复活标记：仅允许重启输入引擎一次，连续失败仍判定麦克风故障。
+    revived: bool,
     onset: Arc<AtomicBool>,
     gate: Option<vad::Gate>,
     doubao: bool,
@@ -78,6 +80,10 @@ impl Listener {
     }
     pub fn is_doubao(&self) -> bool {
         self.doubao
+    }
+    // 下行播放器复用本引擎做全双工（见 PcmPlayer::bind 注释）。
+    pub fn engine_handle(&self) -> Retained<AnyObject> {
+        self.engine.clone()
     }
 }
 impl Drop for Listener {
@@ -157,6 +163,15 @@ impl Listener {
     }
     pub fn offline(&self) -> bool {
         !self.doubao && self.apple.is_none()
+    }
+    // 音频会话被重整（外放开启/设备切换）后输入 tap 可能停摆：重启引擎尝试
+    // 恢复麦克风帧，成功后重置看门狗计时，避免误杀整个语音会话。
+    pub unsafe fn revive_input(&mut self) -> bool {
+        let ok: Bool = msg_send![&*self.engine, startAndReturnError: std::ptr::null_mut::<Obj>()];
+        if ok.as_bool() {
+            self.last_frame = Instant::now();
+        }
+        ok.as_bool()
     }
     pub fn level(&self) -> f64 {
         self.volume
@@ -292,6 +307,7 @@ pub unsafe fn listen(tx: UiSender, id: u64, duplex: bool) -> Result<Listener, &'
         ready: false,
         heard: false,
         hint: "",
+        revived: false,
         onset,
         gate,
         doubao: false,
@@ -373,6 +389,7 @@ pub unsafe fn listen_doubao(
         ready: false,
         heard: false,
         hint: "",
+        revived: false,
         onset,
         gate: None,
         doubao: true,
@@ -485,10 +502,16 @@ struct AudioOut {
     format: Retained<AnyObject>,
     rate: i32,
     running: bool,
+    // 引擎由外部持有（豆包输入引擎）：halt 只停播放节点，不动引擎与麦克风 tap。
+    shared: bool,
 }
 impl AudioOut {
-    unsafe fn open(rate: i32) -> Option<Self> {
-        let engine: Retained<AnyObject> = msg_send![class!(AVAudioEngine), new];
+    unsafe fn open(rate: i32, shared: Option<Retained<AnyObject>>) -> Option<Self> {
+        let borrowed = shared.is_some();
+        let engine = match shared {
+            Some(engine) => engine,
+            None => msg_send![class!(AVAudioEngine), new],
+        };
         let node: Retained<AnyObject> = msg_send![class!(AVAudioPlayerNode), new];
         let alloc: Allocated<AnyObject> = msg_send![class!(AVAudioFormat), alloc];
         let format: Option<Retained<AnyObject>> =
@@ -510,6 +533,7 @@ impl AudioOut {
             format,
             rate,
             running: true,
+            shared: borrowed,
         })
     }
     unsafe fn ensure_running(&mut self) -> bool {
@@ -559,7 +583,9 @@ impl AudioOut {
     }
     unsafe fn halt(&mut self) {
         let _: () = msg_send![&*self.node, stop];
-        let _: () = msg_send![&*self.engine, stop];
+        if !self.shared {
+            let _: () = msg_send![&*self.engine, stop];
+        }
         self.running = false;
     }
 }
@@ -567,6 +593,11 @@ impl AudioOut {
 // 与 Reader 独立，打断时整体停掉并丢弃尚未播完的块。
 pub(super) struct PcmPlayer {
     out: Option<AudioOut>,
+    // 豆包全双工：下行播放复用麦克风输入的同一个 AVAudioEngine。此前输入 AEC
+    // 引擎与独立播放引擎并存，第二个引擎启动时 CoreAudio 重整音频会话会让输入
+    // tap 停摆（3 秒无帧，看门狗误判「未收到音频」直接拆掉会话）。单引擎全双工
+    // 下，AEC 的回声参考还包含本端外放，回声消除才真正生效。
+    shared: Option<Retained<AnyObject>>,
     pending: Arc<AtomicUsize>,
     cancel: Arc<AtomicU64>,
     epoch: u64,
@@ -576,11 +607,22 @@ impl PcmPlayer {
     pub fn new() -> Self {
         Self {
             out: None,
+            shared: None,
             pending: Arc::new(AtomicUsize::new(0)),
             cancel: Arc::new(AtomicU64::new(0)),
             epoch: 0,
             played: false,
         }
+    }
+    pub unsafe fn bind(&mut self, engine: Retained<AnyObject>) {
+        self.stop();
+        self.out = None;
+        self.shared = Some(engine);
+    }
+    pub unsafe fn unbind(&mut self) {
+        self.stop();
+        self.out = None;
+        self.shared = None;
     }
     pub fn busy(&self) -> bool {
         self.played || self.pending.load(Ordering::Acquire) > 0
@@ -590,7 +632,7 @@ impl PcmPlayer {
             return;
         }
         if self.out.as_ref().is_none_or(|o| o.rate != rate) {
-            self.out = AudioOut::open(rate);
+            self.out = AudioOut::open(rate, self.shared.clone());
             self.played = false;
         }
         let Some(out) = self.out.as_ref() else { return };
@@ -1022,7 +1064,7 @@ impl Reader {
             return;
         }
         if self.out.as_ref().is_none_or(|o| o.rate != rate) {
-            self.out = AudioOut::open(rate);
+            self.out = AudioOut::open(rate, None);
             if self.out.is_none() {
                 self.enter_fallback();
                 return;
@@ -1181,12 +1223,20 @@ impl App {
         v.volume = (peak as f64 * 8.).min(1.);
         if frames > 0 {
             v.last_frame = Instant::now();
+            v.revived = false;
             if rms >= 0.0015 || peak >= 0.012 {
                 v.last_audio = Some(v.last_frame);
                 v.heard = true;
             }
         }
         if v.last_frame.elapsed().as_secs() >= 3 {
+            // 豆包全双工：音频会话重整（外放开启/设备切换）可让输入 tap 暂时
+            // 停摆。先尝试重启输入引擎一次，恢复帧则继续会话，仍无帧才判定
+            // 麦克风故障，避免招呼语播放期间误杀整个语音会话。
+            if v.is_doubao() && !v.revived && v.revive_input() {
+                v.revived = true;
+                return;
+            }
             self.speech_failure("未收到音频 · 请检查输入设备并重新开麦");
             return;
         }

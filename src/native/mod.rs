@@ -1594,6 +1594,9 @@ impl App {
                             crate::realtime::doubao::INSTRUCTIONS.to_owned(),
                         ) {
                             Ok(v) => {
+                                // 下行播放复用输入引擎（单引擎全双工），避免
+                                // 双 AVAudioEngine 争抢音频会话导致输入 tap 停摆。
+                                self.doubao_player.bind(v.engine_handle());
                                 self.voice = Some(v);
                                 set(self.status, "豆包实时语音连接中…");
                             }

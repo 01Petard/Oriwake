@@ -165,6 +165,30 @@ fn observation_ready_for_action(stable: bool, ready: bool, partial: bool, sparse
     stable && ready && !partial && !sparse
 }
 
+// Actions whose write target is "whatever has keyboard focus now". Their safety
+// depends on the focused element staying the one the planner saw, so a
+// structure retry must additionally attest focus identity.
+fn focus_bound_action(name: &str) -> bool {
+    matches!(name, "type_text" | "key_press")
+}
+
+// Decision for the structure-changed guard: instead of always bouncing back to
+// the model, proceed when a fresh complete rescan still satisfies the exact
+// invariants the action's execution relies on. Label-targeted actions are
+// re-resolved against the live tree by the executor anyway, so for them only
+// the observed window must still be the same one; focus-bound actions must
+// additionally still have the same focused element. Everything else — a
+// different window, a sheet or dialog swapping in, moved keyboard focus —
+// keeps the existing reject-and-replan behavior.
+fn structure_retry_proceeds(
+    name: &str,
+    fresh_ready: bool,
+    same_window: bool,
+    same_focus: bool,
+) -> bool {
+    fresh_ready && same_window && (!focus_bound_action(name) || same_focus)
+}
+
 fn action_requires_ready_observation(name: &str) -> bool {
     matches!(
         name,
@@ -1337,6 +1361,7 @@ impl App {
                 model_observation: None,
                 open_presentation: crate::navigation::opens_powerpoint_first(&goal),
                 has_model_turn: false,
+                ever_action_ready: false,
                 revision: 0,
                 pending: verify_first,
                 desktop_active,
@@ -2298,6 +2323,11 @@ struct AgentBridge {
     model_observation: Option<crate::coordinator::ObservationPermit>,
     open_presentation: bool,
     has_model_turn: bool,
+    // True once this task has held an action-ready observation. The guard's
+    // no-view branch uses it to tell the common post-action invalidation (the
+    // planner already received a fresh 窗口观察 in the previous tool result)
+    // apart from a planner that has never seen the target window.
+    ever_action_ready: bool,
     desktop_active: Arc<AtomicBool>,
     tx: UiSender,
     id: u64,
@@ -2393,6 +2423,17 @@ fn approval_decision(
 }
 
 impl AgentBridge {
+    // Single store point for fresh observations: remembers whether this task
+    // has ever held an action-ready view, so the guard's no-view branch can
+    // distinguish the routine post-action invalidation from a planner that
+    // has never seen the target window.
+    fn remember_view(&mut self, view: controls::observe::View) {
+        if view.is_action_ready() {
+            self.ever_action_ready = true;
+        }
+        self.view = Some(view);
+    }
+
     fn observe_focus_changes(&mut self) {
         if !controls::focus::is_chrome(self.pid) {
             self.focus_watch = None;
@@ -3467,18 +3508,27 @@ impl AgentBridge {
                             fresh.partial,
                             fresh.sparse,
                         );
+                        let same_window = fresh.same_window_as(view);
+                        let same_focus = fresh.same_focus_as(view);
+                        let proceed =
+                            structure_retry_proceeds(name, fresh_complete, same_window, same_focus);
                         let summary = fresh.summary.clone();
                         self.view = None;
-                        self.view = Some(fresh);
+                        self.remember_view(fresh);
                         self.revision += 1;
-                        return Err(format!(
-                            "{reason}，本步未执行。请根据最新窗口观察重新规划；{}。\n窗口观察：{summary}",
-                            if fresh_complete {
-                                "观察现已稳定，可基于本结果重新决定下一步"
-                            } else {
-                                "当前观察仍不完整，请先等待页面或控件就绪"
-                            }
-                        ));
+                        if !proceed {
+                            return Err(format!(
+                                "{reason}，本步未执行。请根据最新窗口观察重新规划；{}。\n窗口观察：{summary}",
+                                if fresh_complete {
+                                    "观察现已稳定，可基于本结果重新决定下一步"
+                                } else {
+                                    "当前观察仍不完整，请先等待页面或控件就绪"
+                                }
+                            ));
+                        }
+                        // 语义重定位成立：最新完整观察仍是同一窗口（焦点型动作
+                        // 还要求焦点元素未变），目标语义与模型规划时一致，直接
+                        // 按本步执行，不再浪费一个模型回合重新规划。
                     }
                 } else {
                     let view = match controls::observe::read(self.pid, cancel, true) {
@@ -3504,22 +3554,31 @@ impl AgentBridge {
                         view.partial,
                         view.sparse,
                     );
-                    let summary = view.summary.clone();
-                    self.view = Some(view);
-                    self.revision += 1;
-                    return Err(format!(
-                        "尚未观察当前窗口，本步未执行。请根据控件重新规划。{}。\n窗口观察：{summary}",
-                        if complete {
-                            "最新观察已完整稳定"
-                        } else {
-                            "最新观察仍不完整，请等待页面或控件就绪"
-                        }
-                    ));
+                    // 本任务此前已持有过可动作观察：视图为空只可能是上一步动作
+                    // 造成的例行失效，而模型在上一步的工具结果里已经拿到过新鲜
+                    // 的窗口观察。此时再强制报错只会烧掉一个模型回合，重规划所
+                    // 依据的观察反而比手上这份更旧——直接按本步执行。
+                    if complete && self.ever_action_ready {
+                        self.remember_view(view);
+                        self.revision += 1;
+                    } else {
+                        let summary = view.summary.clone();
+                        self.remember_view(view);
+                        self.revision += 1;
+                        return Err(format!(
+                            "尚未观察当前窗口，本步未执行。请根据控件重新规划。{}。\n窗口观察：{summary}",
+                            if complete {
+                                "最新观察已完整稳定"
+                            } else {
+                                "最新观察仍不完整，请等待页面或控件就绪"
+                            }
+                        ));
+                    }
                 }
             } else if self.view.is_none() {
                 let view = controls::observe::read(self.pid, cancel, true)?;
                 let summary = view.summary.clone();
-                self.view = Some(view);
+                self.remember_view(view);
                 self.revision += 1;
                 return Err(format!(
                     "尚未观察当前窗口，本步未执行。请根据最新观察重新规划。\n窗口观察：{summary}"
@@ -3655,7 +3714,7 @@ impl AgentBridge {
                     "未观察到控件变化，不能据此判断任务完成，请勿重复提交。"
                 };
                 let detail = format!("{state}\n窗口观察：{}", view.summary);
-                self.view = Some(view);
+                self.remember_view(view);
                 detail
             }
             Err(e) if inspect => return Err(e),
@@ -4845,6 +4904,7 @@ pub(super) unsafe fn check_ui_loop(a: &mut App, fixture: Option<String>, focus_c
             model_observation: None,
             open_presentation: false,
             has_model_turn: false,
+            ever_action_ready: false,
             revision: 0,
             pending: false,
             desktop_active,
@@ -5336,6 +5396,7 @@ pub(super) unsafe fn check_browser_sources(a: &mut App, base: Option<String>) {
             model_observation: None,
             open_presentation: false,
             has_model_turn: false,
+            ever_action_ready: false,
             revision: 0,
             pending: false,
             desktop_active,
@@ -8225,6 +8286,7 @@ fn observation_bridge(pid: i32) -> AgentBridge {
         model_observation: None,
         open_presentation: false,
         has_model_turn: false,
+        ever_action_ready: false,
         desktop_active: Default::default(),
         tx,
         id: 0,
@@ -9270,6 +9332,7 @@ mod reliability_tests {
             model_observation: None,
             open_presentation: false,
             has_model_turn: false,
+            ever_action_ready: false,
             desktop_active: Default::default(),
             tx,
             id: 0,
@@ -9388,6 +9451,39 @@ mod reliability_tests {
         }
         assert!(!action_requires_ready_observation("screen_task"));
         assert!(!action_requires_ready_observation("ui_inspect"));
+    }
+
+    #[test]
+    fn focus_bound_actions_need_focus_identity_in_a_structure_retry() {
+        for name in ["type_text", "key_press"] {
+            assert!(focus_bound_action(name), "{name}");
+        }
+        for name in ["ui_click", "ui_type", "ui_check", "ui_sequence", "ui_scroll"] {
+            assert!(!focus_bound_action(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn structure_retry_proceeds_only_when_target_semantics_survive() {
+        // Fresh complete scan of the same window: label actions proceed, and
+        // focus-bound actions proceed only while the focused element is
+        // still the one the plan was made on.
+        assert!(structure_retry_proceeds("ui_click", true, true, false));
+        assert!(structure_retry_proceeds("ui_scroll", true, true, true));
+        assert!(structure_retry_proceeds("type_text", true, true, true));
+
+        // A different window (dialog, sheet, app switch) always rejects.
+        assert!(!structure_retry_proceeds("ui_click", true, false, true));
+        assert!(!structure_retry_proceeds("type_text", true, false, true));
+
+        // Focus moved: focus-bound actions reject, label actions still proceed
+        // because the executor re-resolves the label against the live tree.
+        assert!(!structure_retry_proceeds("type_text", true, true, false));
+        assert!(structure_retry_proceeds("ui_click", true, true, false));
+
+        // An incomplete fresh scan never commits an action.
+        assert!(!structure_retry_proceeds("ui_click", false, true, true));
+        assert!(!structure_retry_proceeds("type_text", false, true, true));
     }
 
     #[test]
