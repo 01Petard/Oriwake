@@ -249,13 +249,18 @@ pub(crate) fn clause_cut(s: &str) -> &str {
         "放到",
         "放在",
         "存到",
-        "，",
-        ",",
         "；",
         ";",
     ]
     .iter()
     .filter_map(|marker| s.find(marker))
+    .chain(s.match_indices(['，', ',']).filter_map(|(index, comma)| {
+        let next = s[index + comma.len()..].trim_start();
+        ["把", "整理", "汇总", "保存", "打开", "搜索", "再", "输出", "生成", "制作", "写入"]
+            .iter()
+            .any(|verb| next.starts_with(verb))
+            .then_some(index)
+    }))
     .min()
     .unwrap_or(s.len());
     s[..cut]
@@ -276,16 +281,20 @@ pub(crate) fn trim_query(q: &str) -> &str {
     }
 }
 
-fn search_query(command: &str) -> Option<&str> {
+fn search_query(command: &str, named_browser: bool) -> Option<&str> {
     BAIDU_ACTIONS
         .into_iter()
         .find_map(|verb| command.strip_prefix(verb))
         .map(|q| clause_cut(trim_query(q)))
         .or_else(|| {
-            SEARCH_ACTIONS.into_iter().find_map(|verb| {
-                let q = clause_cut(trim_query(command.strip_prefix(verb)?));
-                (!q.is_empty() && !q.starts_with(['怎', '如'])).then_some(q)
-            })
+            SEARCH_ACTIONS
+                .into_iter()
+                .chain(named_browser.then_some("搜索"))
+                .find_map(|verb| {
+                    let q = clause_cut(trim_query(command.strip_prefix(verb)?));
+                    (!q.is_empty() && q != "一下" && !q.starts_with(['怎', '如']) && !q.starts_with("是怎么"))
+                        .then_some(q)
+                })
         })
 }
 
@@ -322,7 +331,7 @@ pub(crate) fn baidu_request(s: &str) -> Option<(&'static str, &str)> {
         let boundary = BAIDU_ACTIONS
             .into_iter()
             .chain(SEARCH_ACTIONS)
-            .chain(["打开百度"])
+            .chain(["打开百度", "搜索"])
             .filter_map(|verb| opened.find(verb))
             .min()?;
         let (name, command) = opened.split_at(boundary);
@@ -346,7 +355,7 @@ pub(crate) fn baidu_request(s: &str) -> Option<(&'static str, &str)> {
     if command == "打开百度" {
         return Some((browser, ""));
     }
-    Some((browser, search_query(command)?))
+    Some((browser, search_query(command, opened.is_some())?))
 }
 
 pub(crate) fn baidu_url(query: &str) -> reqwest::Url {

@@ -14,24 +14,22 @@ const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relatio
 pub(crate) fn requested(goal: &str) -> bool {
     let goal = goal.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| goal.contains(word));
-    has(&["powerpoint", "ppt", "演示文稿", "幻灯片"])
-        && has(&["做", "创建", "新建", "生成", "制作", "写一份", "出一份"])
+    let formats = ["powerpoint", "ppt", "演示文稿", "幻灯片"];
+    let compact = goal.replace(char::is_whitespace, "");
+    let convert = ["整理成", "汇总成", "做成", "转成", "输出为", "保存为"]
+        .iter()
+        .any(|verb| {
+            formats
+                .iter()
+                .any(|format| compact.contains(&format!("{verb}{format}")))
+        });
+    (convert
+        || (has(&formats)
+            && has(&["做", "创建", "新建", "生成", "制作", "写一份", "出一份"])
+            && !has(&["这份", "这个文件"])))
         && !has(&[
-            "这份",
-            "这个文件",
-            "现有",
-            "已有",
-            "修改",
-            "覆盖",
-            "追加",
-            "如何",
-            "怎么",
-            "教我",
-            "不要",
-            "不用",
-            "别",
-            "？",
-            "?",
+            "现有", "已有", "修改", "覆盖", "追加", "如何", "怎么", "教我", "不要", "不用", "别",
+            "点击", "双击", "？", "?",
         ])
 }
 
@@ -194,7 +192,10 @@ pub(crate) fn create_for_action(
     // Reopen the file that was actually written: page count, titles and body
     // text must survive the round trip to disk before delivery is claimed.
     if let Err(error) = verify_saved(&path, &deck) {
-        return Err(format!("{} 已创建，但重开核验失败 · {error}", path.display()));
+        return Err(format!(
+            "{} 已创建，但重开核验失败 · {error}",
+            path.display()
+        ));
     }
     Ok((path, deck.slides.len()))
 }
@@ -219,7 +220,9 @@ fn slide_texts(xml: &str) -> Vec<String> {
     let mut rest = xml;
     while let Some(start) = rest.find("<a:t>") {
         let after = &rest[start + 5..];
-        let Some(end) = after.find("</a:t>") else { break };
+        let Some(end) = after.find("</a:t>") else {
+            break;
+        };
         texts.push(unescape(&after[..end]));
         rest = &after[end + 6..];
     }
@@ -315,7 +318,10 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
     let summary = reopen(&file)?;
     assert_eq!(summary.pages, 2);
     assert_eq!(summary.titles, ["用英语打招呼", "练习与反馈"]);
-    assert_eq!(summary.bullets[0], ["Hello! 很高兴见到你。", "Nice to meet you."]);
+    assert_eq!(
+        summary.bullets[0],
+        ["Hello! 很高兴见到你。", "Nice to meet you."]
+    );
     println!(
         "重开核验：{} 页 · {}",
         summary.pages,
@@ -332,6 +338,12 @@ mod tests {
     #[test]
     fn generates_editable_slides_with_escaped_chinese_content() {
         assert!(requested("打开 PowerPoint，做一个 ppt 讲解英语"));
+        assert!(requested("把这份资料整理成 PPT"));
+        assert!(requested("把刚才的搜索结果转成演示文稿"));
+        assert!(!requested("点击 PowerPoint 的新建按钮"));
+        assert!(!requested("把这份 PPT 转成 PDF"));
+        assert!(!requested("修改现有 PPT"));
+        assert!(!requested("不要把这份资料整理成 PPT"));
         assert!(!requested("打开 PowerPoint"));
         assert!(!requested("修改这份 PPT"));
         let deck = Deck {

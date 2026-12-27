@@ -980,6 +980,11 @@ impl App {
         if self.job.is_some() || self.session.busy {
             self.remember_item(Item::Interrupted);
         }
+        if let Some(task) = self.job.as_ref().map(|job| job.task_id)
+            && self.doubao_owns_job(task)
+        {
+            self.doubao_finish_job(task, "桌面任务已中断。若有动作已经提交，请先核对结果。");
+        }
         self.job = None;
         self.duplex.set_task(false);
         if !self.conversation.session.busy {
@@ -1718,6 +1723,14 @@ impl App {
             }
         }
         let fallback = job.fallback.take();
+        if self.doubao_owns_job(job.task_id) {
+            let voice_result = match &result {
+                Ok(reply) if outcome.is_success() => reply.clone(),
+                Ok(reply) => format!("{}。{reply}", outcome.progress()),
+                Err(error) => format!("{}。{error}", outcome.progress()),
+            };
+            self.doubao_finish_job(job.task_id, &voice_result);
+        }
         match result {
             Ok(s) if !outcome.is_success() => {
                 let progress = outcome.progress();

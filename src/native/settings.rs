@@ -3,6 +3,9 @@ use super::{catalog::Catalog, island::*};
 use crate::connection::{CUSTOM, PROVIDERS, endpoint};
 
 const SIDEBAR: f64 = 140.;
+pub(super) const OPEN_DOUBAO_ACTIVATION: isize = 76;
+const DOUBAO_ACTIVATION_URL: &str =
+    "https://console.volcengine.com/speech/new/experience/asr?projectName=default";
 
 // A field filled only with asterisks mirrors the on-screen key mask and
 // never counts as a typed secret.
@@ -35,6 +38,18 @@ pub(super) struct Settings {
     pub read: Obj,
     pub duplex: Obj,
     asr: Obj,
+    local_panel: Obj,
+    doubao_panel: Obj,
+    voice_engine: Obj,
+    doubao_key: Obj,
+    doubao_eye: Obj,
+    doubao_voice: Obj,
+    doubao_tip: Obj,
+    doubao_test: Obj,
+    doubao_key_shown: bool,
+    doubao_testing: bool,
+    pub doubao_enabled_state: bool,
+    pub doubao_voice_id: String,
     revision: u64,
     last_host: String,
     last_model: String,
@@ -66,10 +81,9 @@ unsafe fn symbol(w: Obj, name: &str, frame: NSRect, tint: Obj) {
     add(w, v, frame);
 }
 unsafe fn toggle(w: Obj, d: Obj, title: &str, help: &str, y: f64, icon: &str) -> Obj {
-    let blue = ink();
-    symbol(w, icon, rect(17., y + 12., 21., 21.), blue);
-    label(w, title, rect(53., y + 21., 370., 21.), 14., true);
-    label(w, help, rect(53., y + 1., 400., 18.), 12., false);
+    symbol(w, icon, rect(18., y + 12., 19., 19.), muted());
+    label(w, title, rect(47., y + 20., 340., 20.), 13., true);
+    label(w, help, rect(47., y + 2., 365., 17.), 11.5, false);
     let v: Retained<AnyObject> = msg_send![class!(NSSwitch), new];
     let v = add(w, Retained::as_ptr(&v) as Obj, rect(429., y + 9., 44., 26.));
     let _: () = msg_send![v,setAccessibilityLabel:&*ns(title)];
@@ -142,57 +156,71 @@ impl Settings {
         let model_page = group(root, rect(side, 0., WIDTH, CONFIG));
         let w = model_page;
         label(w, "模型设置", rect(22., 506., 220., 26.), 18., true);
+        let content = group(w, rect(22., 292., 492., 198.));
+        card(content, rect(0., 0., 492., 198.), paper(), 16., true);
+        let blue: Obj = msg_send![class!(NSColor), systemBlueColor];
+        card(content, rect(16., 151., 32., 32.), wash(), 9., false);
+        symbol(content, "cpu", rect(23., 158., 18., 18.), blue);
+        label(content, "内容模型", rect(58., 167., 230., 21.), 15., true);
+        label(
+            content,
+            "处理文字问答与桌面任务",
+            rect(58., 150., 240., 17.),
+            11.5,
+            false,
+        );
+
         let pop: Retained<AnyObject> = msg_send![class!(NSPopUpButton), new];
         let preset = add(
-            w,
+            content,
             Retained::as_ptr(&pop) as Obj,
-            rect(364., 503., 153., 32.),
+            rect(317., 152., 160., 32.),
         );
         for (name, _, _) in PROVIDERS {
             let _: () = msg_send![preset,addItemWithTitle:&*ns(name)];
         }
         let _: () = msg_send![preset,addItemWithTitle:&*ns("自定义")];
-        let _: () = msg_send![preset,setAccessibilityLabel:&*ns("快速填入预设")];
+        let _: () = msg_send![preset,setAccessibilityLabel:&*ns("内容模型预设")];
         let _: () = msg_send![preset,setTag:6isize];
         let _: () = msg_send![preset,setTarget:d];
         let _: () = msg_send![preset,setAction:sel!(act:)];
-        card(w, rect(22., 303., 492., 180.), paper(), 16., true);
-        for (title, y) in [("API Host", 445.), ("API Key", 377.), ("Model", 320.)] {
-            label(w, title, rect(40., y, 84., 22.), 13., true);
+
+        for y in [142., 94., 61.] {
+            card(content, rect(16., y, 460., 1.), line(), 0., false);
+        }
+        for (title, y) in [("API Host", 115.), ("API Key", 67.), ("Model", 35.)] {
+            label(content, title, rect(18., y, 84., 21.), 13., true);
         }
         let host = plain(
-            w,
+            content,
             "API Host",
             "https://example.com/v1",
-            rect(131., 445., 360., 22.),
+            rect(108., 115., 367., 22.),
             false,
         );
-        let preview = label(w, "", rect(131., 422., 360., 19.), 11.5, false);
+        let preview = label(content, "", rect(108., 96., 367., 18.), 11., false);
         let _: () = msg_send![preview,setLineBreakMode:5usize];
-        for y in [412., 358.] {
-            card(w, rect(40., y, 456., 0.5), line(), 0., false);
-        }
         let key = plain(
-            w,
+            content,
             "API Key",
             "留空沿用此地址的钥匙串密钥",
-            rect(131., 376., 294., 22.),
+            rect(108., 66., 300., 22.),
             false,
         );
-        let eye = icon(w, d, "查看密钥", 44, rect(429., 374., 30., 25.), "eye");
+        let eye = icon(content, d, "查看密钥", 44, rect(414., 64., 30., 26.), "eye");
         icon(
-            w,
+            content,
             d,
             "复制密钥",
             45,
-            rect(459., 374., 30., 25.),
+            rect(444., 64., 30., 26.),
             "doc.on.doc",
         );
         let model = plain(
-            w,
+            content,
             "Model",
             "输入模型 ID 或从列表选择",
-            rect(131., 319., 251., 22.),
+            rect(108., 34., 247., 22.),
             false,
         );
         for f in [host, key, model] {
@@ -200,54 +228,179 @@ impl Settings {
         }
         let _: () = msg_send![host,setNextKeyView:key];
         let _: () = msg_send![key,setNextKeyView:model];
-        let fetch = pill(w, d, "拉取模型", 21, rect(394., 315., 104., 32.), false);
-        let voice = group(w, rect(22., 80., 492., 205.));
-        label(voice, "语音对话", rect(2., 171., 150., 23.), 14., true);
-        label(voice, "本地听写", rect(215., 169.5, 72., 23.), 12., false);
+        let fetch = pill(
+            content,
+            d,
+            "拉取模型",
+            21,
+            rect(360., 31., 116., 27.),
+            false,
+        );
+        let test = pill(
+            content,
+            d,
+            "测试模型连接",
+            8,
+            rect(16., 5., 116., 25.),
+            false,
+        );
+        let tip = label(content, "", rect(144., 7., 332., 21.), 11.5, false);
+        let _: () = msg_send![tip,setLineBreakMode:4usize];
+
+        let voice = group(w, rect(22., 65., 492., 211.));
+        card(voice, rect(0., 0., 492., 211.), wash(), 16., true);
+        let purple: Obj = msg_send![class!(NSColor), systemPurpleColor];
+        card(voice, rect(16., 164., 32., 32.), paper(), 9., false);
+        symbol(voice, "waveform", rect(23., 171., 18., 18.), purple);
+        label(voice, "语音对话", rect(58., 180., 230., 21.), 15., true);
+        label(
+            voice,
+            "选择开麦后的对话方式",
+            rect(58., 163., 240., 17.),
+            11.5,
+            false,
+        );
+
         let popup: Retained<AnyObject> = msg_send![class!(NSPopUpButton), new];
-        let asr = add(
+        let voice_engine = add(
             voice,
             Retained::as_ptr(&popup) as Obj,
-            rect(286., 167., 206., 28.),
+            rect(317., 165., 160., 32.),
+        );
+        for name in ["本地听写", "豆包双工"] {
+            let _: () = msg_send![voice_engine,addItemWithTitle:&*ns(name)];
+        }
+        let _: () = msg_send![voice_engine,setAccessibilityLabel:&*ns("语音对话方式")];
+        let _: () = msg_send![voice_engine,setTarget:d];
+        let _: () = msg_send![voice_engine,setAction:sel!(act:)];
+        let _: () = msg_send![voice_engine,setTag:46isize];
+        card(voice, rect(16., 155., 460., 1.), line(), 0., false);
+
+        let local_panel = group(voice, rect(0., 0., 492., 154.));
+        symbol(local_panel, "mic", rect(18., 123., 19., 19.), muted());
+        label(
+            local_panel,
+            "听写引擎",
+            rect(47., 121., 120., 22.),
+            13.,
+            true,
+        );
+        let popup: Retained<AnyObject> = msg_send![class!(NSPopUpButton), new];
+        let asr = add(
+            local_panel,
+            Retained::as_ptr(&popup) as Obj,
+            rect(275., 117., 202., 30.),
         );
         let _: () = msg_send![asr,setAccessibilityLabel:&*ns("本地听写引擎")];
         for name in ["自动（优先 Apple）", "SenseVoice", "Vosk"] {
             let _: () = msg_send![asr,addItemWithTitle:&*ns(name)];
         }
-        card(voice, rect(0., 39., 492., 122.), wash(), 16., false);
-        card(voice, rect(54., 99., 420., 0.5), line(), 0., false);
+        for y in [111., 61.] {
+            card(local_panel, rect(16., y, 460., 1.), line(), 0., false);
+        }
         let read = toggle(
-            voice,
+            local_panel,
             d,
             "分句朗读",
-            "收到完整句子后开始播放",
-            108.,
-            "speaker.wave.2.fill",
+            "回复每完成一句就开始朗读",
+            67.,
+            "speaker.wave.2",
         );
         let duplex = toggle(
-            voice,
+            local_panel,
             d,
             "允许语音打断",
-            "朗读中持续监听，直接说新内容或“别读了”即可打断，建议佩戴耳机",
-            47.,
+            "朗读时可直接开口打断，建议佩戴耳机",
+            17.,
             "waveform",
         );
         let _: () = msg_send![read,setTag:19isize];
         let _: () = msg_send![duplex,setTag:20isize];
-        symbol(voice, "lock.fill", rect(3., 9., 12., 14.), muted());
+
+        let doubao_panel = group(voice, rect(0., 0., 492., 154.));
         label(
-            voice,
-            "密钥保存在此 Mac 的钥匙串中",
-            rect(22., 6., 443., 19.),
-            12.,
+            doubao_panel,
+            "API Key",
+            rect(18., 121., 84., 22.),
+            13.,
+            true,
+        );
+        let doubao_key = plain(
+            doubao_panel,
+            "豆包 API Key",
+            "粘贴火山引擎 API Key",
+            rect(108., 120., 215., 24.),
             false,
         );
+        let _: () = msg_send![doubao_key,setDelegate:d];
+        let doubao_eye = icon(
+            doubao_panel,
+            d,
+            "查看豆包密钥",
+            49,
+            rect(327., 118., 28., 28.),
+            "eye",
+        );
+        pill(
+            doubao_panel,
+            d,
+            "获取 API Key ↗",
+            47,
+            rect(360., 117., 116., 30.),
+            false,
+        );
+        card(doubao_panel, rect(16., 110., 460., 1.), line(), 0., false);
+
+        label(doubao_panel, "音色", rect(18., 80., 84., 22.), 13., true);
+        let popup: Retained<AnyObject> = msg_send![class!(NSPopUpButton), new];
+        let doubao_voice = add(
+            doubao_panel,
+            Retained::as_ptr(&popup) as Obj,
+            rect(105., 77., 141., 30.),
+        );
+        let _: () = msg_send![doubao_voice,setAccessibilityLabel:&*ns("豆包语音音色")];
+        for (name, _) in crate::realtime::doubao::VOICES {
+            let _: () = msg_send![doubao_voice,addItemWithTitle:&*ns(name)];
+        }
+        label(
+            doubao_panel,
+            "Seeduplex 1.2.6.1",
+            rect(250., 81., 106., 19.),
+            11.,
+            false,
+        );
+        let doubao_test = pill(
+            doubao_panel,
+            d,
+            "测试语音连接",
+            48,
+            rect(360., 77., 116., 30.),
+            false,
+        );
+        card(doubao_panel, rect(16., 69., 460., 1.), line(), 0., false);
+        label(
+            doubao_panel,
+            "在「API 调用」里开通「豆包端到端实时语音大模型」。",
+            rect(18., 42., 334., 18.),
+            11.5,
+            false,
+        );
+        let activation = pill(
+            doubao_panel,
+            d,
+            "前往开通 ↗",
+            OPEN_DOUBAO_ACTIVATION,
+            rect(360., 38., 116., 26.),
+            false,
+        );
+        let _: () = msg_send![activation,setAccessibilityLabel:&*ns("在火山引擎开通豆包端到端实时语音大模型")];
+        let _: () = msg_send![activation,setToolTip:&*ns(DOUBAO_ACTIVATION_URL)];
+        let doubao_tip = label(doubao_panel, "", rect(18., 16., 456., 20.), 11.5, false);
+        let _: () = msg_send![doubao_tip,setLineBreakMode:4usize];
+
         let catalog = Catalog::build(w, d);
-        card(w, rect(22., 70., 492., 0.5), line(), 0., false);
-        let test = pill(w, d, "测试连接", 8, rect(22., 18., 104., 36.), false);
-        let tip = label(w, "", rect(138., 24., 256., 23.), 12., false);
-        let _: () = msg_send![tip,setLineBreakMode:4usize];
-        pill(w, d, "使用", 7, rect(403., 17., 111., 38.), true);
+        card(w, rect(22., 53., 492., 1.), line(), 0., false);
+        pill(w, d, "保存并使用", 7, rect(386., 9., 128., 36.), true);
         let auth = group(root, rect(side, 0., WIDTH, CONFIG));
         label(auth, "授权设置", rect(22., 506., 220., 26.), 18., true);
         pill(auth, d, "一键授权", 37, rect(404., 501., 110., 34.), true);
@@ -355,6 +508,24 @@ impl Settings {
             read,
             duplex,
             asr,
+            local_panel,
+            doubao_panel,
+            voice_engine,
+            doubao_key,
+            doubao_eye,
+            doubao_voice,
+            doubao_tip,
+            doubao_test,
+            doubao_key_shown: false,
+            doubao_testing: false,
+            doubao_enabled_state: saved_text("voiceEngine").as_deref() == Some("doubao"),
+            doubao_voice_id: saved_text("doubaoVoice")
+                .filter(|v| {
+                    crate::realtime::doubao::VOICES
+                        .iter()
+                        .any(|(_, id)| *id == v)
+                })
+                .unwrap_or_else(|| crate::realtime::doubao::DEFAULT_VOICE.to_owned()),
             revision: 0,
             last_host: String::new(),
             last_model: String::new(),
@@ -447,7 +618,12 @@ impl Settings {
             handle.abort()
         }
         let _: () = msg_send![self.test,setEnabled:Bool::YES];
-        self.feedback("", msg_send![class!(NSColor), secondaryLabelColor]);
+        let _: () = msg_send![self.doubao_test,setEnabled:Bool::YES];
+        if self.doubao_testing {
+            self.doubao_testing = false;
+            self.doubao_feedback(Self::DOUBAO_TIP, muted());
+        }
+        self.feedback("", muted());
     }
     unsafe fn update_preview(&mut self) {
         self.last_host = text(self.host);
@@ -578,6 +754,47 @@ impl Settings {
         self.last_model = model.into();
         self.update_preview()
     }
+    pub(super) fn doubao_enabled(&self) -> bool {
+        self.doubao_enabled_state
+    }
+    pub(super) fn doubao_voice(&self) -> &str {
+        &self.doubao_voice_id
+    }
+    pub(super) unsafe fn show_voice_mode(&mut self, doubao: bool) {
+        hide(self.local_panel, doubao);
+        hide(self.doubao_panel, !doubao);
+        let _: () = msg_send![self.voice_engine,selectItemAtIndex:doubao as isize];
+    }
+    unsafe fn refresh_doubao_key(&mut self) {
+        self.doubao_key_shown = false;
+        glyph(self.doubao_eye, "eye", "查看豆包密钥", 15., ink());
+        let mask = crate::realtime::doubao::stored_key()
+            .map(|s| "*".repeat(s.chars().count()))
+            .unwrap_or_default();
+        set(self.doubao_key, &mask);
+    }
+    unsafe fn toggle_doubao_key(&mut self) {
+        if self.doubao_key_shown {
+            return self.refresh_doubao_key();
+        }
+        match crate::realtime::doubao::stored_key() {
+            Some(secret) => {
+                self.doubao_key_shown = true;
+                set(self.doubao_key, &secret);
+                glyph(self.doubao_eye, "eye.slash", "隐藏豆包密钥", 15., ink());
+            }
+            None => self.doubao_feedback(
+                "钥匙串中还没有豆包 API Key，可点击「获取 API Key ↗」申请",
+                msg_send![class!(NSColor), systemOrangeColor],
+            ),
+        }
+    }
+    unsafe fn doubao_feedback(&mut self, message: &str, color: Obj) {
+        set(self.doubao_tip, message);
+        let _: () = msg_send![self.doubao_tip,setToolTip:&*ns(message)];
+        let _: () = msg_send![self.doubao_tip,setTextColor:color];
+    }
+    const DOUBAO_TIP: &'static str = "开通后获取 API Key 并粘贴到上方，密钥保存在本机钥匙串。";
     pub unsafe fn reset(&mut self, p: &Profile) {
         self.fill(&p.host, &p.model);
         let _: () = msg_send![self.read,setState:self.speak_enabled as isize];
@@ -593,6 +810,21 @@ impl Settings {
         };
         let _: () = msg_send![self.asr,selectItemAtIndex:mode];
         let _: () = msg_send![self.duplex,setState:self.duplex_enabled as isize];
+        let on = saved_text("voiceEngine").as_deref() == Some("doubao");
+        self.doubao_enabled_state = on;
+        let saved_voice = saved_text("doubaoVoice").unwrap_or_default();
+        let index = crate::realtime::doubao::VOICES
+            .iter()
+            .position(|(_, id)| *id == saved_voice)
+            .unwrap_or(0);
+        self.doubao_voice_id = crate::realtime::doubao::VOICES[index].1.to_owned();
+        let _: () = msg_send![self.doubao_voice,selectItemAtIndex:index as isize];
+        self.show_voice_mode(on);
+        self.refresh_doubao_key();
+        self.doubao_feedback(
+            Self::DOUBAO_TIP,
+            msg_send![class!(NSColor), secondaryLabelColor],
+        );
         self.show_tab(0);
     }
     pub unsafe fn select(&mut self, p: &Profile) {
@@ -612,6 +844,15 @@ impl Settings {
             return;
         }
         self.pending = None;
+        if self.doubao_testing {
+            self.doubao_testing = false;
+            let _: () = msg_send![self.doubao_test,setEnabled:Bool::YES];
+            match &r {
+                Ok(msg) => self.doubao_feedback(msg, msg_send![class!(NSColor), systemGreenColor]),
+                Err(e) => self.doubao_feedback(e, msg_send![class!(NSColor), systemRedColor]),
+            }
+            return;
+        }
         let _: () = msg_send![self.test,setEnabled:Bool::YES];
         match r {
             Ok(msg) => self.feedback(&msg, msg_send![class!(NSColor), systemGreenColor]),
@@ -651,7 +892,7 @@ impl App {
                 form.invalidate();
                 form.catalog.choose((tag - 100) as usize, form.model);
                 form.last_model = text(form.model);
-                form.feedback("已勾选 · 点击使用生效", muted());
+                form.feedback("已勾选 · 保存后生效", muted());
                 return;
             }
             19 | 20 => {
@@ -667,6 +908,79 @@ impl App {
                 }
                 return;
             }
+            46 => {
+                let on: isize = msg_send![form.voice_engine, indexOfSelectedItem];
+                form.show_voice_mode(on == 1);
+                return;
+            }
+            47 | OPEN_DOUBAO_ACTIVATION => {
+                let activation = tag == OPEN_DOUBAO_ACTIVATION;
+                let (address, opened, failed) = if activation {
+                    (
+                        DOUBAO_ACTIVATION_URL,
+                        "已打开火山引擎控制台，开通服务后请点击「获取 API Key ↗」。",
+                        "无法打开火山引擎控制台，可从「前往开通」的悬停提示查看网址。",
+                    )
+                } else {
+                    (
+                        crate::realtime::doubao::CONSOLE_URL,
+                        "已打开火山引擎 API Key 管理页，创建密钥后请粘贴到上方。",
+                        "无法打开 API Key 管理页，请在火山引擎语音控制台手动进入。",
+                    )
+                };
+                let url: Obj = msg_send![class!(NSURL), URLWithString:&*ns(address)];
+                let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
+                let ok: Bool = if url.is_null() {
+                    Bool::NO
+                } else {
+                    msg_send![ws, openURL:url]
+                };
+                if ok.as_bool() {
+                    form.doubao_feedback(opened, muted());
+                } else {
+                    form.doubao_feedback(failed, msg_send![class!(NSColor), systemOrangeColor]);
+                }
+                return;
+            }
+            48 => {
+                let typed = text(form.doubao_key).trim().to_owned();
+                let key = if typed.is_empty() || is_mask(&typed) {
+                    crate::realtime::doubao::stored_key().unwrap_or_default()
+                } else {
+                    typed
+                };
+                if key.is_empty() || key.chars().any(char::is_control) {
+                    return form.doubao_feedback(
+                        "请先粘贴火山引擎 API Key，或点击「获取 API Key ↗」申请",
+                        msg_send![class!(NSColor), systemOrangeColor],
+                    );
+                }
+                let idx: isize = msg_send![form.doubao_voice, indexOfSelectedItem];
+                let voice = crate::realtime::doubao::VOICES
+                    .get(idx as usize)
+                    .map(|v| v.1)
+                    .unwrap_or(crate::realtime::doubao::DEFAULT_VOICE)
+                    .to_owned();
+                form.invalidate();
+                let id = form.revision;
+                let tx = self.tx.clone();
+                let _: () = msg_send![form.doubao_test,setEnabled:Bool::NO];
+                form.doubao_testing = true;
+                form.doubao_feedback(
+                    "正在连接豆包实时语音…",
+                    msg_send![class!(NSColor), secondaryLabelColor],
+                );
+                form.pending = Some(crate::model::spawn(async move {
+                    let r = tokio::task::spawn_blocking(move || {
+                        crate::realtime::doubao::test_connection(&key, &voice)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("测试线程失败：{e}")));
+                    let _ = tx.send(Event::Test(id, r));
+                }));
+                return;
+            }
+            49 => return form.toggle_doubao_key(),
             44 => return form.toggle_key(),
             45 => return form.copy_key(),
             _ => {}
@@ -729,6 +1043,36 @@ impl App {
         let duplex: isize = msg_send![form.duplex, state];
         form.speak_enabled = speak == 1;
         form.duplex_enabled = duplex == 1;
+        // 语音对话引擎：本地听写 / 豆包端到端实时语音。
+        let voice_engine: isize = msg_send![form.voice_engine, indexOfSelectedItem];
+        let doubao_on = voice_engine == 1;
+        let typed_key = text(form.doubao_key).trim().to_owned();
+        let typed_key = if is_mask(&typed_key) {
+            String::new()
+        } else {
+            typed_key
+        };
+        if !typed_key.is_empty()
+            && let Err(e) = crate::realtime::doubao::save_key(&typed_key)
+        {
+            return form.doubao_feedback(&e, msg_send![class!(NSColor), systemRedColor]);
+        }
+        if doubao_on && crate::realtime::doubao::stored_key().is_none() {
+            return form.doubao_feedback(
+                "启用豆包双工前请先填写 API Key，或点击「获取 API Key ↗」申请",
+                msg_send![class!(NSColor), systemOrangeColor],
+            );
+        }
+        let voice_idx: isize = msg_send![form.doubao_voice, indexOfSelectedItem];
+        let voice_id = crate::realtime::doubao::VOICES
+            .get(voice_idx as usize)
+            .map(|v| v.1)
+            .unwrap_or(crate::realtime::doubao::DEFAULT_VOICE);
+        let _: () = msg_send![d,setObject:&*ns(if doubao_on {"doubao"} else {"local"}),forKey:&*ns("voiceEngine")];
+        let _: () = msg_send![d,setObject:&*ns(voice_id),forKey:&*ns("doubaoVoice")];
+        form.doubao_enabled_state = doubao_on;
+        form.doubao_voice_id = voice_id.to_owned();
+        form.refresh_doubao_key();
         let changed = self.profile.url != p.url;
         if changed {
             self.cancel_request();
@@ -751,7 +1095,16 @@ impl App {
         self.switch_surface(Surface::Mini);
         set(
             self.status,
-            &format!("已保存 · {} · {}", self.profile.name(), self.profile.model),
+            &format!(
+                "已保存 · {} · {} · {}",
+                self.profile.name(),
+                self.profile.model,
+                if doubao_on {
+                    "语音：豆包双工"
+                } else {
+                    "语音：本地听写"
+                }
+            ),
         );
     }
 }
@@ -817,7 +1170,29 @@ impl Settings {
             },
             String::new()
         );
-        println!("settings: paging, search, selection, scoped key and stale response verified");
+        // 语音对话卡片：豆包双工与本地听写面板互斥切换。
+        let prev_mode = self.doubao_enabled_state;
+        self.show_voice_mode(true);
+        let local_hidden: Bool = msg_send![self.local_panel, isHidden];
+        let doubao_hidden: Bool = msg_send![self.doubao_panel, isHidden];
+        assert!(local_hidden.as_bool() && !doubao_hidden.as_bool());
+        let selected: isize = msg_send![self.voice_engine, indexOfSelectedItem];
+        assert_eq!(selected, 1);
+        self.feedback("模型测试反馈", muted());
+        self.doubao_testing = true;
+        self.finish(self.revision, Ok("语音测试反馈".into()));
+        assert_eq!(text(self.tip), "模型测试反馈");
+        assert_eq!(text(self.doubao_tip), "语音测试反馈");
+        self.show_voice_mode(false);
+        let local_hidden: Bool = msg_send![self.local_panel, isHidden];
+        let doubao_hidden: Bool = msg_send![self.doubao_panel, isHidden];
+        assert!(!local_hidden.as_bool() && doubao_hidden.as_bool());
+        let selected: isize = msg_send![self.voice_engine, indexOfSelectedItem];
+        assert_eq!(selected, 0);
+        self.show_voice_mode(prev_mode);
+        println!(
+            "settings: paging, search, selection, scoped key, voice engine switch and stale response verified"
+        );
     }
     pub unsafe fn example(&mut self, show: bool) {
         let p = Profile::preset(3);

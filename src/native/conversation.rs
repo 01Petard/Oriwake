@@ -215,6 +215,7 @@ impl App {
         } else {
             set(self.status, "已回答 · 可以继续追问");
         }
+        self.doubao_complete_tool();
     }
 
     pub(super) unsafe fn conversation_answer(

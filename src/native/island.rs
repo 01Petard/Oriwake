@@ -1018,6 +1018,9 @@ impl App {
         self.switch_surface(Surface::Config);
         self.settings.example(false);
         export(self.settings.view, &format!("{dir}/settings.png"));
+        self.settings.show_voice_mode(true);
+        export(self.settings.view, &format!("{dir}/doubao.png"));
+        self.settings.show_voice_mode(false);
         self.settings.example(true);
         export(self.settings.view, &format!("{dir}/models.png"));
         self.settings.show_tab(1);

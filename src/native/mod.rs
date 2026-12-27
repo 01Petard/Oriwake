@@ -21,6 +21,7 @@ mod archive;
 use crate::history::Item;
 mod controls;
 mod conversation;
+mod doubao_voice;
 mod events;
 mod launch_request;
 mod navigation;
@@ -84,6 +85,7 @@ enum Event {
     Models(u64, Result<Vec<String>, String>),
     Video(u64, video::CaptureToken, Result<usize, &'static str>),
     Speech(u64, Vec<String>, bool),
+    Doubao(u64, crate::realtime::doubao::VoiceEvent),
     StoppedDraft(u64, Vec<String>),
     Auth(u64, bool),
     Listening(u64),
@@ -197,6 +199,11 @@ struct App {
     marker: Option<Instant>,
     esc: Option<Instant>,
     reader: voice::Reader,
+    doubao_player: voice::PcmPlayer,
+    doubao_ready: bool,
+    doubao_text: String,
+    doubao_turn: doubao_voice::VoiceTurn,
+    doubao_tool: Option<doubao_voice::PendingTool>,
     query: Option<Instant>,
     agent_steps: usize,
     run_prompt: u64,
@@ -380,6 +387,7 @@ impl App {
     unsafe fn pause(&mut self) {
         self.attention.reset();
         self.cancel_request();
+        self.doubao_reset();
         self.mic_on = false;
         self.utterance = None;
         self.final_utterance = false;
@@ -396,11 +404,19 @@ impl App {
         self.resume_voice = None;
         self.restart_after_read = false;
         self.reader.stop();
+        if let Some(client) = self.doubao_client() {
+            client.cancel();
+        }
+        self.doubao_player.stop();
     }
     // The single entry point for spoken replies, keeping the duplex seam in
     // sync: whenever playback has speakable work (buffered or queued) the
     // answering side holds an active reply the recognizer can interrupt.
     unsafe fn feed_reply(&mut self, text: &str, done: bool) {
+        // 豆包全双工模式下由豆包直接说话，本机 TTS 不再抢麦。
+        if self.doubao_live() {
+            return;
+        }
         if !text.is_empty() && self.settings.speak_enabled {
             self.reader.prewarm();
         }
@@ -485,6 +501,7 @@ impl App {
             self.attention.open(self.attention_clock.elapsed());
         }
         set(self.status, "已停止任务 · 可以继续说");
+        self.doubao_return_pending("已收到用户的停止指令，桌面任务已中止。");
     }
     // Classify an utterance against what is running and route it: noise is
     // dropped, follow-ups queue behind the active task, corrections replace it.
@@ -1051,7 +1068,9 @@ impl App {
         {
             return self.literal(crate::task::Op::Shortcut, key);
         }
-        if !self.demo.active && crate::research::needs_planning(goal) {
+        if !self.demo.active
+            && (crate::presentation::requested(goal) || crate::research::needs_planning(goal))
+        {
             return self.start_agent(goal);
         }
         if !self.demo.active && crate::document::requested(goal) {
@@ -1197,6 +1216,7 @@ impl App {
             self.feed_reply(answer, true)
         }
         set(self.status, "已回答 · 可以继续追问");
+        self.doubao_complete_tool();
     }
     unsafe fn toggle_activity(&mut self, tag: isize) {
         if tag >= 0 {
@@ -1272,13 +1292,24 @@ impl App {
                 self.mic += 1;
                 self.save_unfinished();
                 self.voice = None;
+                self.doubao_reset();
                 self.mic_on = !self.mic_on;
                 if self.mic_on {
                     self.attention.open(self.attention_clock.elapsed());
                     self.last_input = Instant::now();
                     self.reader.stop();
-                    set(self.status, "开启中文听写…");
-                    voice::authorize(self.tx.clone(), self.mic)
+                    if self.settings.doubao_enabled() {
+                        if crate::realtime::doubao::stored_key().is_some() {
+                            set(self.status, "连接豆包实时语音…");
+                            voice::authorize_doubao(self.tx.clone(), self.mic)
+                        } else {
+                            set(self.status, "未配置豆包 API Key · 改用本地听写");
+                            voice::authorize(self.tx.clone(), self.mic)
+                        }
+                    } else {
+                        set(self.status, "开启中文听写…");
+                        voice::authorize(self.tx.clone(), self.mic)
+                    }
                 } else {
                     self.attention.reset();
                     set(self.status, "麦克风已关闭")
@@ -1307,7 +1338,9 @@ impl App {
                     self.begin_capture(video::CaptureOwner::User);
                 }
             }
-            6..=8 | 18..=25 | 40 | 41 | 44 | 45 | 100..=103 => self.configure(tag),
+            6..=8 | 18..=25 | 40..=49 | settings::OPEN_DOUBAO_ACTIVATION | 100..=103 => {
+                self.configure(tag)
+            }
             9 | 50..=75 => {
                 if let Err(e) = self.history_action(tag) {
                     self.history_error(&e)
@@ -1526,15 +1559,39 @@ impl App {
                     }
                 }
                 Event::Auth(id, true) if id == self.mic && self.mic_on && self.voice.is_none() => {
-                    match voice::listen(self.tx.clone(), id, self.duplex_requested()) {
-                        Ok(v) => {
-                            let offline = v.offline();
-                            self.voice = Some(v);
-                            if !offline {
-                                self.listening()
+                    let doubao_key = if self.settings.doubao_enabled() {
+                        crate::realtime::doubao::stored_key()
+                    } else {
+                        None
+                    };
+                    if let Some(key) = doubao_key.filter(|k| !k.trim().is_empty()) {
+                        match voice::listen_doubao(
+                            self.tx.clone(),
+                            id,
+                            key,
+                            self.settings.doubao_voice().to_owned(),
+                            crate::realtime::doubao::INSTRUCTIONS.to_owned(),
+                        ) {
+                            Ok(v) => {
+                                self.voice = Some(v);
+                                set(self.status, "豆包实时语音连接中…");
                             }
+                            Err(e) => self.speech_failure(e),
                         }
-                        Err(e) => self.speech_failure(e),
+                    } else {
+                        if self.settings.doubao_enabled() {
+                            set(self.status, "未配置豆包 API Key · 改用本地听写");
+                        }
+                        match voice::listen(self.tx.clone(), id, self.duplex_requested()) {
+                            Ok(v) => {
+                                let offline = v.offline();
+                                self.voice = Some(v);
+                                if !offline {
+                                    self.listening()
+                                }
+                            }
+                            Err(e) => self.speech_failure(e),
+                        }
                     }
                 }
                 Event::Auth(id, false) if id == self.mic => {
@@ -1682,6 +1739,7 @@ impl App {
                     self.last_input = Instant::now();
                     self.show_transcript(s, done);
                 }
+                Event::Doubao(id, ev) if id == self.mic => self.doubao_event(ev),
                 Event::Models(id, r) => {
                     self.settings.cache_models(id, &r);
                     self.island.last_title.clear();
@@ -1691,9 +1749,8 @@ impl App {
                 Event::Reply(id, r) if self.session.revision == id => match r {
                     Ok(s) => {
                         if self.session.finish(id, &s) {
-                            if self.settings.speak_enabled {
-                                self.playback
-                                    .feed(if self.streaming { "" } else { &s }, true)
+                            if self.settings.speak_enabled && !self.doubao_live() {
+                                self.feed_reply(if self.streaming { "" } else { &s }, true)
                             }
                             if self.streaming {
                                 self.append("\n\n");
@@ -1727,6 +1784,7 @@ impl App {
         }
         self.input_tick();
         self.playback_tick();
+        self.doubao_tick();
         if self.mic_on
             && self.last_input.elapsed().as_secs() >= 180
             && self.job.is_none()
@@ -1939,6 +1997,12 @@ pub fn run() {
             if arg(1) == Some("--check-reading-flow") {
                 return voice::check_reading();
             }
+            if arg(1) == Some("--check-doubao") {
+                let key = cli.get(2).map(String::as_str).unwrap_or("");
+                let wav = cli.get(3).map(String::as_str);
+                crate::realtime::doubao::diagnostic(key, wav);
+                return;
+            }
             if cli.iter().any(|s| s == "--vision-bench") {
                 return vision_bench::bench();
             }
@@ -2015,7 +2079,8 @@ pub fn run() {
                 | "--check-open-waliapi"
                 | "--check-open-chrome"
                 | "--check-open-codex"
-                | "--check-open-browser"),
+                | "--check-open-browser"
+                | "--check-doubao-desktop"),
             ) = arg(1)
             {
                 return navigation::check_open(&mut a, kind);

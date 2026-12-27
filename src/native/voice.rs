@@ -30,6 +30,7 @@ pub unsafe fn authorize(tx: UiSender, id: u64) {
 enum Destination {
     Offline(offline::Stream),
     Apple(Retained<AnyObject>),
+    Doubao(Arc<crate::realtime::doubao::Client>),
 }
 struct Apple {
     task: Retained<AnyObject>,
@@ -60,6 +61,24 @@ pub struct Listener {
     hint: &'static str,
     onset: Arc<AtomicBool>,
     gate: Option<vad::Gate>,
+    doubao: bool,
+}
+impl Listener {
+    pub fn doubao_client(&self) -> Option<Arc<crate::realtime::doubao::Client>> {
+        if !self.doubao {
+            return None;
+        }
+        match self.sink.lock() {
+            Ok(s) => match &s.destination {
+                Destination::Doubao(client) => Some(client.clone()),
+                _ => None,
+            },
+            Err(_) => None,
+        }
+    }
+    pub fn is_doubao(&self) -> bool {
+        self.doubao
+    }
 }
 impl Drop for Listener {
     fn drop(&mut self) {
@@ -69,6 +88,11 @@ impl Drop for Listener {
             let _: () = msg_send![input,removeTapOnBus:0usize];
             if let Some(apple) = &self.apple {
                 let _: () = msg_send![&*apple.task, cancel];
+            }
+            if self.doubao && let Ok(s) = self.sink.lock()
+                && let Destination::Doubao(client) = &s.destination
+            {
+                client.close();
             }
         }
     }
@@ -132,12 +156,15 @@ impl Listener {
         }
     }
     pub fn offline(&self) -> bool {
-        self.apple.is_none()
+        !self.doubao && self.apple.is_none()
     }
     pub fn level(&self) -> f64 {
         self.volume
     }
     pub unsafe fn renew(&mut self, tx: UiSender, id: u64) {
+        if self.doubao {
+            return;
+        }
         let mut s = self.sink.lock().unwrap();
         s.onset = crate::onset::Onset::default();
         self.onset.store(false, Ordering::Release);
@@ -146,6 +173,7 @@ impl Listener {
         }
         match &mut s.destination {
             Destination::Offline(stream) => stream.id = id,
+            Destination::Doubao(_) => {}
             Destination::Apple(old) => {
                 let req = request();
                 *old = req.clone();
@@ -240,6 +268,7 @@ pub unsafe fn listen(tx: UiSender, id: u64, duplex: bool) -> Result<Listener, &'
                     let _: () = msg_send![&**req,appendAudioPCMBuffer:pcm];
                 }
                 Destination::Offline(stream) => stream.push(samples),
+                Destination::Doubao(client) => client.send_audio(samples, rate as u32),
             }
         }
     });
@@ -265,6 +294,88 @@ pub unsafe fn listen(tx: UiSender, id: u64, duplex: bool) -> Result<Listener, &'
         hint: "",
         onset,
         gate,
+        doubao: false,
+    })
+}
+pub unsafe fn authorize_doubao(tx: UiSender, id: u64) {
+    microphone(tx, id);
+}
+// 豆包全双工：同一套麦克风采集，但音频直接以 16k 上行给实时模型；
+// 系统 voice processing 负责回声消除，避免模型听到自己的播报。
+pub unsafe fn listen_doubao(
+    tx: UiSender,
+    id: u64,
+    key: String,
+    voice: String,
+    instructions: String,
+) -> Result<Listener, &'static str> {
+    let engine: Retained<AnyObject> = msg_send![class!(AVAudioEngine), new];
+    let input: Obj = msg_send![&*engine, inputNode];
+    let processed: Bool =
+        msg_send![input,setVoiceProcessingEnabled:Bool::YES,error:std::ptr::null_mut::<Obj>()];
+    if !processed.as_bool() {
+        return Err("豆包实时语音需要系统回声消除，请检查麦克风输入后重试");
+    }
+    let format: Obj = msg_send![input,outputFormatForBus:0usize];
+    if format.is_null() {
+        return Err("无法读取麦克风格式");
+    }
+    let channels: u32 = msg_send![format, channelCount];
+    let rate: f64 = msg_send![format, sampleRate];
+    if channels == 0 || rate <= 0. {
+        return Err("麦克风不可用");
+    }
+    let interleaved: Bool = msg_send![format, isInterleaved];
+    if interleaved.as_bool() {
+        return Err("请切换至内建麦克风，当前格式不可用");
+    }
+    let client = Arc::new(crate::realtime::doubao::Client::start(
+        move |event| {
+            let _ = tx.send(Event::Doubao(id, event));
+        },
+        key,
+        voice,
+        instructions,
+    ));
+    let sink = Arc::new(Mutex::new(AudioSink {
+        destination: Destination::Doubao(client),
+        onset: Default::default(),
+    }));
+    let onset = Arc::new(AtomicBool::new(false));
+    let level = Arc::new(input::Meter::default());
+    let meter = level.clone();
+    let writer = sink.clone();
+    let tap = RcBlock::new(move |pcm: Obj, _: Obj| {
+        let samples = channel(&*pcm);
+        meter.measure(samples);
+        if let Ok(s) = writer.try_lock()
+            && let Destination::Doubao(client) = &s.destination
+        {
+            client.send_audio(samples, rate as u32);
+        }
+    });
+    let _: () =
+        msg_send![input,installTapOnBus:0usize,bufferSize:1024u32,format:format,block:&*tap];
+    let ok: Bool = msg_send![&*engine,startAndReturnError:std::ptr::null_mut::<Obj>()];
+    if !ok.as_bool() {
+        let _: () = msg_send![input,removeTapOnBus:0usize];
+        return Err("无法启用麦克风，请检查权限或关闭插话选项");
+    }
+    Ok(Listener {
+        engine,
+        apple: None,
+        sink,
+        processed: true,
+        meter: level,
+        volume: 0.,
+        last_frame: Instant::now(),
+        last_audio: None,
+        ready: false,
+        heard: false,
+        hint: "",
+        onset,
+        gate: None,
+        doubao: true,
     })
 }
 // Rerank only equivalent single-command alternatives. Never turn a question,
@@ -452,6 +563,89 @@ impl AudioOut {
         self.running = false;
     }
 }
+// 豆包实时语音的下行 PCM 播放器：24kHz pcm_s16le 解码为 f32 后直接排队播放。
+// 与 Reader 独立，打断时整体停掉并丢弃尚未播完的块。
+pub(super) struct PcmPlayer {
+    out: Option<AudioOut>,
+    pending: Arc<AtomicUsize>,
+    cancel: Arc<AtomicU64>,
+    epoch: u64,
+    played: bool,
+}
+impl PcmPlayer {
+    pub fn new() -> Self {
+        Self {
+            out: None,
+            pending: Arc::new(AtomicUsize::new(0)),
+            cancel: Arc::new(AtomicU64::new(0)),
+            epoch: 0,
+            played: false,
+        }
+    }
+    pub fn busy(&self) -> bool {
+        self.played || self.pending.load(Ordering::Acquire) > 0
+    }
+    pub unsafe fn push(&mut self, samples: &[f32], rate: i32) {
+        if samples.is_empty() || rate <= 0 {
+            return;
+        }
+        if self.out.as_ref().is_none_or(|o| o.rate != rate) {
+            self.out = AudioOut::open(rate);
+            self.played = false;
+        }
+        let Some(out) = self.out.as_ref() else { return };
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        if !out.schedule(samples, &self.pending, &self.cancel, self.epoch) {
+            self.pending.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                Some(v.saturating_sub(1))
+            }).ok();
+            self.played = false;
+            return;
+        }
+        self.played = true;
+        if let Some(out) = self.out.as_mut()
+            && out.ensure_running()
+        {
+            let playing: Bool = msg_send![&*out.node, isPlaying];
+            if !playing.as_bool() {
+                let _: () = msg_send![&*out.node, play];
+            }
+        }
+    }
+    pub unsafe fn stop(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.cancel.store(self.epoch, Ordering::Release);
+        self.pending.store(0, Ordering::Release);
+        self.played = false;
+        if let Some(out) = self.out.as_mut() {
+            out.halt();
+        }
+        // 保留已建立的 AudioOut（格式固定 24k）：打断后引擎已停、不再占用设备，
+        // 下一轮音频到达时直接复用，省去重建 AVAudioEngine 的延迟。
+    }
+    pub unsafe fn poll(&mut self) {
+        if self.pending.load(Ordering::Acquire) == 0 {
+            self.played = false;
+        }
+        if self.played {
+            let paused = match self.out.as_ref() {
+                Some(out) => {
+                    let playing: Bool = msg_send![&*out.node, isPlaying];
+                    !playing.as_bool()
+                }
+                None => false,
+            };
+            if paused
+                && self.pending.load(Ordering::Acquire) > 0
+                && let Some(out) = self.out.as_mut()
+                && out.ensure_running()
+            {
+                let _: () = msg_send![&*out.node, play];
+            }
+        }
+    }
+}
+
 pub(super) struct ReadingProgress {
     pub playing: bool,
     pub pending: usize,
@@ -996,6 +1190,9 @@ impl App {
             self.speech_failure("未收到音频 · 请检查输入设备并重新开麦");
             return;
         }
+        if v.is_doubao() {
+            return;
+        }
         if !v.ready
             || self.attention.awaiting_invocation()
             || self.session.busy
@@ -1182,6 +1379,7 @@ impl App {
     pub(super) unsafe fn speech_failure(&mut self, reason: &str) {
         self.attention.reset();
         self.mic += 1;
+        self.doubao_reset();
         self.voice = None;
         self.mic_on = false;
         self.restart_after_read = false;
@@ -1203,6 +1401,17 @@ impl App {
     pub(super) unsafe fn listening(&mut self) {
         if let Some(v) = &mut self.voice {
             v.ready = true;
+        }
+        if self.voice.as_ref().is_some_and(|v| v.is_doubao()) {
+            set(
+                self.status,
+                if self.doubao_ready {
+                    "豆包实时语音已连接 · 直接说话即可"
+                } else {
+                    "豆包实时语音连接中…"
+                },
+            );
+            return;
         }
         if self.job.is_some()
             || self.suspended.is_some()
@@ -1231,6 +1440,10 @@ impl App {
     pub(super) unsafe fn resume_mic(&mut self) {
         self.attention.end_utterance();
         if !self.mic_on {
+            return;
+        }
+        // 豆包全双工会话一次连接持续多轮，不需要像本地听写那样重建识别器。
+        if self.doubao_live() {
             return;
         }
         self.mic += 1;

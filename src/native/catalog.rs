@@ -15,8 +15,8 @@ pub struct Catalog {
 const PAGE: usize = 4;
 impl Catalog {
     pub unsafe fn build(w: Obj, d: Obj) -> Self {
-        let view = group(w, rect(22., 80., 492., 205.));
-        card(view, rect(0., 0., 492., 205.), paper(), 16., true);
+        let view = group(w, rect(22., 65., 492., 211.));
+        card(view, rect(0., 0., 492., 211.), paper(), 16., true);
         let search = plain(
             view,
             "搜索模型",

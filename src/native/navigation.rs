@@ -921,6 +921,7 @@ pub(super) unsafe fn check_open(a: &mut App, kind: &str) {
         ),
         "--check-open-codex" => ("打开 Codex", "Codex", Some("com.openai.codex")),
         "--check-open-browser" => ("打开我的浏览器", DEFAULT_BROWSER, None),
+        "--check-doubao-desktop" => ("你好，打开电脑浏览器。", DEFAULT_BROWSER, None),
         "--check-open-waliapi" => ("你好打开瓦砾一片", "瓦砾一片", Some("waliapi")),
         _ => unreachable!(),
     };
@@ -943,7 +944,11 @@ pub(super) unsafe fn check_open(a: &mut App, kind: &str) {
     a.headless = true;
     a.demo.active = false;
     a.settings.speak_enabled = false;
-    if let Some(pcm) = super::cli_args()
+    if kind == "--check-doubao-desktop" {
+        use crate::realtime::doubao::VoiceEvent;
+        a.doubao_event(VoiceEvent::UserStarted);
+        a.doubao_event(VoiceEvent::UserDone(command.into()));
+    } else if let Some(pcm) = super::cli_args()
         .get(2)
         .filter(|_| kind != "--check-open-chrome")
     {

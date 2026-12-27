@@ -10,6 +10,7 @@
 // backchannels never interrupt, and playback interruption is keyed to a
 // committed transcript, not an energy spike.
 #![allow(dead_code, reason = "Duplex helpers await full app wiring; the realtime check drives Link directly")]
+pub mod doubao;
 pub mod live;
 pub mod ws;
 

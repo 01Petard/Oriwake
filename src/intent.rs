@@ -758,6 +758,7 @@ fn looks_like_task(core: &str) -> bool {
         )
         || crate::research::digest_intent(core).is_some()
         || crate::document::requested(core)
+        || crate::presentation::requested(core)
 }
 
 pub fn classify(raw: &str) -> Act {
