@@ -749,9 +749,9 @@ impl App {
             assert!(self.job.is_some() && self.utterance.is_none());
             assert_eq!(self.session.revision, revision);
         }
-        // Background speech can sound like a command, even during playback.
+        // Background chatter stays out even during playback.
         self.resume_voice = Some(Instant::now());
-        for words in ["你帮我打开微信", "不是手玩的杂音", "算了"] {
+        for words in ["不是手玩的杂音", "算了", "今天天气真好"] {
             for done in [false, true] {
                 self.tx
                     .send(Event::Speech(self.mic, vec![words.into()], done))
@@ -767,24 +767,16 @@ impl App {
         self.resume_voice = Some(Instant::now());
         self.handle(4);
         assert!(self.resume_voice.is_none() && self.job.is_some() && token.check().is_ok());
+        // A follow-up during a task needs no wake prefix: the partial stays
+        // ignored, the final goes straight to the running task.
         self.tx
-            .send(Event::Speech(self.mic, vec!["你帮我打开微信".into()], true))
-            .unwrap();
-        self.tick();
-        assert!(self.job.is_some() && self.utterance.is_none());
-        assert!(rx.try_recv().is_err() && self.session.queued() == 0);
-        self.tx
-            .send(Event::Speech(self.mic, vec!["瓦力，整理成".into()], false))
+            .send(Event::Speech(self.mic, vec!["整理成".into()], false))
             .unwrap();
         self.tick();
         assert!(self.job.is_some() && self.utterance.is_none());
         assert!(rx.try_recv().is_err());
         self.tx
-            .send(Event::Speech(
-                self.mic,
-                vec!["瓦力，整理成 Excel".into()],
-                true,
-            ))
+            .send(Event::Speech(self.mic, vec!["整理成 Excel".into()], true))
             .unwrap();
         self.tick();
         assert_eq!(rx.try_recv().unwrap(), "整理成 Excel");
@@ -799,7 +791,7 @@ impl App {
         self.tx
             .send(Event::Speech(
                 self.mic,
-                vec!["瓦力，不对，应该是北京".into()],
+                vec!["不对，应该是北京".into()],
                 true,
             ))
             .unwrap();
@@ -828,15 +820,18 @@ impl App {
             self.attention.open(self.attention_clock.elapsed());
             self.begin_job();
             self.complete(result);
-            let status = text(self.status);
+            assert!(!self.attention.awaiting_invocation());
+            self.last_reply = None;
             self.tx
-                .send(Event::Speech(self.mic, vec!["不是手玩的杂音".into()], true))
+                .send(Event::Speech(self.mic, vec!["重新规划".into()], true))
                 .unwrap();
             self.tick();
             assert!(self.job.is_none() && self.utterance.is_none());
             assert!(!self.session.busy && !self.conversation.session.busy);
-            assert!(self.attention.awaiting_invocation());
-            assert_eq!(text(self.status), status);
+            assert_eq!(
+                self.last_reply.as_deref(),
+                Some("没有待重新规划的应用启动请求。")
+            );
         }
         // Real physical input takes priority while an agent owns the desktop.
         for kind in ["鼠标移动", "滚轮", "键盘"] {
@@ -896,7 +891,7 @@ impl App {
         assert!(self.switching.is_none() && self.agent_capture.is_none());
         self.stop();
         println!(
-            "voice continuation verified: ambient speech ignored, addressed input delivered, explicit stop cancels, completed tasks wait for invocation"
+            "voice continuation verified: ambient speech ignored, direct commands delivered without wake word, explicit stop cancels, completed tasks accept direct follow-ups"
         );
     }
     pub(super) unsafe fn check_task_presentation(&mut self) {
@@ -1673,7 +1668,14 @@ impl App {
             outcome,
             u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX),
         );
-        self.attention.reset();
+        // A finished task hands the floor back to plain conversation: with
+        // the mic on, the follow-up is admitted directly without any wake
+        // prefix, the same way a chat reply accepts its next question.
+        if self.mic_on {
+            self.attention.open(self.attention_clock.elapsed());
+        } else {
+            self.attention.reset();
+        }
         // A finished turn cannot be the first half of a split voice command.
         // Keeping it here joined a later "继续..." request to the old goal.
         self.last_utterance = None;
@@ -1748,7 +1750,7 @@ impl App {
                     set(
                         self.status,
                         if self.mic_on {
-                            "已完成 · 请以「瓦力」开头继续"
+                            "已完成 · 可以继续说"
                         } else {
                             ""
                         },

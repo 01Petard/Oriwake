@@ -481,14 +481,10 @@ impl App {
             self.resume_mic();
         }
         self.last_input = Instant::now();
-        set(
-            self.status,
-            if self.attention.awaiting_invocation() {
-                "已停止任务 · 请以「瓦力」开头继续"
-            } else {
-                "已停止任务 · 可以继续说"
-            },
-        );
+        if self.mic_on {
+            self.attention.open(self.attention_clock.elapsed());
+        }
+        set(self.status, "已停止任务 · 可以继续说");
     }
     // Classify an utterance against what is running and route it: noise is
     // dropped, follow-ups queue behind the active task, corrections replace it.
@@ -1656,7 +1652,7 @@ impl App {
                                     if desktop_task {
                                         match command {
                                             crate::attention::Speech::Wake => {
-                                                "请连同指令一起说，例如「瓦力，整理成 Excel」"
+                                                "请直接说完整指令，例如「整理成 Excel」"
                                             }
                                             _ => "已停止朗读 · 当前任务继续执行",
                                         }

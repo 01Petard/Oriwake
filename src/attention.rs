@@ -124,10 +124,33 @@ pub fn hear_during_task(raw: &str, done: bool) -> Speech {
     let command = raw.trim_matches(|c: char| c.is_whitespace() || "，,。.!！?？".contains(c));
     if matches!(command, "停" | "停止" | "停止任务" | "取消任务")
         || command.eq_ignore_ascii_case("stop")
+        || silence(raw)
     {
-        Speech::Text(command.to_owned())
-    } else if silence(command) {
-        Speech::Silence
+        return if silence(raw) {
+            Speech::Silence
+        } else {
+            Speech::Text(command.to_owned())
+        };
+    }
+    // No wake prefix is required: a complete, actionable instruction spoken
+    // during a task is handled directly (queue, correction, pause/resume, or
+    // a progress / delivery-format follow-up). Pure chatter and noise still
+    // stay out so background conversation cannot steer the desktop task.
+    let actionable = match crate::intent::classify(raw) {
+        crate::intent::Act::Task(_)
+        | crate::intent::Act::Next(_)
+        | crate::intent::Act::Pause
+        | crate::intent::Act::Resume => true,
+        crate::intent::Act::Correction(rest) => !rest.trim().is_empty(),
+        crate::intent::Act::Chat(core) => {
+            crate::intent::progress_question(raw)
+                || crate::intent::concurrent_question(raw)
+                || crate::intent::task_delivery_follow_up(&core)
+        }
+        _ => false,
+    };
+    if actionable && !crate::intent::is_ignorable(raw) {
+        Speech::Text(raw.trim().to_owned())
     } else {
         Speech::Ignore
     }
@@ -212,15 +235,26 @@ mod tests {
 
     #[test]
     fn desktop_task_accepts_addressed_finals_and_explicit_stop() {
-        for words in [
-            "[BLANK_AUDIO]",
-            "你帮我打开微信",
-            "整理成 Excel",
-            "算了",
-            "停止播放电视",
-        ] {
+        for words in ["[BLANK_AUDIO]", "算了", "停止播放电视", "今天天气真好"] {
             assert_eq!(hear_during_task(words, true), Speech::Ignore);
         }
+        // No wake prefix is needed for an actionable instruction.
+        assert_eq!(
+            hear_during_task("你帮我打开微信", false),
+            Speech::Ignore
+        );
+        assert_eq!(
+            hear_during_task("你帮我打开微信", true),
+            Speech::Text("你帮我打开微信".into())
+        );
+        assert_eq!(
+            hear_during_task("整理成 Excel", true),
+            Speech::Text("整理成 Excel".into())
+        );
+        assert_eq!(
+            hear_during_task("进度怎么样", true),
+            Speech::Text("进度怎么样".into())
+        );
         assert_eq!(
             hear_during_task("瓦力，整理成 Excel", false),
             Speech::Ignore

@@ -1302,7 +1302,7 @@ impl App {
                 set(
                     self.status,
                     if live && requires_invocation {
-                        "边听边读 · 请以「瓦力」开头，或按 Cmd+D 打断"
+                        "边听边读 · 可直接说新指令或按 Cmd+D 打断"
                     } else if live {
                         "边听边读 · 可直接插话或输入新内容打断"
                     } else {
@@ -1332,7 +1332,7 @@ impl App {
                 set(
                     self.status,
                     if self.attention.awaiting_invocation() {
-                        "正在听 · 请以「瓦力」开头继续"
+                        "正在听 · 可以继续说"
                     } else {
                         "正在听 · 可以继续提问"
                     },
