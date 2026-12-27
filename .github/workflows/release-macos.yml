@@ -93,8 +93,20 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          xcrun notarytool submit "WaLi-Skydive-${VERSION}-macos-${{ matrix.suffix }}.zip" \
-              --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          set -euo pipefail
+          # 注意：notarytool 对 Invalid 状态也可能 exit 0，必须显式检查 status。
+          OUTPUT=$(xcrun notarytool submit "WaLi-Skydive-${VERSION}-macos-${{ matrix.suffix }}.zip" \
+              --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait 2>&1) || true
+          echo "$OUTPUT"
+          if ! echo "$OUTPUT" | grep -q "status: Accepted"; then
+              SUB_ID=$(echo "$OUTPUT" | awk '/^  id:/ {print $2; exit}')
+              if [[ -n "$SUB_ID" ]]; then
+                  echo "===== notarization log ($SUB_ID) ====="
+                  xcrun notarytool log "$SUB_ID" \
+                      --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" || true
+              fi
+              exit 1
+          fi
           xcrun stapler staple dist/WaLi-Skydive.app
           xcrun stapler validate dist/WaLi-Skydive.app
           spctl -a -t exec -vv dist/WaLi-Skydive.app
