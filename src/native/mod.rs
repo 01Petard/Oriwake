@@ -28,16 +28,21 @@ mod controls;
 mod conversation;
 mod doubao_voice;
 mod events;
+mod guided;
 mod input_router;
 mod launch_request;
 mod navigation;
 mod permissions;
+mod player;
 use events::UiSender;
 mod practice;
+mod task_menu;
+mod terminal;
 mod tracking;
 mod video;
 mod vision_bench;
 mod voice;
+mod wallpaper;
 mod workflow;
 pub(crate) use workflow::BROWSER_SEARCH_READ_MARKER;
 type Obj = *mut AnyObject;
@@ -104,6 +109,7 @@ enum Event {
     AgentCompleted(u64, Result<crate::harness::TaskAnswer, String>),
     Delta(u64, String),
     AgentLog(u64, String, String),
+    Phase(crate::task::Cancel, &'static str),
     AgentCapture(u64, crate::task::Cancel, navigation::Reply),
     Usage(u64, u64, u64),
     DoubaoRoute(u64, u64, Result<doubao_voice::VoiceRoute, String>),
@@ -218,8 +224,13 @@ struct App {
     run_prompt: u64,
     run_completion: u64,
     conversation: conversation::Channel,
+    guided: Option<guided::Guided>,
+    player: Option<player::Player>,
+    tray: Obj,
     input_router: input_router::Router,
+    voice_timing: Option<crate::diagnostics::performance::Span>,
     task_activity: String,
+    phase: Option<(&'static str, Instant)>,
     attention: crate::conversation::attention::Attention,
     attention_clock: Instant,
     guidance: crate::conversation::guidance::Session,
@@ -227,6 +238,9 @@ struct App {
 }
 unsafe extern "C-unwind" fn action(_: &AnyObject, _: Sel, sender: Obj) {
     let tag: isize = msg_send![sender, tag];
+    if tag == 800 {
+        return task_menu::popup(sender);
+    }
     dispatch(|app| app.handle(tag));
 }
 fn dispatch(f: impl FnOnce(&mut App)) {
@@ -273,7 +287,7 @@ fn install_panic_hook() {
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_else(|| "unknown location".to_owned());
-        let text = format!("[wali-panic] {message} @ {location}");
+        let text = format!("[oriwake-panic] {message} @ {location}");
         eprintln!("{text}");
         nslog_line(&text);
     }));
@@ -395,7 +409,7 @@ impl App {
         let font: Obj =
             msg_send![class!(NSFont),systemFontOfSize:if heading{13f64}else{15f64},weight:if heading{0.4f64}else{0f64}];
         let color: Obj = if heading {
-            if msg.starts_with("WaLi") {
+            if msg.starts_with("Oriwake") {
                 island::ink()
             } else {
                 island::muted()
@@ -530,12 +544,20 @@ impl App {
     unsafe fn stop_task(&mut self) {
         // The stop square and spoken stop control the current task. Mic-off
         // remains a separate control so a follow-up can arrive immediately.
-        if !self.mic_on {
-            return self.stop();
-        }
+        self.session.queue_held = self.session.has_queued();
         self.interrupt_playback();
         self.cancel_request();
-        self.session.clear_queue();
+        if !self.mic_on {
+            self.stop_all_capture();
+            return set(
+                self.status,
+                if self.session.queue_held {
+                    "已取消当前任务 · 队列暂停"
+                } else {
+                    "已停止 · 保留本次对话"
+                },
+            );
+        }
         self.last_label = None;
         self.save_unfinished();
         if self.voice.is_none() {

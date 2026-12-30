@@ -43,7 +43,7 @@ pub const TOOL_NAME: &str = "execute_desktop_task";
 
 /// 系统提示词：既做电话式对话，也在需要操作电脑时调用本机执行器。
 /// 注意服务端对 instructions 中的非法转义较敏感，这里只保留普通文本。
-pub const INSTRUCTIONS: &str = "你是 WaLi，一台 Mac 上的语音桌面助手，正在和用户实时通话。\
+pub const INSTRUCTIONS: &str = "你是 Oriwake，一台 Mac 上的语音桌面助手，正在和用户实时通话。\
 用简短、自然、口语化的中文回答，一般不超过两句话。\
 当用户要求操作电脑、打开或切换应用、点击、输入、滚动、保存、查找文件、操作网页或表格、计算并写入文档等任何桌面动作时，必须调用 execute_desktop_task 工具，\
 instruction 填写用户本轮原话，不要改写应用、搜索词或目标。本机按最终转写执行明确的请求，工具调用用于获取执行结果。\
@@ -345,7 +345,7 @@ pub fn test_connection(api_key: &str, voice: &str) -> Result<String, String> {
 
 // 招呼语播放窗口内的上行静音保护。外放时系统 AEC（voice processing）无法完全
 // 消除扬声器回声，残余回声随麦克风上行后，Seeduplex 服务端会把它当成用户说话，
-// 立刻打断自己的招呼语（表现为刚说「你好，我是 WaLi」就被掐断，状态仍停在
+// 立刻打断自己的招呼语（表现为刚说「你好，我是 Oriwake」就被掐断，状态仍停在
 // 「已连接」）。招呼语窗口内改发静音帧——20ms 保活节奏不变、协议不受影响，
 // 窗口结束（音频播完或超时）立即恢复透传，正常插话不受影响。
 const GREETING_GATE_WINDOW: Duration = Duration::from_millis(6000);

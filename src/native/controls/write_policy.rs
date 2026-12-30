@@ -184,7 +184,7 @@ pub(in crate::native) fn write_plan_error(plan: WritePlan) -> &'static str {
 }
 
 // Draft ownership is deliberately scoped to the process that wrote the text.
-// Restarting WaLi (or changing PID/window/field geometry) must lose ownership
+// Restarting Oriwake (or changing PID/window/field geometry) must lose ownership
 // instead of guessing from history or content. Only identity and fingerprints
 // are retained; draft bodies and user-entered text are never stored or logged.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

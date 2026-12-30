@@ -1,5 +1,5 @@
 // [INPUT]: UiSender投递的事件。
-// [OUTPUT]: 更新任务、语音和界面状态。
+// [OUTPUT]: 核对任务身份并刷新语音、阶段和队列状态。
 // [POS]: 由 native/mod.rs 装配。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -73,6 +73,11 @@ impl App {
                     Ok(p) => self.review_plan(p),
                     Err(e) => self.complete(Err(e)),
                 },
+                Event::Phase(token, title)
+                    if self.job.as_ref().is_some_and(|j| j.task_id == token.task_id()) && token.check().is_ok() =>
+                {
+                    self.phase = Some((title, Instant::now()));
+                }
                 Event::AgentLog(id, kind, detail) if id == self.session.revision && self.job.is_some() => {
                     if kind == "智能体 · 调用"
                         && let Some(query) = crate::services::research::logged_query(&detail)
@@ -129,7 +134,7 @@ impl App {
                         std::thread::sleep(std::time::Duration::from_millis(tick_ms));
                     }
                     if !self.streaming {
-                        self.fragment("WaLi\n", true);
+                        self.fragment("Oriwake\n", true);
                         self.streaming = true;
                         self.transcript.borrow_mut().begin_assistant();
                         set(
@@ -151,11 +156,7 @@ impl App {
                         self.esc = Some(Instant::now())
                     }
                 }
-                Event::Hot => {
-                    let _: () = msg_send![self.w,makeKeyAndOrderFront:NIL];
-                    let app: Obj = msg_send![class!(NSApplication), sharedApplication];
-                    let _: () = msg_send![app,activateIgnoringOtherApps:Bool::YES];
-                }
+                Event::Hot => self.show_window(island::Surface::Chat),
                 Event::Video(_id, token, result) => {
                     let current = self.capture.finish(token, result.is_ok());
                     match result {
@@ -240,8 +241,42 @@ impl App {
                 Event::Speech(id, options, done) if id == self.mic && !self.final_utterance => {
                     let s = self.resolve_speech(&options);
                     let desktop_task = self.mic_on && (self.job.is_some() || self.suspended.is_some());
-                    if desktop_task && !done {
-                        continue;
+                    if desktop_task {
+                        let addressed = crate::conversation::attention::invocation(&s);
+                        let speaking = self.resume_voice.is_some() || self.playback.has_pending();
+                        if !done {
+                            let draft = addressed.unwrap_or(&s);
+                            if !draft.is_empty()
+                                && !self.playback.echo(&s)
+                                && (!speaking || addressed.is_some())
+                                && !crate::conversation::intent::is_ignorable(draft)
+                            {
+                                self.input_router.preview(draft);
+                            }
+                            continue;
+                        }
+                        self.input_router.finish_preview();
+                        if speaking
+                            && addressed.is_none()
+                            && !self.voice.as_ref().is_some_and(|v| v.processed)
+                            && !matches!(
+                                s.trim_end_matches(['。', '！']),
+                                "停止任务"
+                                    | "停止"
+                                    | "停"
+                                    | "取消任务"
+                                    | "强制终止"
+                                    | "强制终止任务"
+                                    | "强制停止"
+                                    | "强制停止任务"
+                                    | "暂停"
+                                    | "继续"
+                            )
+                            && !crate::conversation::attention::silence(&s)
+                        {
+                            self.resume_mic();
+                            continue;
+                        }
                     }
                     if self.mic_on
                         && !desktop_task
@@ -350,10 +385,12 @@ impl App {
                     } else {
                         s
                     };
-                    // Two parallel paths: live dialogue (listen, recognize,
-                    // speak) never cancels a background task. The committed
-                    // utterance goes through the duplex seam: an active reply
-                    // pauses at once, anything else enters the work queue.
+                    if desktop_task && !input_router::directed_speech(&s) {
+                        self.resume_mic();
+                        continue;
+                    }
+                    // 确认是指令后才打断并行问答。
+
                     if self.conversation.session.busy {
                         self.cancel_conversation();
                     }
@@ -381,10 +418,10 @@ impl App {
                                 self.append("\n\n");
                                 self.streaming = false;
                                 self.transcript.borrow_mut().finish_stream();
-                                self.remember_item(Item::Line("WaLi".into(), s.clone()));
+                                self.remember_item(Item::Line("Oriwake".into(), s.clone()));
                                 self.last_reply = Some(s.clone());
                             } else {
-                                self.add("WaLi", &s);
+                                self.add("Oriwake", &s);
                                 self.last_reply = Some(s.clone());
                             }
                             self.finish_turn();
@@ -403,6 +440,9 @@ impl App {
             self.final_utterance || self.voice.is_some() && voice::draft_timed_out(draft.changed.elapsed().as_millis())
         }) {
             self.commit_transcript();
+        }
+        if !self.mic_on {
+            self.input_router.finish_preview()
         }
         self.input_tick();
         self.playback_tick();
@@ -452,11 +492,36 @@ impl App {
         }
         self.meter_tick();
         self.track_position();
+        self.route_tick();
+        self.guided_tick();
         self.advance_queue();
         if self.refreshed.is_some_and(|t| t.elapsed().as_millis() < 150) {
             return;
         }
         self.refreshed = Some(Instant::now());
+        if let Some(job) = &self.job {
+            if let Some((_, seconds)) = self.input_router.current() {
+                let state = if self.input_router.waiting_for_user() {
+                    "任务继续 · 有待确认的补充"
+                } else {
+                    "正在分流 · 任务继续"
+                };
+                set(self.status, &format!("{state} · {seconds} 秒"));
+            } else if let Some((phase, start)) = self.phase {
+                let seconds = start.elapsed().as_secs();
+                let q = self.session.queued();
+                let queue = if q > 0 {
+                    format!(" · 排队 {q}")
+                } else {
+                    String::new()
+                };
+                set(
+                    self.status,
+                    &format!("目标 v{} · {phase} · {seconds} 秒{queue}", job.cancel.revision()),
+                );
+            }
+        }
         self.refresh_surface();
+        self.update_tray();
     }
 }

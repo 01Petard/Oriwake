@@ -24,6 +24,33 @@ pub struct Flow {
 
 pub const FLOWS: &[Flow] = &[
     Flow {
+        id: "wallpaper",
+        name: "壁纸下载",
+        data: "公开主题分类、分辨率和选中的图片编号",
+        destination: "WallpapersCraft 分类页与图片服务器",
+        leaves_device: true,
+        retention: "图片保存在下载目录。来源和路径随任务记录保留",
+        control: "明确要求下载后访问。不会更改桌面背景",
+    },
+    Flow {
+        id: "youtube",
+        name: "独立播放窗口",
+        data: "站点首页或自然风光搜索、视频编号、媒体请求与播放进度",
+        destination: "所选的哔哩哔哩或 YouTube 及其网页加载的服务",
+        leaves_device: true,
+        retention: "WebKit 使用非持久化网站数据。任务回执进入当前会话",
+        control: "仅在明确指定内置播放器时打开，关闭播放窗口即可停止",
+    },
+    Flow {
+        id: "hello",
+        name: "终端查询与编译示例",
+        data: "目录查询仅记录条目数和退出状态。编译示例包含固定源码、脚本、可执行文件与日志",
+        destination: "本机临时目录 Oriwake-list-* 或 Oriwake-hello-*",
+        leaves_device: false,
+        retention: "保留在临时目录，系统清理或用户删除后消失",
+        control: "目录查询按明确指令执行。编译需点击确认运行",
+    },
+    Flow {
         id: "microphone",
         name: "麦克风音频",
         data: "语音输入与实时会话的上行音频块",
@@ -37,7 +64,7 @@ pub const FLOWS: &[Flow] = &[
         name: "屏幕画面与 OCR 文字",
         data: "当前屏幕截图、窗口文字、本地 OCR 结果",
         destination: "本机本地处理（Vision OCR / 标注）；仅在智能体看屏 screen_task 或实时视觉开启时把截图或 OCR 文本发送给所选模型",
-        leaves_device: false,
+        leaves_device: true,
         retention: "截图仅在内存或临时文件处理并删除，不保存历史画面",
         control: "关闭屏幕感知；不使用看屏工具或实时视觉即可完全留在本机",
     },
@@ -98,7 +125,7 @@ pub const FLOWS: &[Flow] = &[
 ];
 
 pub fn text_summary() -> String {
-    let mut text = String::from("数据流与留存清单（本机为默认；远端仅限所选模型/实时服务）\n");
+    let mut text = String::from("数据流与留存清单（包括模型、实时语音与独立播放窗口）\n");
     for flow in FLOWS {
         text.push_str(&format!(
             "• {}：{}。去向：{}。留存：{}。控制：{}\n",
@@ -592,7 +619,7 @@ pub fn export_diagnostics(dir: &Path, context: &DiagnosticsContext) -> Result<Pa
         "schema": 1,
         "generated_at_ms": now_ms(),
         "app": {
-            "name": "WaLi-Skydive",
+            "name": "Oriwake",
             "version": env!("CARGO_PKG_VERSION"),
         },
         "system": {
@@ -664,7 +691,7 @@ pub fn acceptance_contract(platform: &str) -> Vec<ContractCase> {
             requirement: "首次安装",
             expected: "创建 0700 数据目录、空历史库、schema=1 安装状态与数据流清单，重复安装被拒绝",
             macos_adapter: "AppKit 打包应用 + Application Support",
-            windows_adapter: "MSIX/安装器 + %LOCALAPPDATA%\\WaLi-Skydive（计划）",
+            windows_adapter: "MSIX/安装器 + %LOCALAPPDATA%\\Oriwake（计划）",
             windows_supported: false,
         },
         ContractCase {

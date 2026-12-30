@@ -1,5 +1,5 @@
 // [INPUT]: Journal和会话标识。
-// [OUTPUT]: 更新任务队列与上下文快照。
+// [OUTPUT]: 保存上下文与检查点，支持队列暂停、移除和前移。
 // [POS]: 连接 events 事实日志与原生输入路由。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -18,6 +18,7 @@ pub struct Session {
     pending: String,
     // Follow-ups waiting for their turn, in arrival order.
     queue: VecDeque<(String, String)>,
+    pub queue_held: bool,
 }
 
 impl Default for Session {
@@ -32,6 +33,7 @@ impl Default for Session {
             search: None,
             pending: String::new(),
             queue: VecDeque::new(),
+            queue_held: false,
         }
     }
 }
@@ -220,7 +222,21 @@ impl Session {
     pub fn has_queued(&self) -> bool {
         !self.queue.is_empty()
     }
+    pub fn queued_items(&self) -> impl Iterator<Item = &str> {
+        self.queue.iter().map(|(shown, _)| shown.as_str())
+    }
+    pub fn edit_queue(&mut self, index: usize, first: bool) {
+        if let Some(item) = self.queue.remove(index) {
+            if first {
+                self.queue.push_front(item)
+            }
+            if self.queue.is_empty() {
+                self.queue_held = false;
+            }
+        }
+    }
     pub fn clear_queue(&mut self) {
+        self.queue_held = false;
         self.queue.clear();
     }
     pub fn recent(&self, count: usize) -> String {
@@ -265,7 +281,7 @@ impl Session {
         self.interrupt();
         self.journal = Journal::new(self.session_id.get());
         self.search = None;
-        self.queue.clear();
+        self.clear_queue();
     }
 }
 #[derive(Debug, PartialEq)]

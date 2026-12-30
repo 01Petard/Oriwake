@@ -19,7 +19,7 @@ use std::path::PathBuf;
 
 use std::os::unix::fs::MetadataExt;
 
-pub(super) const REQUEST_PATH: &str = "/tmp/wali-skydive-request.json";
+pub(super) const REQUEST_PATH: &str = "/tmp/oriwake-request.json";
 const ENV_KEYS: [&str; 2] = ["WALI_PERF_LOG", "WALI_ACCEPTANCE_LOG"];
 
 unsafe extern "C" {

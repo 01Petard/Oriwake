@@ -52,12 +52,12 @@ impl TaskOutcome {
     /// Chat channel label. This is the only place these labels are spelled out.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Completed => "WaLi",
-            Self::Partial => "WaLi · 部分完成",
-            Self::WaitingForUser => "WaLi · 等待处理",
-            Self::NeedsReview => "WaLi · 待核验",
-            Self::TakenOver => "WaLi · 已接管",
-            Self::Failed => "WaLi · 未完成",
+            Self::Completed => "Oriwake",
+            Self::Partial => "Oriwake · 部分完成",
+            Self::WaitingForUser => "Oriwake · 等待处理",
+            Self::NeedsReview => "Oriwake · 待核验",
+            Self::TakenOver => "Oriwake · 已接管",
+            Self::Failed => "Oriwake · 未完成",
         }
     }
 

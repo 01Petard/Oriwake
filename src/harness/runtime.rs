@@ -1,5 +1,5 @@
 // [INPUT]: Brain、Tools和取消令牌。
-// [OUTPUT]: 驱动正式任务的模型工具循环。
+// [OUTPUT]: 驱动模型工具循环，分开处理展示计划和执行证据。
 // [POS]: 由 harness/mod.rs 装配。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -76,6 +76,8 @@ fn run_loop<B: Brain, T: Tools>(
             }));
         }
         cancel.check()?;
+        cancel.wait_for_route();
+        cancel.check()?;
         // Capture the epoch before draining the queue. A later correction
         // invalidates both this model response and its tool calls.
         let scope = cancel.scoped();
@@ -113,6 +115,8 @@ fn run_loop<B: Brain, T: Tools>(
                 Err(e) => return Err(e),
             }
         };
+        cancel.check()?;
+        cancel.wait_for_route();
         cancel.check()?;
         // A completed utterance can arrive while the model is deciding.
         // Retire that decision before any side effect, acknowledge all tool
@@ -226,6 +230,7 @@ fn run_loop<B: Brain, T: Tools>(
         // screen. Acknowledge each skipped ID so the next turn can replan.
         let mut observed = false;
         for call in &turn.calls {
+            cancel.wait_for_route();
             cancel.check()?;
             if scope.superseded() {
                 messages.push(
@@ -234,6 +239,30 @@ fn run_loop<B: Brain, T: Tools>(
                 continue;
             }
 
+            if call.name == "update_plan" {
+                // 计划只能影响展示。不更新桌面观察、写入证明或阻塞状态。
+                let plan = call.args["steps"].as_array().filter(|steps| {
+                    (1..=6).contains(&steps.len())
+                        && steps.iter().all(|s| {
+                            s.as_str().is_some_and(|s| {
+                                !s.trim().is_empty() && s.chars().count() <= 32 && !s.chars().any(char::is_control)
+                            })
+                        })
+                });
+                let receipt = if let Some(steps) = plan {
+                    for (i, step) in steps.iter().enumerate() {
+                        log(
+                            &format!("计划 · {}/{}", i + 1, steps.len()),
+                            step.as_str().unwrap().trim(),
+                        );
+                    }
+                    "已展示计划，尚未执行。请按实际观察继续。"
+                } else {
+                    "未展示。请输入 1 至 6 项单行计划，每项不超过 32 字。"
+                };
+                messages.push(json!({"role":"tool","tool_call_id":call.id,"content":receipt}));
+                continue;
+            }
             if scoped_lookup
                 && matches!(
                     call.name.as_str(),

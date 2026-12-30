@@ -341,7 +341,10 @@ impl Desktop for Ax {
                 )
             }
             Op::Web => (
-                Resource::Web(step.text.clone().ok_or("缺少网址")?),
+                Resource::Web(
+                    step.text.clone().ok_or("缺少网址")?,
+                    crate::desktop::navigation::DEFAULT_BROWSER,
+                ),
                 format!("浏览器已接收「{}」的访问请求", step.label),
                 false,
             ),

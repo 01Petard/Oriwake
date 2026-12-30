@@ -96,7 +96,7 @@ impl App {
         self.remember_item(Item::Usage(model, 0, 0, secs));
     }
     pub(super) unsafe fn show_answer(&mut self, answer: &str) {
-        self.show_labeled_answer("WaLi", answer);
+        self.show_labeled_answer("Oriwake", answer);
     }
     pub(super) unsafe fn show_labeled_answer(&mut self, label: &str, answer: &str) {
         self.add(label, answer);
@@ -124,6 +124,7 @@ impl App {
     }
     pub(super) unsafe fn handle(&mut self, tag: isize) {
         match tag {
+            801..=865 => self.task_command(tag),
             1 => {
                 self.attention.open(self.attention_clock.elapsed());
                 let s = text(self.entry);
@@ -137,6 +138,7 @@ impl App {
             }
             42 | 43 => self.choose_option(tag),
             30..=38 => self.access_action(tag),
+            17 if self.guided.is_some() => self.pause_guided(!self.guided_paused()),
             17 => {
                 if self.suspended.is_some() {
                     self.resume()
@@ -155,7 +157,12 @@ impl App {
                 if self.demo.active {
                     self.toggle_demo(false)
                 }
-                self.stop();
+                if self.job.is_some() {
+                    return set(self.status, "请先结束当前任务再打开设置");
+                }
+                if self.mic_on {
+                    self.handle(4)
+                }
                 self.island.back = self.island.state;
                 self.settings.reset(&self.profile);
                 self.switch_surface(Surface::Config);
@@ -221,12 +228,13 @@ impl App {
                     self.begin_capture(video::CaptureOwner::User);
                 }
             }
-            6..=8 | 18..=25 | 40..=49 | settings::OPEN_DOUBAO_ACTIVATION | 100..=103 => self.configure(tag),
+            6..=8 | 18..=25 | 40..=49 | 77 | 78 | settings::OPEN_DOUBAO_ACTIVATION | 100..=103 => self.configure(tag),
             9 | 50..=75 => {
                 if let Err(e) = self.history_action(tag) {
                     self.history_error(&e)
                 }
             }
+            10 if self.terminal_review() => self.confirm_example(),
             10 => {
                 if self.approval_pending() {
                     self.resume()
@@ -235,12 +243,13 @@ impl App {
                 }
             }
             11 => {
+                self.remember_position();
                 self.stop();
                 let app: Obj = msg_send![class!(NSApplication), sharedApplication];
                 let _: () = msg_send![app,terminate:NIL];
             }
             12 => {
-                self.stop();
+                self.remember_position();
                 let _: () = msg_send![self.w,orderOut:NIL];
             }
             _ => {}

@@ -11,10 +11,15 @@ impl App {
         form.sync_fields();
         match tag {
             6 => return form.select(&self.profile),
-            40 | 41 => {
-                let tab = if tag == 41 { 1 } else { 0 };
+            40 | 41 | 77 | 78 => {
+                let tab = match tag {
+                    40 => 1,
+                    41 => 3,
+                    78 => 2,
+                    _ => 0,
+                };
                 form.show_tab(tab);
-                if tab == 1 {
+                if tab == 3 {
                     self.access.recheck();
                     if let Some(s) = self.access.probe() {
                         form.apply_access(&s);
@@ -130,7 +135,10 @@ impl App {
         let model = text(form.model);
         let p = match Profile::new(&text(form.host), if tag == 21 { "catalog" } else { &model }) {
             Ok(p) => p,
-            Err(e) => return form.finish(id, Err(e)),
+            Err(e) => {
+                form.show_tab(1);
+                return form.finish(id, Err(e));
+            }
         };
         // All-asterisk text only mirrors the on-screen mask; treat it as empty.
         let key = match text(form.key).trim() {
@@ -138,6 +146,7 @@ impl App {
             typed => typed.to_owned(),
         };
         if key.chars().any(char::is_control) {
+            form.show_tab(1);
             return form.finish(id, Err("请检查 API Key 格式".into()));
         }
         if tag == 21 {
@@ -167,6 +176,7 @@ impl App {
             return;
         }
         if let Err(e) = p.save_key(&key) {
+            form.show_tab(1);
             return form.finish(id, Err(e));
         }
         let d = defaults();
@@ -189,9 +199,11 @@ impl App {
         if !typed_key.is_empty()
             && let Err(e) = crate::realtime::doubao::save_key(&typed_key)
         {
+            form.show_tab(2);
             return form.doubao_feedback(&e, msg_send![class!(NSColor), systemRedColor]);
         }
         if doubao_on && crate::realtime::doubao::stored_key().is_none() {
+            form.show_tab(2);
             return form.doubao_feedback(
                 "启用豆包双工前请先填写 API Key，或点击「获取 API Key ↗」申请",
                 msg_send![class!(NSColor), systemOrangeColor],

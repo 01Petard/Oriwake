@@ -173,6 +173,9 @@ impl Transcript {
         if msg.trim().is_empty() {
             return;
         }
+        // 旧版归档保持原样，只在展示时识别旧作者标签。
+        let migrated = who.strip_prefix("WaLi").map(|suffix| format!("Oriwake{suffix}"));
+        let who = migrated.as_deref().unwrap_or(who);
         match who {
             "你" => {
                 let view = flip(self.doc, rect(PAD_X, 0., CONTENT_W, 40.));
@@ -199,7 +202,7 @@ impl Transcript {
                 }));
                 self.relayout(true);
             }
-            "WaLi" => {
+            "Oriwake" => {
                 self.finish_activity();
                 self.push_assistant(msg.to_owned(), false);
             }
@@ -222,7 +225,7 @@ impl Transcript {
                 self.finish_activity();
                 self.push_assistant(msg.to_owned(), false);
             }
-            "WaLi · 对话" => self.push_assistant(msg.to_owned(), false),
+            "Oriwake · 对话" => self.push_assistant(msg.to_owned(), false),
             "智能体 · 任务" => {}
             "智能体 · 调用" => {
                 let (name, args) = msg.split_once(' ').unwrap_or((msg, ""));
@@ -270,7 +273,7 @@ impl Transcript {
                         action: "补充说明".into(),
                         detail: clip(msg, 26),
                     },
-                    State::Done,
+                    State::Info,
                 );
             }
             "智能体 · 提醒" => {
@@ -280,7 +283,7 @@ impl Transcript {
                         action: "继续完成".into(),
                         detail: clip(msg, 24),
                     },
-                    State::Done,
+                    State::Info,
                 );
             }
             "已停止" => {
@@ -334,7 +337,11 @@ impl Transcript {
                         action,
                         detail: clip(msg, 34),
                     },
-                    State::Done,
+                    if matches!(who, "进度" | "已定位") {
+                        State::Done
+                    } else {
+                        State::Info
+                    },
                 );
             }
         }

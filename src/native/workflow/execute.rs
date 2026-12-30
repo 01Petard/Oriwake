@@ -1,5 +1,5 @@
 // [INPUT]: 已预检的工具参数和动作租约。
-// [OUTPUT]: 执行文件、资源及桌面写操作。
+// [OUTPUT]: 校验编辑器目标，执行文件、资源及桌面写操作。
 // [POS]: 由 native/workflow/mod.rs 装配。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -58,8 +58,31 @@ impl AgentBridge {
                 {
                     return Err("只支持单独的 http 或 https 网址".into());
                 }
-                self.resource(navigation::Resource::Web(url.to_string()), cancel, lease)?;
-                Ok(format!("已在默认浏览器打开 {address}"))
+                let browser = browser_search_target(args)?;
+                self.resource(navigation::Resource::Web(url.to_string(), browser), cancel, lease)?;
+                Ok(format!(
+                    "已向{browser}提交打开 {address} 的请求。若有后续操作，请等待页面并核验内容。"
+                ))
+            }
+            "open_file" | "open_folder" if args.get("editor").is_some() => {
+                let editor = text("editor").ok_or("缺少编辑器名称")?;
+                let raw = text("path").ok_or("缺少本机路径")?;
+                let path = Self::safe_local_path(&raw, name == "open_folder")?;
+                if path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::Normal(v) if v == "Keychains" || v == "Security"))
+                {
+                    return Err("不能用编辑器打开凭据目录或其中的文件".into());
+                }
+                self.resource(
+                    navigation::Resource::Editor(path.clone(), editor.clone()),
+                    cancel,
+                    lease,
+                )?;
+                Ok(format!(
+                    "已向 {editor} 提交打开 {} 的请求，请检查编辑器中的实际目标",
+                    path.display()
+                ))
             }
             "open_file" => {
                 let raw = text("path").ok_or("缺少文件路径")?;
@@ -511,7 +534,7 @@ impl AgentBridge {
                 }
             }
             "write_desktop_file" => {
-                let title = text("title").unwrap_or_else(|| "WaLi 资料".into());
+                let title = text("title").unwrap_or_else(|| "Oriwake 资料".into());
                 let content = args["content"].as_str().ok_or("缺少 content 正文")?;
                 let ext = match args["ext"].as_str().map(|s| s.trim().to_ascii_lowercase()) {
                     Some(e) if e == "md" || e == "markdown" => "md",

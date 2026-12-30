@@ -1,5 +1,5 @@
 // [INPUT]: 应用目录与系统窗口状态。
-// [OUTPUT]: 解析本机应用并判断切换条件。
+// [OUTPUT]: 解析本机应用和可用编辑器，判断切换条件。
 // [POS]: 连接应用匹配规则与系统启动请求。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -15,9 +15,10 @@ pub(super) enum Resource {
     Document(PathBuf),
     Workbook(PathBuf),
     Presentation(PathBuf),
+    Editor(PathBuf, String),
     File(PathBuf),
     Folder(PathBuf),
-    Web(String),
+    Web(String, &'static str),
 }
 pub(super) struct Switch {
     pub pid: i32,
@@ -269,8 +270,44 @@ pub(super) unsafe fn installed(name: &str) -> Result<PathBuf, &'static str> {
     }
     select_app(candidates(name)?)?.ok_or(MISSING)
 }
+// 编辑器仅按注册的包标识解析，避免模糊名称命中其他应用。
+const EDITORS: &[(&str, &str)] = &[
+    ("IntelliJ IDEA", "com.jetbrains.intellij"),
+    ("IntelliJ IDEA CE", "com.jetbrains.intellij.ce"),
+    ("Visual Studio Code", "com.microsoft.VSCode"),
+    ("Cursor", "com.todesktop.230313mzl4w4u92"),
+    ("Xcode", "com.apple.dt.Xcode"),
+    ("WebStorm", "com.jetbrains.WebStorm"),
+    ("PyCharm", "com.jetbrains.pycharm"),
+    ("Zed", "dev.zed.Zed"),
+];
+unsafe fn editor_path(name: &str) -> Result<PathBuf, &'static str> {
+    let (_, id) = EDITORS
+        .iter()
+        .find(|(label, _)| label.eq_ignore_ascii_case(name))
+        .ok_or("请先用 find_apps 查询 IDE 并选择返回的编辑器名称")?;
+    let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
+    let url: Obj = msg_send![ws,URLForApplicationWithBundleIdentifier:&*ns(id)];
+    let path = browser_path(url).map_err(|_| "未找到指定的本机编辑器")?;
+    let bundle: Obj = msg_send![class!(NSBundle),bundleWithURL:url];
+    if bundle.is_null() {
+        return Err("编辑器应用包无效");
+    }
+    let actual: *const NSString = msg_send![bundle, bundleIdentifier];
+    if actual.is_null() || !(*actual).to_string().eq_ignore_ascii_case(id) {
+        return Err("编辑器标识与目标不一致");
+    }
+    Ok(path)
+}
 pub(super) fn installed_names(keyword: &str) -> Vec<String> {
     objc2::rc::autoreleasepool(|_| unsafe {
+        if keyword.trim().eq_ignore_ascii_case("IDE") {
+            return EDITORS
+                .iter()
+                .filter(|(name, _)| editor_path(name).is_ok())
+                .map(|(name, _)| name.to_string())
+                .collect();
+        }
         let mut matches = candidates(crate::desktop::navigation::app_label(keyword)).unwrap_or_default();
         matches.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         matches
@@ -317,6 +354,8 @@ unsafe fn candidates(name: &str) -> Result<Vec<(AppRank, PathBuf)>, &'static str
     };
     if key.contains('.') {
         let id = match key.as_str() {
+            "com.microsoft.edgemac" => "com.microsoft.edgemac",
+            "com.jetbrains.intellij" => "com.jetbrains.intellij",
             "com.google.chrome" => "com.google.Chrome",
             "com.apple.safari" => "com.apple.Safari",
             "com.apple.calculator" => "com.apple.calculator",

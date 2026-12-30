@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# [INPUT]: 应用包和系统计算器。
+# [OUTPUT]: 核对显示值与连续运算。
+# [POS]: 通过已打包的 Oriwake 验证原生操作。
+# [PROTOCOL]: Update this header on change, then check AGENTS.md
 """Verify a calculator task and its contextual follow-up through the packaged app."""
 import json
 import os
@@ -8,7 +12,7 @@ import tempfile
 
 
 def main():
-    app = Path(__file__).resolve().parent.parent / "dist/WaLi-Skydive.app/Contents/MacOS/wali-skydive"
+    app = Path(__file__).resolve().parent.parent / "dist/Oriwake.app/Contents/MacOS/oriwake"
     goal = "打开计算器，在计算器里计算 888*199+4 并读取主显示区结果。只用辅助功能和键盘，不要调用截图或看屏，不打开其它应用。"
     followup = "继续用计算器把刚才得到的结果再加1，并读取主显示区的新结果，告诉我数值。不要截图或看屏。"
     with tempfile.TemporaryDirectory(prefix="wali-calculator-check-") as directory:

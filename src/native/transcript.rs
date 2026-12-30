@@ -1,10 +1,10 @@
 // [INPUT]: 消息块与流式回复。
-// [OUTPUT]: 维护会话视图及活动状态。
+// [OUTPUT]: 展示计划、执行步骤和结果，分开统计实际动作。
 // [POS]: 为 App 渲染消息和执行进度。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 // Conversation surface: clean bubbles for the user, plain markdown answers
-// for WaLi, and tool calls folded into one collapsible activity card per run.
+// for Oriwake, and tool calls folded into one collapsible activity card per run.
 use super::*;
 use island::{group, ink, rgb};
 use std::sync::OnceLock;
@@ -53,6 +53,7 @@ unsafe fn accent() -> Obj {
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum State {
+    Info,
     Running,
     Done,
     Failed,
@@ -202,7 +203,7 @@ impl Transcript {
         }
         let view = flip(self.doc, rect(PAD_X, 0., CONTENT_W, 20.));
         let avatar = gradient_avatar(view, 16.);
-        let name = make_label(view, "WaLi", 11., 0.38, text_muted(), true);
+        let name = make_label(view, "Oriwake", 11., 0.38, text_muted(), true);
         let summary = make_label(view, "", 11., 0., text_muted(), true);
         let _: () = msg_send![avatar,setFrame:rect(0.,2.,16.,16.)];
         let _: () = msg_send![name,setFrame:rect(22.,1.5,60.,16.)];
@@ -216,7 +217,7 @@ impl Transcript {
     }
     unsafe fn update_summary(&mut self) {
         let mut value = if self.busy {
-            format!("正在处理 {}", format_elapsed(self.elapsed()))
+            format!("本轮用时 {}", format_elapsed(self.elapsed()))
         } else {
             format!("累计处理 {}", format_elapsed(self.session_secs))
         };
@@ -481,11 +482,13 @@ impl Transcript {
         let Some(Block::Activity(act)) = self.blocks.get_mut(index) else {
             return;
         };
+        let actions = act.steps.iter().filter(|s| s.state != State::Info).count();
         let title = if act.interrupted {
             let done = act.steps.iter().filter(|s| s.state == State::Done).count();
             format!("任务已中断 · 已完成 {done} 步")
         } else if act.running {
             match act.steps.last() {
+                Some(step) if step.state == State::Info => clip(&step.inline, 38),
                 Some(step) => format!("正在执行 · {}", clip(&step.inline, 34)),
                 None => "正在执行…".into(),
             }
@@ -493,16 +496,14 @@ impl Transcript {
             let failed = act.steps.iter().filter(|s| s.state == State::Failed).count();
 
             if failed > 0 {
-                format!("已执行 {} 步 · {} 项失败", act.steps.len(), failed)
+                format!("已执行 {actions} 步 · {failed} 项失败")
+            } else if actions == 0 {
+                "任务记录".to_owned()
             } else {
                 if let Some(started) = act.started {
-                    format!(
-                        "已完成 {} 步 · {:.1} 秒",
-                        act.steps.len(),
-                        started.elapsed().as_secs_f64()
-                    )
+                    format!("已完成 {} 步 · {:.1} 秒", actions, started.elapsed().as_secs_f64())
                 } else {
-                    format!("已完成 {} 步", act.steps.len())
+                    format!("已完成 {actions} 步")
                 }
             }
         };

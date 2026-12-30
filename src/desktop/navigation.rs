@@ -405,6 +405,7 @@ pub(crate) fn baidu_request(s: &str) -> Option<(&'static str, &str)> {
             .trim_end_matches(trim_connector);
         let browser = match app_query(app_label(name))?.as_str() {
             DEFAULT_BROWSER => DEFAULT_BROWSER,
+            "com.microsoft.edgemac" => "Microsoft Edge",
             "com.google.chrome" => "Google Chrome",
             "com.apple.safari" => "Safari",
             _ => return None,
@@ -582,6 +583,7 @@ pub fn app_query(name: &str) -> Option<String> {
         | "chrome"
         | "chrome浏览器"
         | "googlechrome浏览器" => Some("com.google.chrome".into()),
+        "edge" | "edge浏览器" | "微软edge" | "microsoftedge" => Some("com.microsoft.edgemac".into()),
         "safari" | "safari浏览器" | "苹果浏览器" => Some("com.apple.safari".into()),
         _ if browser_alias(&key) => Some(DEFAULT_BROWSER.into()),
         "文本编辑" | "文本编辑器" | "textedit" => Some("com.apple.textedit".into()),
@@ -592,7 +594,8 @@ pub fn app_query(name: &str) -> Option<String> {
         "快速查看" | "quicklook" => Some("com.apple.quicklookui".into()),
         "活动监视器" | "activitymonitor" => Some("com.apple.activitymonitor".into()),
         "终端" | "terminal" => Some("com.apple.terminal".into()),
-        "visualstudio code" | "vscode" | "code" => Some("com.microsoft.vscode".into()),
+        "idea" | "intellij" | "intellijidea" => Some("com.jetbrains.intellij".into()),
+        "visualstudiocode" | "vscode" | "code" => Some("com.microsoft.vscode".into()),
         "webstorm" => Some("com.jetbrains.webstorm".into()),
         "微软excel" | "微软表格" => Some("excel".into()),
         "微软word" => Some("word".into()),
@@ -630,6 +633,8 @@ pub(crate) fn known_bundle(query: &str) -> bool {
     matches!(
         query,
         "com.google.chrome"
+            | "com.microsoft.edgemac"
+            | "com.jetbrains.intellij"
             | "com.apple.safari"
             | "com.apple.calculator"
             | "com.apple.finder"

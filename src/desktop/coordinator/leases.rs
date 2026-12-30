@@ -1,5 +1,5 @@
 // [INPUT]: CommitGate和动作票据。
-// [OUTPUT]: 约束动作预留、提交与终态回执。
+// [OUTPUT]: 约束动作预留、分流期间的派发和终态回执。
 // [POS]: 由 desktop/coordinator.rs 装配。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -102,6 +102,9 @@ impl CommitGate {
         let mut state = self.lock();
         if state.pending.get(&ticket.action).copied() != Some(ticket) {
             return Err("动作已失效".into());
+        }
+        if state.routing && state.identity_matches(ticket) && !state.stopped {
+            return Err("正在确认用户意图，未提交动作".into());
         }
         let was_current = state
             .current

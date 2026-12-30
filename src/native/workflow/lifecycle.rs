@@ -1,5 +1,5 @@
 // [INPUT]: 执行通知和暂停快照。
-// [OUTPUT]: 展示结果并协调接管与恢复。
+// [OUTPUT]: 统一任务终态、队列暂停和恢复检查。
 // [POS]: 由 native/workflow/mod.rs 装配。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -55,6 +55,11 @@ impl App {
 
     pub(in crate::native) unsafe fn complete_agent(&mut self, result: Result<crate::harness::TaskAnswer, String>) {
         use crate::desktop::outcome::TaskOutcome;
+        if self.input_router.busy() {
+            self.input_router.cancel();
+            self.add("补充未执行", "原任务已经结束。请确认新目标后重新提交。");
+        }
+        self.phase = None;
         let taken_over = std::mem::take(&mut self.taken_over);
         // The terminal state is decided exactly once, here. The card, the
         // archive, the status bar and the acceptance report all read this
@@ -65,6 +70,9 @@ impl App {
             Err(reason) if write_protection_reason(reason).is_some() => TaskOutcome::WaitingForUser,
             Err(_) => TaskOutcome::Failed,
         };
+        if !outcome.is_success() && self.session.has_queued() {
+            self.session.queue_held = true;
+        }
         let source = result.as_ref().ok().and_then(|a| a.source.clone());
         let result = result.map(|answer| answer.text);
         self.clear_confirm();
@@ -191,7 +199,7 @@ impl App {
                         if self.mic_on {
                             "已完成 · 可以继续说"
                         } else {
-                            ""
+                            "已完成"
                         },
                     );
                 } else {
@@ -211,7 +219,7 @@ impl App {
                 {
                     self.unmatched_app = Some(name.into());
                     self.add(
-                        "WaLi",
+                        "Oriwake",
                         &format!(
                             "没找到「{name}」。可以直接告诉我应用全名，或说“重新规划”，将这次打开指令交给模型识别。"
                         ),
@@ -295,7 +303,11 @@ impl App {
         // A manual takeover must also prevent queued desktop instructions
         // from immediately claiming the pointer again. A parallel read-only
         // answer can keep speaking while the task yields.
-        self.session.clear_queue();
+        // 暂停快照本身阻止队列出队。保留用户单独设置的队列暂停状态。
+        if work.is_none() && self.session.has_queued() {
+            self.session.queue_held = true;
+        }
+        self.input_router.cancel();
         if agent {
             self.cancel_execution();
         } else {
@@ -318,12 +330,16 @@ impl App {
         }
     }
     pub(in crate::native) unsafe fn resume(&mut self) {
+        if self.input_router.busy() {
+            return set(self.status, "请先在「任务」中处理待分流的输入");
+        }
         let Some((pid, work)) = self.suspended.take() else {
             return;
         };
         let front = active();
         if !self.demo.active && (pid != self.pid || (front != std::process::id() as i32 && front != pid)) {
-            return set(self.status, "当前应用已改变，原任务已停止");
+            self.suspended = Some((pid, work));
+            return set(self.status, "请切回原窗口再继续，任务仍暂停");
         }
         self.cancel_request();
         self.start = Instant::now();

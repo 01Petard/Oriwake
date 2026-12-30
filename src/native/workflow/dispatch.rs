@@ -1,5 +1,5 @@
 // [INPUT]: Tools调用与动作租约。
-// [OUTPUT]: 检查执行条件并提交工具回执。
+// [OUTPUT]: 发布执行阶段，检查操作条件并记录回执。
 // [POS]: 由 native/workflow/mod.rs 装配。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -7,6 +7,14 @@ use super::*;
 
 impl crate::harness::Tools for AgentBridge {
     fn before_model(&mut self, scope: &Cancel) {
+        let _ = self.tx.send(Event::Phase(
+            scope.clone(),
+            if self.pending {
+                "等待模型核对上一步"
+            } else {
+                "等待模型给出下一步"
+            },
+        ));
         self.observe_model_target(scope);
         // Never queue speculative OCR behind a still-running native Vision
         // call. Keep at most one worker and one result per task.
@@ -49,14 +57,27 @@ impl crate::harness::Tools for AgentBridge {
     fn call(&mut self, name: &str, args: &serde_json::Value, cancel: &Cancel) -> Result<String, String> {
         let tool = desktop_tool_category(name);
         let timing = crate::diagnostics::performance::Span::new("desktop_tool");
-        timing.record("begin", serde_json::json!({"task_id":self.id,"tool":tool}));
+        timing.record(
+            "begin",
+            serde_json::json!({"task_id":self.id,"job_id":self.task_id.get(),"revision":cancel.revision(),"tool":tool}),
+        );
         self.cancel = cancel.clone();
+        let _ = self.tx.send(Event::Phase(
+            cancel.clone(),
+            if read_only_observation(name) {
+                "读取当前窗口"
+            } else {
+                "检查操作条件"
+            },
+        ));
         self.last_call_dispatched = false;
         self.last_plan_verified = false;
         self.last_action_receipt = None;
         self.progress.record_call(name, &clip(&args.to_string(), 96));
         let checkpoint = cancel.dispatch_checkpoint();
-        if self.resume_guard && !read_only_observation(name) {
+        // 历史任务的未核验状态不锁住新任务的导航。续作仍须先核验，导航也不解除写入保护。
+        let fresh_navigation = !self.pending && matches!(name, "open_url" | "open_app");
+        if self.resume_guard && !fresh_navigation && name != "list_running_apps" && !read_only_observation(name) {
             let error = "续作暂停点之前的动作尚未核对结果，本步未执行。请先用 ui_inspect、ui_find 或 screen_read 等只读观察确认它是否已生效，再决定下一步；不要重复提交。".to_owned();
             timing.record(
                 "complete",
@@ -156,6 +177,18 @@ impl crate::harness::Tools for AgentBridge {
         }
         // The confirmation was spent on this call; a second one asks again.
         self.progress.set_approval(None);
+        let phase = match name {
+            "open_app" | "switch_window" => "切换应用并核对前台窗口",
+            "browser_search" | "open_url" => "打开网页并等待内容",
+            "web_search" | "read_page" => "读取网页资料",
+            "calculator_compute" => "计算并核对显示结果",
+            "write_desktop_file" | "create_excel_chart" => "生成并核对文件",
+            "ui_type" | "type_text" => "输入并读回文字",
+            "ui_click" | "key_press" => "操作当前控件",
+            _ if prepared.write_slot => "执行桌面操作",
+            _ => "读取现场信息",
+        };
+        let _ = self.tx.send(Event::Phase(cancel.clone(), phase));
         let needs_slot = prepared.write_slot;
         let observes_window = prepared.launch || prepared.action;
         let prior_snapshot = self.view.as_ref().and_then(|view| view.snapshot());
@@ -269,6 +302,16 @@ impl crate::harness::Tools for AgentBridge {
             };
             let _ = guard.finish_preserving_terminal(outcome, observation);
         }
+        let _ = self.tx.send(Event::Phase(
+            cancel.clone(),
+            if self.needs_verification() {
+                "操作已发出 · 待核验"
+            } else if result.is_err() {
+                "操作未完成 · 检查原因"
+            } else {
+                "已收到工具结果"
+            },
+        ));
         let first_line_blocked = result.as_ref().err().is_some_and(|error| {
             error
                 .lines()

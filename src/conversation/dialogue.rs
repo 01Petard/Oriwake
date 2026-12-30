@@ -234,10 +234,10 @@ mod tests {
     #[test]
     fn echo_or_correction() {
         let mut p = Playback::default();
-        p.feed("打开 WaLi。暂停", true);
+        p.feed("打开 Oriwake。暂停", true);
         p.next();
         p.next();
-        assert!(p.echo("打开wali"));
+        assert!(p.echo("打开oriwake"));
         assert!(!p.echo("暂停"));
         assert!(!p.echo("改成另一个"));
     }

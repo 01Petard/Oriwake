@@ -145,10 +145,44 @@ pub fn run() {
             }
             let app: Obj = msg_send![class!(NSApplication), sharedApplication];
             let _: Bool = msg_send![app,setActivationPolicy:0isize];
+            if arg(1) == Some("--settings-preview") && cli.iter().any(|s| s == "--dark") {
+                let dark: Obj = msg_send![class!(NSAppearance), appearanceNamed:&*ns("NSAppearanceNameDarkAqua")];
+                let _: () = msg_send![app,setAppearance:dark];
+            }
             menus(app);
             video::register();
             let mut a = ui::build();
             events::idle_pump();
+            if matches!(
+                arg(1),
+                Some("--check-bili-live" | "--check-home-live" | "--check-wallpaper-live")
+            ) {
+                let home = arg(1) == Some("--check-home-live");
+                a.headless = true;
+                a.settings.speak_enabled = false;
+                let (request, expected) = if arg(1) == Some("--check-wallpaper-live") {
+                    ("打开一个壁纸网站，下载一张花花草草的壁纸到本地", "已保存 3840")
+                } else if home {
+                    ("打开终端，输入指令看一下家目录下有哪些文件", "已在终端列出家目录")
+                } else {
+                    ("用内置播放器打开哔哩哔哩，随便播放一个视频", "已核实同一视频正在播放")
+                };
+                a.submit(request.into());
+                assert!(a.guided.is_some());
+                let start = Instant::now();
+                while a.job.is_some() && start.elapsed().as_secs() < 65 {
+                    let run: Obj = msg_send![class!(NSRunLoop), currentRunLoop];
+                    let until: Obj = msg_send![class!(NSDate),dateWithTimeIntervalSinceNow:0.025f64];
+                    let _: () = msg_send![run,runUntilDate:until];
+                    a.tick();
+                }
+                println!("实机验收 {:?} {}", a.last_reply, text(a.status));
+                assert!(a.job.is_none() && a.last_reply.as_deref().is_some_and(|s| s.starts_with(expected)));
+                return;
+            }
+            if arg(1) == Some("--check-guided") {
+                return a.check_guided();
+            }
             if arg(1) == Some("--check-duplex") {
                 return a.check_duplex();
             }
@@ -220,6 +254,7 @@ pub fn run() {
                 | "--check-open-chrome"
                 | "--check-open-codex"
                 | "--check-open-browser"
+                | "--check-open-baidu"
                 | "--check-doubao-desktop"),
             ) = arg(1)
             {
@@ -339,7 +374,15 @@ pub fn run() {
                 a.submit("然后定位 预览".into());
                 assert!(a.job.is_some() && a.session.queued() == 1);
                 a.submit("停止".into());
-                assert!(a.job.is_none() && a.session.queued() == 0);
+                assert!(a.job.is_none() && a.session.queued() == 1 && a.session.queue_held);
+                a.advance_queue();
+                assert!(a.job.is_none());
+                a.handle(830);
+                assert!(!a.session.has_queued());
+                let menu: Retained<AnyObject> = msg_send![class!(NSMenu), new];
+                a.populate_menu(Retained::as_ptr(&menu) as Obj);
+                let count: isize = msg_send![&*menu, numberOfItems];
+                assert!(count >= 7);
                 println!("noise ignored and follow-ups queued in order");
                 a.demo.active = true;
                 set(a.demo.result, "");
@@ -379,6 +422,7 @@ pub fn run() {
                 println!("native UI initialized");
                 return;
             }
+            a.install_tray();
             let w = a.w;
             let delegate: Obj = msg_send![a.entry, target];
             let _: () = msg_send![app,setDelegate:delegate];
@@ -448,6 +492,10 @@ pub fn run() {
                     });
                     return NIL;
                 }
+                if code == 49 && flags & 0x60000 == 0x60000 {
+                    dispatch(|a| a.show_window(island::Surface::Chat));
+                    return NIL;
+                }
                 if flags & 0x100000 != 0 {
                     match code {
                         47 => dispatch(|a| a.handle(17)),
@@ -462,14 +510,18 @@ pub fn run() {
                     }
                     return NIL;
                 }
-                // Key events delivered to WaLi's own window belong to its
+                // Key events delivered to Oriwake's own window belong to its
                 // input box and controls. Typing or sending a follow-up here
                 // must never be mistaken for taking over another app.
                 e
             });
             let _: Obj = msg_send![class!(NSEvent),addLocalMonitorForEventsMatchingMask:1024usize,handler:&*local];
-            let _: () = msg_send![w,makeKeyAndOrderFront:NIL];
-            let _: () = msg_send![app,activateIgnoringOtherApps:Bool::YES];
+            let seen: Bool = msg_send![defaults(),boolForKey:&*ns("oriwakeWelcomed")];
+            if !seen.as_bool() {
+                let _: () = msg_send![defaults(),setBool:Bool::YES,forKey:&*ns("oriwakeWelcomed")];
+                let _: () = msg_send![w,makeKeyAndOrderFront:NIL];
+                let _: () = msg_send![app,activateIgnoringOtherApps:Bool::YES];
+            }
             let _: () = msg_send![app, run];
         })
     }

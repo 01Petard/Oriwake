@@ -5,6 +5,31 @@
 
 use super::*;
 #[test]
+fn direct_launch_preserves_browser_and_leaves_compound_goals_intact() {
+    for (goal, browser) in [
+        ("打开百度", "默认浏览器"),
+        ("打开浏览器打开百度", "默认浏览器"),
+        ("打开 Edge 打开百度", "Microsoft Edge"),
+    ] {
+        let plan = Plan::direct_launch(goal).unwrap();
+        assert_eq!(plan.last().op, Op::Baidu);
+        assert_eq!(plan.last().label, browser);
+    }
+    assert_eq!(Plan::direct_launch("打开 IDEA").unwrap().single_open(), Some("IDEA"));
+    assert_eq!(
+        Plan::direct_launch("打开 https://example.com/").unwrap().last().op,
+        Op::Web
+    );
+    for goal in [
+        "打开百度搜索天气",
+        "打开浏览器，打开哔哩哔哩，随便播放一个视频",
+        "打开 https://example.com/，然后下载图片",
+        "打开终端，输入 ls",
+    ] {
+        assert!(Plan::direct_launch(goal).is_none(), "{goal}");
+    }
+}
+#[test]
 fn correction_retires_old_scopes_without_cancelling_task() {
     let task = Cancel::default();
     let old = task.scoped();
@@ -526,3 +551,51 @@ fn wait_until_visible() {
 }
 
 mod wait;
+
+#[test]
+fn held_workers_cannot_dispatch_or_finish_after_correction_or_cancel() {
+    for i in 0..20 {
+        for stop in [false, true] {
+            let task = Cancel::default();
+            let old = task.scoped();
+            old.begin_tool_plan().unwrap();
+            let lease = old.begin_action().unwrap();
+            task.set_routing(true);
+            assert!(old.check_write().is_err());
+            assert!(old.mark_dispatched(lease).is_err());
+            assert!(!old.try_finish());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                old.wait_for_route();
+                assert!(old.check_write().is_err());
+                assert!(old.mark_dispatched(lease).is_err());
+                assert!(!old.try_finish());
+            });
+            if stop {
+                task.stop();
+                assert!(!task.publish_revision(&tx, "迟到".into()));
+                assert!(rx.try_recv().is_err());
+            } else {
+                assert!(task.publish_revision(&tx, format!("修订{i}")));
+                assert!(task.publish_revision(&tx, "第二次改口".into()));
+                assert_eq!(task.revision(), 3);
+                assert_eq!(
+                    rx.try_iter().collect::<Vec<_>>(),
+                    [format!("修订{i}"), "第二次改口".into()]
+                );
+                task.set_routing(false);
+            }
+            worker.join().unwrap();
+            assert!(!task.was_dispatched());
+        }
+    }
+}
+
+#[test]
+fn closed_inbox_cannot_bump_revision() {
+    let task = Cancel::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    drop(rx);
+    assert!(!task.publish_revision(&tx, "不会送达".into()));
+    assert_eq!(task.revision(), 1);
+}

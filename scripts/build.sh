@@ -1,12 +1,12 @@
 #!/bin/bash
 # [INPUT]: Cargo 发布产物、应用资源与签名身份。
-# [OUTPUT]: 生成并验证 dist/WaLi-Skydive.app。
+# [OUTPUT]: 生成并验证 dist/Oriwake.app。
 # [POS]: 本地与发布工作流共用的打包入口。
 # [PROTOCOL]: Update this header on change, then check AGENTS.md
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build --release --locked "$@"
-destination="dist/WaLi-Skydive.app"
+destination="dist/Oriwake.app"
 # TCC (辅助功能/录屏/文件访问) keys on the code-signing requirement. An ad-hoc
 # signature changes its cdhash on every rebuild, so macOS treats each build as a
 # brand-new app and forgets the grants. Use a stable local certificate instead.
@@ -41,21 +41,21 @@ fi
 # 在独立目录签名并验证，成功后再替换旧应用。
 mkdir -p dist
 stage="$(mktemp -d dist/.build.XXXXXXXX)"
-app="$stage/WaLi-Skydive.app"
+app="$stage/Oriwake.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp resources/Info.plist "$app/Contents/"
 cp resources/logo/AppIcon.icns "$app/Contents/Resources/"
-cp target/release/wali-skydive "$app/Contents/MacOS/"
+cp target/release/oriwake "$app/Contents/MacOS/"
 # Record the compiler output before codesign changes the Mach-O signature.
 # This allows a rebuild to be checked against the installed app bundle.
-shasum -a 256 target/release/wali-skydive > "$app/Contents/Resources/build-source.sha256"
-codesign --force --sign "$identity" "${sign_args[@]}" "$app/Contents/MacOS/wali-skydive"
+shasum -a 256 target/release/oriwake > "$app/Contents/Resources/build-source.sha256"
+codesign --force --sign "$identity" "${sign_args[@]}" "$app/Contents/MacOS/oriwake"
 codesign --force --sign "$identity" "${sign_args[@]}" "$app"
 codesign --verify --strict --deep "$app"
 
 # 限定随包文件。额外资源需要显式列入发布清单。
 unexpected="$(cd "$app/Contents" && find . ! -type d \
-    ! -path './Info.plist' ! -path './MacOS/wali-skydive' \
+    ! -path './Info.plist' ! -path './MacOS/oriwake' \
     ! -path './Resources/AppIcon.icns' ! -path './Resources/build-source.sha256' \
     ! -path './_CodeSignature/CodeResources' -print)"
 if [[ -n "$unexpected" ]]; then

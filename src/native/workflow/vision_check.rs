@@ -1,5 +1,5 @@
 // [INPUT]: 多窗口视觉样例。
-// [OUTPUT]: 验证目标移动和遮挡后的点击。
+// [OUTPUT]: 验证视觉点击，回收本轮启动的测试进程。
 // [POS]: 由 native/workflow/mod.rs 装配。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -14,6 +14,16 @@ use super::*;
 
 pub(super) const VISION_CONTROL: &str = "/tmp/wali-vision-fixture.control";
 pub(super) const VISION_STATE: &str = "/tmp/wali-vision-fixture.state";
+
+// 只回收自己启动的进程。状态文件中的进程号不能用作终止目标。
+pub(super) fn finish_vision_fixture(mut child: std::process::Child) {
+    if child.try_wait().is_ok_and(|status| status.is_none()) {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    let _ = std::fs::remove_file(VISION_CONTROL);
+    let _ = std::fs::remove_file(VISION_STATE);
+}
 
 pub(super) fn vision_state() -> Option<std::collections::BTreeMap<String, String>> {
     let text = std::fs::read_to_string(VISION_STATE).ok()?;
@@ -175,11 +185,6 @@ pub(in crate::native) unsafe fn check_vision_targets(fixture_app: &str, mode: &s
         eprintln!("找不到视觉夹具：{}", binary.display());
         std::process::exit(1);
     }
-    if let Some(state) = vision_state()
-        && let Some(pid) = state.get("pid").and_then(|v| v.parse::<i32>().ok())
-    {
-        let _ = std::process::Command::new("/bin/kill").arg(pid.to_string()).status();
-    }
     let _ = std::fs::remove_file(VISION_CONTROL);
     let _ = std::fs::remove_file(VISION_STATE);
     let child = std::process::Command::new(&binary)
@@ -189,16 +194,11 @@ pub(in crate::native) unsafe fn check_vision_targets(fixture_app: &str, mode: &s
         .spawn()
         .map_err(|e| format!("无法启动视觉夹具：{e}"))
         .unwrap();
-    let finish = |pid: i32, mut seq: u64| {
-        let _ = vision_command(&mut seq, "quit");
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        let _ = std::process::Command::new("/bin/kill").arg(pid.to_string()).status();
-        let _ = std::fs::remove_file(VISION_CONTROL);
-        let _ = std::fs::remove_file(VISION_STATE);
-    };
     let result: Result<(), String> = (|| {
         let state = vision_wait("视觉夹具就绪", 15000, |s| {
-            s.get("ready").map(String::as_str) == Some("1") && s.get("mode").map(String::as_str) == Some(mode)
+            s.get("pid").and_then(|p| p.parse::<u32>().ok()) == Some(child.id())
+                && s.get("ready").map(String::as_str) == Some("1")
+                && s.get("mode").map(String::as_str) == Some(mode)
         })?;
         let pid: i32 = state
             .get("pid")
@@ -426,10 +426,7 @@ pub(in crate::native) unsafe fn check_vision_targets(fixture_app: &str, mode: &s
         let _ = third;
         Ok(())
     })();
-    let state_pid = vision_state()
-        .and_then(|s| s.get("pid").and_then(|v| v.parse::<i32>().ok()))
-        .unwrap_or(child.id() as i32);
-    finish(state_pid, 0);
+    finish_vision_fixture(child);
     if let Err(error) = result {
         eprintln!("{error}");
         std::process::exit(1);

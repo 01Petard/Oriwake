@@ -1,5 +1,5 @@
 // [INPUT]: Resource和应用候选。
-// [OUTPUT]: 切换前台应用并打开指定资源。
+// [OUTPUT]: 切换前台应用，按指定编辑器或系统默认应用打开资源。
 // [POS]: 由 native/navigation.rs 装配。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -80,6 +80,7 @@ impl App {
                 }
             } else {
                 let id = match name {
+                    "Microsoft Edge" => "com.microsoft.edgemac",
                     "Google Chrome" => "com.google.Chrome",
                     "Safari" => "com.apple.Safari",
                     _ => return Err("未识别指定的浏览器"),
@@ -102,8 +103,8 @@ impl App {
             Resource::Running(name) => {
                 return self.switch_running(&name, true, cancel, lease, reply);
             }
-            Resource::Web(address) => (
-                default_browser()?,
+            Resource::Web(address, browser) => (
+                installed(browser)?,
                 msg_send![class!(NSURL),URLWithString:&*ns(&address)],
             ),
             Resource::Presentation(file) => (
@@ -117,6 +118,10 @@ impl App {
             Resource::Document(file) => (
                 installed("文本编辑")?,
                 msg_send![class!(NSURL),fileURLWithPath:&*ns(file.to_str().ok_or("无法读取文件名")?),isDirectory:Bool::NO],
+            ),
+            Resource::Editor(file, editor) => (
+                editor_path(&editor)?,
+                msg_send![class!(NSURL),fileURLWithPath:&*ns(file.to_str().ok_or("无法读取路径")?),isDirectory:Bool::new(file.is_dir())],
             ),
             Resource::File(file) => {
                 if !file.is_file() {

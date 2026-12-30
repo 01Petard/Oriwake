@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+<defs>
+<linearGradient id="tile" x2=".4" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#e4e9ff"/></linearGradient>
+<linearGradient id="hull" x2=".95" y2=".2"><stop stop-color="#26328e"/><stop offset="1" stop-color="#515bff"/></linearGradient>
+<linearGradient id="sail" x2=".9" y2=".5"><stop stop-color="#9dcaff"/><stop offset="1" stop-color="#5d75ff"/></linearGradient>
+</defs>
+<rect x="4" y="4" width="120" height="120" rx="30" fill="url(#tile)" stroke="#d6dcf2"/>
+<circle cx="91" cy="39" r="12" fill="#ff7856"/>
+<path d="M30 70 74 21 60 75Z" fill="url(#sail)"/>
+<path d="M74 21 81 65 60 75Z" fill="#3236aa"/>
+<path d="m17 63 45 11 17 23-36-4Z" fill="#738cff"/>
+<path d="m43 93 19-19 50-18-33 41Z" fill="url(#hull)"/>
+<path d="M62 74 112 56 79 97Z" fill="#4752ef"/>
+</svg>

@@ -1,4 +1,4 @@
-// [INPUT]: 指引命令和屏幕目标。
+// [INPUT]: 指引命令、屏幕目标和 vision_check 的夹具回收入口。
 // [OUTPUT]: 切换指引模式并验证标注行为。
 // [POS]: 由 native/workflow/mod.rs 装配。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -56,7 +56,7 @@ impl App {
                         "{trimmed}\n用户刚才指引的目标：{target}。请重新观察当前窗口后决定工具，旧标注不代表当前定位。"
                     );
                     if self.job.is_some() {
-                        self.route_during_task(request);
+                        self.route_during_task(request, crate::diagnostics::performance::Span::new("guidance"));
                     } else {
                         self.route_new_request(&request);
                     }
@@ -200,11 +200,6 @@ pub(in crate::native) unsafe fn check_guidance(a: &mut App, fixture_app: &str) {
         eprintln!("找不到视觉夹具：{}", binary.display());
         std::process::exit(1);
     }
-    if let Some(state) = vision_state()
-        && let Some(pid) = state.get("pid").and_then(|v| v.parse::<i32>().ok())
-    {
-        let _ = std::process::Command::new("/bin/kill").arg(pid.to_string()).status();
-    }
     let _ = std::fs::remove_file(VISION_CONTROL);
     let _ = std::fs::remove_file(VISION_STATE);
     let child = std::process::Command::new(&binary)
@@ -214,20 +209,14 @@ pub(in crate::native) unsafe fn check_guidance(a: &mut App, fixture_app: &str) {
         .spawn()
         .map_err(|e| format!("无法启动视觉夹具：{e}"))
         .unwrap();
-    let finish = |pid: i32| {
-        let mut seq = 0u64;
-        let _ = vision_command(&mut seq, "quit");
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        let _ = std::process::Command::new("/bin/kill").arg(pid.to_string()).status();
-        let _ = std::fs::remove_file(VISION_CONTROL);
-        let _ = std::fs::remove_file(VISION_STATE);
-    };
     let result: Result<(), String> = (|| {
         vision_wait("视觉夹具就绪", 15000, |s| {
-            s.get("ready").map(String::as_str) == Some("1") && s.get("mode").map(String::as_str) == Some("canvas")
+            s.get("pid").and_then(|p| p.parse::<u32>().ok()) == Some(child.id())
+                && s.get("ready").map(String::as_str) == Some("1")
+                && s.get("mode").map(String::as_str) == Some("canvas")
         })?;
         std::thread::sleep(std::time::Duration::from_millis(350));
-        // Keep WaLi's own window out of the screenshot; only the overlay is
+        // Keep Oriwake's own window out of the screenshot; only the overlay is
         // shown for annotation checks.
         let _: () = msg_send![a.w, orderOut: NIL];
         a.settings.speak_enabled = false;
@@ -531,11 +520,7 @@ pub(in crate::native) unsafe fn check_guidance(a: &mut App, fixture_app: &str) {
         }
         println!("交互控制: 朗读中输入新内容 → 立即打断并处理新输入（普通回复与本地数据流指令）");
 
-        // 8c. While the chat waits for the wake word (right after a desktop
-        //     task completes), local ASR commonly writes 瓦力 as a homophone.
-        //     Those spellings must still be heard as the wake word and stop
-        //     the current reading.
-        for wake in ["瓦丽", "wa利", "黑瓦力", "瓦砾"] {
+        for wake in ["奥里", "小奥", "嘿，奥里", "Oriwake"] {
             a.feed_reply("正在朗读的旧回复内容。", true);
             a.resume_voice = Some(Instant::now());
             a.mic_on = true;
@@ -562,7 +547,7 @@ pub(in crate::native) unsafe fn check_guidance(a: &mut App, fixture_app: &str) {
                 ));
             }
         }
-        println!("交互控制: 等待「瓦力」时识别为 瓦丽/wa利/黑瓦力/瓦砾 → 同音称谓同样立即打断朗读");
+        println!("交互控制: 语音称呼可打断朗读");
 
         // 9. Restart resets targeting and mode; no extra click occurs.
         a.route_input("指给我看 画布目标".into(), false);
@@ -607,10 +592,7 @@ pub(in crate::native) unsafe fn check_guidance(a: &mut App, fixture_app: &str) {
         );
         Ok(())
     })();
-    let state_pid = vision_state()
-        .and_then(|s| s.get("pid").and_then(|v| v.parse::<i32>().ok()))
-        .unwrap_or(child.id() as i32);
-    finish(state_pid);
+    finish_vision_fixture(child);
     guidance::set_action_pause(Speed::Normal.action_pause_ms());
     if let Err(error) = result {
         eprintln!("{error}");

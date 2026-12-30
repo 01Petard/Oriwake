@@ -1,14 +1,15 @@
 [package]
-name = "wali-skydive"
-version = "0.8.0"
+name = "oriwake"
+version = "1.0.0"
 edition = "2024"
 publish = false
 
 [package.metadata.bundle]
-name = "WaLi-Skydive"
+name = "Oriwake"
 identifier = "cn.xiaofuge.ai"
 
 [dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 serde = {version="1", features=["derive"]}
 serde_json = "1"
 reqwest = { version="0.12", default-features=false, features=["json","rustls-tls"] }

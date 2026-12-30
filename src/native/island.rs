@@ -1,5 +1,5 @@
 // [INPUT]: NSPanel、配色和窗口尺寸。
-// [OUTPUT]: 构造悬浮岛及共用原生控件。
+// [OUTPUT]: 按显示器和面板类型保存位置，限制恢复范围。
 // [POS]: 为 ui 和 settings 提供面板与共用控件。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -10,14 +10,14 @@ pub const CHAT: f64 = 462.;
 pub const CONFIG: f64 = 556.;
 // Settings adds a 140pt sidebar on the left of the original form column.
 pub const CONFIG_W: f64 = 676.;
-pub const MINI: f64 = 40.;
-pub const MW: f64 = 300.;
+pub const MINI: f64 = 48.;
+pub const MW: f64 = 418.;
 // Distance between the top of the visible screen and the docked island.
 pub const DOCK_GAP: f64 = 6.;
 // Compact bar geometry shared by the builder (ui.rs) and the meter tick.
-pub const BAR_X: f64 = 14.;
-pub const BAR_W: f64 = 2.4;
-pub const BAR_GAP: f64 = 3.4;
+pub const BAR_X: f64 = MW - 37.;
+pub const BAR_W: f64 = 2.;
+pub const BAR_GAP: f64 = 2.;
 pub const BAR_HEIGHTS: [f64; 5] = [5., 10., 16., 9., 6.];
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Surface {
@@ -89,21 +89,20 @@ pub unsafe fn window() -> Obj {
     );
     let cls = cls.register();
     let a: Allocated<AnyObject> = msg_send![cls, alloc];
-    let s = visible();
+    let screen = pointer_screen();
+    let s: NSRect = msg_send![screen, visibleFrame];
     let (w, h) = Surface::Mini.size();
-    let origin = saved_origin()
+    let origin = saved_origin(screen, Surface::Mini)
         .map(|p| clamp_origin(p, (w, h), s, 0.))
         .unwrap_or_else(|| dock_point(s, (w, h)));
     let frame = rect(origin.x, origin.y, w, h);
     let w: Retained<AnyObject> = msg_send![a,initWithContentRect:frame,styleMask:0usize,backing:2usize,defer:Bool::NO];
     let w = Retained::into_raw(w);
-    let _: () = msg_send![w,setTitle:&*ns("WaLi-Skydive")];
+    let _: () = msg_send![w,setTitle:&*ns("Oriwake")];
     let _: () = msg_send![w,setHidesOnDeactivate:Bool::NO];
-    let _: () = msg_send![w,setFloatingPanel:Bool::YES];
     let _: () = msg_send![w,setHasShadow:Bool::YES];
     let _: () = msg_send![w,setMovableByWindowBackground:Bool::YES];
-    let _: () = msg_send![w,setLevel:4isize];
-    let _: () = msg_send![w,setCollectionBehavior:257usize];
+    task_menu::apply_level(w, task_menu::pinned());
     let _: () = msg_send![w,setOpaque:Bool::NO];
     let clear: Obj = msg_send![class!(NSColor), clearColor];
     let _: () = msg_send![w,setBackgroundColor:clear];
@@ -138,20 +137,95 @@ pub fn clamp_origin(p: NSPoint, size: (f64, f64), available: NSRect, margin: f64
     let max_y = (available.origin.y + available.size.height - h - margin).max(min_y);
     NSPoint::new(p.x.clamp(min_x, max_x), p.y.clamp(min_y, max_y))
 }
-unsafe fn saved_origin() -> Option<NSPoint> {
+unsafe fn pointer_screen() -> Obj {
+    let p = pointer();
+    let screens: Obj = msg_send![class!(NSScreen), screens];
+    let count: usize = msg_send![screens, count];
+    for i in 0..count {
+        let screen: Obj = msg_send![screens, objectAtIndex:i];
+        let frame: NSRect = msg_send![screen, frame];
+        if (frame.origin.x..frame.origin.x + frame.size.width).contains(&p.x)
+            && (frame.origin.y..frame.origin.y + frame.size.height).contains(&p.y)
+        {
+            return screen;
+        }
+    }
+    msg_send![class!(NSScreen), mainScreen]
+}
+unsafe fn position_key(screen: Obj, mode: Surface) -> String {
+    let desc: Obj = msg_send![screen, deviceDescription];
+    let number: Obj = msg_send![desc,objectForKey:&*ns("NSScreenNumber")];
+    let id: u32 = msg_send![number, unsignedIntValue];
+    let prefix = if cli_args().iter().any(|a| a == "--check-task-presentation") {
+        format!("oriwakeTest{}.", std::process::id())
+    } else {
+        "oriwake".into()
+    };
+    let kind = match mode {
+        Surface::Mini => "Mini",
+        Surface::Chat => "Chat",
+        Surface::Config => "Config",
+    };
+    format!("{prefix}{kind}.{id}")
+}
+unsafe fn saved_origin(screen: Obj, mode: Surface) -> Option<NSPoint> {
     let d = defaults();
-    let stored: Obj = msg_send![d, objectForKey: &*ns("islandX")];
-    if stored.is_null() {
+    let key = position_key(screen, mode);
+    let stored: Obj = msg_send![d, arrayForKey:&*ns(&key)];
+    let frame: NSRect = msg_send![screen, visibleFrame];
+    if !stored.is_null() {
+        let count: usize = msg_send![stored, count];
+        if count != 2 {
+            return None;
+        }
+        let x: Obj = msg_send![stored,objectAtIndex:0usize];
+        let y: Obj = msg_send![stored,objectAtIndex:1usize];
+        let dx: f64 = msg_send![x, doubleValue];
+        let dy: f64 = msg_send![y, doubleValue];
+        return Some(NSPoint::new(frame.origin.x + dx, frame.origin.y + dy));
+    }
+    if mode != Surface::Mini {
         return None;
     }
-    let x: f64 = msg_send![d, doubleForKey: &*ns("islandX")];
-    let y: f64 = msg_send![d, doubleForKey: &*ns("islandY")];
-    Some(NSPoint::new(x, y))
+    let old: Obj = msg_send![d,objectForKey:&*ns("islandX")];
+    if old.is_null() {
+        return None;
+    }
+    let x: f64 = msg_send![d,doubleForKey:&*ns("islandX")];
+    let y: f64 = msg_send![d,doubleForKey:&*ns("islandY")];
+    ((frame.origin.x..frame.origin.x + frame.size.width).contains(&x)
+        && (frame.origin.y..frame.origin.y + frame.size.height).contains(&y))
+    .then_some(NSPoint::new(x, y))
 }
-unsafe fn remember_origin(p: NSPoint) {
-    let d = defaults();
-    let _: () = msg_send![d, setDouble: p.x, forKey: &*ns("islandX")];
-    let _: () = msg_send![d, setDouble: p.y, forKey: &*ns("islandY")];
+unsafe fn remember_origin(win: Obj, mode: Surface, p: NSPoint) {
+    let screen: Obj = msg_send![win, screen];
+    if screen.is_null() {
+        return;
+    }
+    let frame: NSRect = msg_send![screen, visibleFrame];
+    let local = NSPoint::new(p.x - frame.origin.x, p.y - frame.origin.y);
+    let value: Obj = msg_send![class!(NSMutableArray), array];
+    for offset in [local.x, local.y] {
+        let n: Obj = msg_send![class!(NSNumber),numberWithDouble:offset];
+        let _: () = msg_send![value,addObject:n];
+    }
+    let _: () = msg_send![defaults(),setObject:value,forKey:&*ns(&position_key(screen,mode))];
+}
+pub(super) unsafe fn restore_hidden_window(win: Obj, mode: Surface) {
+    let shown: Bool = msg_send![win, isVisible];
+    if shown.as_bool() {
+        return;
+    }
+    let screen = pointer_screen();
+    let area: NSRect = msg_send![screen, visibleFrame];
+    let size = Surface::Mini.size();
+    let p = saved_origin(screen, Surface::Mini).unwrap_or_else(|| dock_point(area, size));
+    let p = clamp_origin(p, size, area, 0.);
+    let mut frame = target(rect(p.x, p.y, size.0, size.1), area, mode);
+    if let Some(p) = saved_origin(screen, mode) {
+        frame.origin = clamp_origin(p, mode.size(), area, 0.);
+    }
+    let _: () = msg_send![win, setFrame:frame,display:Bool::YES];
 }
 pub fn target(from: NSRect, available: NSRect, state: Surface) -> NSRect {
     let (w, h) = state.size();
@@ -225,7 +299,8 @@ unsafe extern "C-unwind" fn grip_drag(view: &AnyObject, _: Sel, _: Obj) {
     }
     let now = pointer();
     let p = NSPoint::new(origin.x + now.x - start.x, origin.y + now.y - start.y);
-    let p = clamp_origin(p, Surface::Mini.size(), screen_rect(win), 0.);
+    let area: NSRect = msg_send![pointer_screen(), visibleFrame];
+    let p = clamp_origin(p, Surface::Mini.size(), area, 0.);
     let _: () = msg_send![win, setFrameOrigin: p];
 }
 unsafe extern "C-unwind" fn grip_up(_: &AnyObject, _: Sel, _: Obj) {
@@ -243,15 +318,8 @@ pub unsafe fn group(parent: Obj, f: NSRect) -> Obj {
 pub unsafe fn rgb(r: u8, g: u8, b: u8) -> Obj {
     msg_send![class!(NSColor),colorWithSRGBRed:r as f64/255.,green:g as f64/255.,blue:b as f64/255.,alpha:1f64]
 }
-pub unsafe fn alpha(r: u8, g: u8, b: u8, a: f64) -> Obj {
-    msg_send![class!(NSColor),colorWithSRGBRed:r as f64/255.,green:g as f64/255.,blue:b as f64/255.,alpha:a]
-}
-// Stratos navy used by the compact bar (same family as the app icon).
-pub unsafe fn mini_fill() -> Obj {
-    rgb(12, 17, 34)
-}
 pub unsafe fn accent() -> Obj {
-    rgb(47, 99, 231)
+    rgb(68, 79, 233)
 }
 pub unsafe fn ink() -> Obj {
     msg_send![class!(NSColor), labelColor]
@@ -279,70 +347,10 @@ pub unsafe fn card(w: Obj, f: NSRect, color: Obj, r: f64, border: bool) -> Obj {
     let _: () = msg_send![b,setBorderWidth:if border{0.65f64}else{0f64}];
     b
 }
-unsafe fn add_gradient(layer: Obj, f: NSRect, stops: &[(Obj, f64)], start: NSPoint, end: NSPoint) {
-    let g: Retained<AnyObject> = msg_send![class!(CAGradientLayer), new];
-    let _: () = msg_send![&*g, setFrame: f];
-    let cs: Vec<*mut CGColor> = stops
-        .iter()
-        .map(|(c, _)| {
-            let col: &AnyObject = &**c;
-            msg_send![col, CGColor]
-        })
-        .collect();
-    let arr: Obj = msg_send![
-        class!(NSArray),
-        arrayWithObjects: cs.as_ptr() as *const Obj,
-        count: cs.len()
-    ];
-    let _: () = msg_send![&*g, setColors: arr];
-    let ls: Vec<Retained<AnyObject>> = stops
-        .iter()
-        .map(|(_, l)| msg_send![class!(NSNumber), numberWithDouble: *l])
-        .collect();
-    let larr: Obj = msg_send![
-        class!(NSArray),
-        arrayWithObjects: ls.as_ptr() as *const Obj,
-        count: ls.len()
-    ];
-    let _: () = msg_send![&*g, setLocations: larr];
-    let _: () = msg_send![&*g, setStartPoint: start];
-    let _: () = msg_send![&*g, setEndPoint: end];
-    let _: () = msg_send![&*g, setCornerRadius: f.size.height / 2.];
-    let _: () = msg_send![&*g, setMasksToBounds: Bool::YES];
-    let _: () = msg_send![layer, addSublayer: &*g];
-}
-// The compact bar: one capsule that is also the drag handle. Deep navy glass
-// with a cyan rim light, a hairline border and a soft drop shadow.
 unsafe fn mini_plate(parent: Obj, f: NSRect) {
+    card(parent, f, paper(), MINI / 2., true);
     let g: Retained<AnyObject> = msg_send![grip_class(), new];
-    let g = add(parent, Retained::as_ptr(&g) as Obj, f);
-    let _: () = msg_send![g, setWantsLayer: Bool::YES];
-    let layer: Obj = msg_send![g, layer];
-    let _: () = msg_send![layer, setCornerRadius: f.size.height / 2.];
-    let _: () = msg_send![layer, setMasksToBounds: Bool::YES];
-    let _: () = msg_send![layer, setBorderWidth: 0.6f64];
-    let border: *mut CGColor = msg_send![alpha(150, 190, 255, 0.15), CGColor];
-    let _: () = msg_send![layer, setBorderColor: border];
-    let fill: *mut CGColor = msg_send![mini_fill(), CGColor];
-    let _: () = msg_send![layer, setBackgroundColor: fill];
-    add_gradient(
-        layer,
-        f,
-        &[(rgb(30, 42, 75), 0.), (rgb(15, 22, 44), 0.55), (rgb(13, 17, 35), 1.)],
-        NSPoint::new(0.5, 1.),
-        NSPoint::new(0.5, 0.),
-    );
-    add_gradient(
-        layer,
-        f,
-        &[
-            (alpha(64, 214, 246, 0.24), 0.),
-            (alpha(86, 140, 255, 0.07), 0.5),
-            (alpha(86, 140, 255, 0.), 1.),
-        ],
-        NSPoint::new(0., 0.55),
-        NSPoint::new(0.52, 0.45),
-    );
+    add(parent, Retained::as_ptr(&g) as Obj, f);
 }
 pub unsafe fn base(w: Obj, state: Surface) -> Obj {
     let (wid, h) = state.size();
@@ -427,61 +435,20 @@ pub unsafe fn plain(w: Obj, title: &str, hint: &str, f: NSRect, secure: bool) ->
     typeface(v, 14., 0.);
     v
 }
-pub unsafe fn wave(w: Obj, x: f64, y: f64, scale: f64) -> Vec<Obj> {
-    [7., 14., 24., 15., 31., 40., 25., 17., 28., 18., 9.]
-        .into_iter()
-        .enumerate()
-        .map(|(i, h)| {
-            let t = i as f64 / 10.;
-            let col = rgb((60. + 142. * t) as u8, (159. - 73. * t) as u8, 249);
-            card(
-                w,
-                rect(x + i as f64 * 6.2 * scale, y - h * scale / 2., 4. * scale, h * scale),
-                col,
-                2. * scale,
-                false,
-            )
-        })
-        .collect()
-}
-// Cyan → sky → violet, the icon's glow; brighter while the microphone is live.
-pub unsafe fn wave_rgb(t: f64, active: bool) -> Obj {
-    let (a, b, c) = if active {
-        ((128, 231, 255), (120, 178, 255), (178, 150, 255))
-    } else {
-        ((52, 198, 242), (88, 152, 255), (146, 108, 250))
-    };
-    let (from, to, k) = if t < 0.5 {
-        (a, b, t / 0.5)
-    } else {
-        (b, c, (t - 0.5) / 0.5)
-    };
-    let mix = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * k).round() as u8;
-    rgb(mix(from.0, to.0), mix(from.1, to.1), mix(from.2, to.2))
-}
 pub unsafe fn wave_mini(w: Obj, x: f64, cy: f64) -> Vec<Obj> {
-    let n = BAR_HEIGHTS.len();
     BAR_HEIGHTS
         .iter()
         .enumerate()
         .map(|(i, h)| {
-            let t = i as f64 / (n - 1) as f64;
             card(
                 w,
                 rect(x + i as f64 * (BAR_W + BAR_GAP), cy - h / 2., BAR_W, *h),
-                wave_rgb(t, false),
+                ink(),
                 BAR_W / 2.,
                 false,
             )
         })
         .collect()
-}
-pub unsafe fn paint_wave(bars: &[Obj], active: bool) {
-    let n = bars.len().max(2) - 1;
-    for (i, &bar) in bars.iter().enumerate() {
-        let t = i as f64 / n as f64;
-        let _: () = msg_send![bar, setFillColor: wave_rgb(t, active)];
-    }
 }
 #[derive(Clone, Copy)]
 pub struct Transition {
@@ -522,15 +489,20 @@ pub struct Island {
     pub scroll: Obj,
     pub model: Obj,
     pub last_stopping: Option<bool>,
+    pub last_paused: Option<bool>,
     pub effort: Obj,
     pub mini_mic: Obj,
-    pub mini_mic_bg: Obj,
+    pub mini_transcript: Obj,
     pub mini_status: Obj,
     pub mini_stop: Obj,
+    pub tasks: Obj,
+    pub stop: Obj,
+    pub pause: Obj,
+    pub mini_pause: Obj,
     pub bars: Vec<Obj>,
     pub send_bg: Obj,
     pub send: Obj,
-    pub mini_hint: Obj,
+    pub mini_send: Obj,
     pub meter: f64,
     pub activity: Instant,
     pub rest: (f64, f64),

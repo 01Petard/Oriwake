@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# [INPUT]: 应用包、浏览器和已配置模型。
+# [OUTPUT]: 核对网页读取与基于同一来源的追问。
+# [POS]: 通过已打包的 Oriwake 验证原生操作。
+# [PROTOCOL]: Update this header on change, then check AGENTS.md
 """Exercise a real model's browser read and its conversational follow-up."""
 import json
 import os
@@ -10,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 def main():
-    app = Path(__file__).resolve().parent.parent / "dist/WaLi-Skydive.app/Contents/MacOS/wali-skydive"
+    app = Path(__file__).resolve().parent.parent / "dist/Oriwake.app/Contents/MacOS/oriwake"
     seen = []
     page = (
         '<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>WALI BROWSER FIXTURE</title></head>'

@@ -1,5 +1,5 @@
 // [INPUT]: 原生窗口和操作委托。
-// [OUTPUT]: 装配主面板、输入区和App实例。
+// [OUTPUT]: 装配主面板、悬浮条听写预览和 App 实例。
 // [POS]: 由 startup 调用 build 创建 App。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -77,6 +77,7 @@ pub unsafe fn build() -> App {
         sel!(copyAnswer:),
         copy_answer_action as unsafe extern "C-unwind" fn(_, _, _),
     );
+    task_menu::register(&mut b);
     settings::register(&mut b);
     island::register_hover(&mut b);
     let c = b.register();
@@ -92,7 +93,11 @@ pub unsafe fn build() -> App {
     let profile = settings::load();
     let settings = settings::Settings::build(w, d, &profile);
     hide(settings.view, true);
-    let title = label(chat, "WaLi", rect(24., 414., 210., 28.), 17., true);
+    let title = label(chat, "Oriwake", rect(23., 414., 98., 28.), 18., true);
+    let tasks = pill(chat, d, "任务 ▾", 800, rect(188., 415., 96., 28.), false);
+    let pause = icon(chat, d, "暂停或继续", 17, rect(117., 413., 34., 34.), "pause.fill");
+    let stop = icon(chat, d, "取消当前任务", 2, rect(151., 413., 34., 34.), "stop.fill");
+    glyph(stop, "stop.fill", "取消当前任务", 13., rgb(203, 56, 66));
     tint(title, ink());
     icon(chat, d, "电脑权限", 30, rect(330., 413., 36., 36.), "lock.shield");
     icon(chat, d, "新对话", 9, rect(368., 413., 36., 36.), "square.and.pencil");
@@ -100,12 +105,23 @@ pub unsafe fn build() -> App {
     icon(chat, d, "收起", 16, rect(444., 413., 36., 36.), "chevron.down");
     icon(chat, d, "隐藏", 12, rect(482., 413., 36., 36.), "xmark");
     let welcome = group(chat, rect(0., 148., WIDTH, 250.));
-    wave(welcome, 230., 194., 1.15);
-    let t = label(welcome, "今天想做什么？", rect(0., 124., WIDTH, 40.), 26., true);
+    let logo: Obj = msg_send![class!(NSImage),imageNamed:&*ns("NSApplicationIcon")];
+    let image: Obj = msg_send![class!(NSImageView),imageViewWithImage:logo];
+    let _: () = msg_send![image,setImageScaling:3isize];
+    add(welcome, image, rect(231., 171., 74., 74.));
+    for (x, y, r, color) in [
+        (187., 204., 5., rgb(255, 130, 94)),
+        (335., 220., 4., rgb(111, 120, 248)),
+        (355., 187., 7., rgb(92, 202, 174)),
+        (206., 232., 3., rgb(117, 164, 255)),
+    ] {
+        card(welcome, rect(x, y, r * 2., r * 2.), color, r, false);
+    }
+    let t = label(welcome, "今天，想先做点什么？", rect(0., 124., WIDTH, 40.), 26., true);
     center(t);
     let t = label(
         welcome,
-        "可以问我问题，也可以让我打开应用、整理文档",
+        "打开网页、整理文档，或是聊两句。随时改口，接着做。",
         rect(0., 94., WIDTH, 24.),
         14.,
         false,
@@ -158,21 +174,34 @@ pub unsafe fn build() -> App {
     let send_bg = card(chat, rect(469., 24., 34., 34.), accent(), 17., false);
     let send = flat(chat, d, "发送", 1, rect(469., 24., 34., 34.));
     glyph(send, "arrow.up", "发送", 17., rgb(255, 255, 255));
-    let bars = wave_mini(mini, BAR_X, MINI / 2.);
-    let mini_status = label(mini, "", rect(48., 4., 152., 13.), 10., false);
-    typeface(mini_status, 10., 0.12);
-    tint(mini_status, rgb(171, 188, 222));
+    card(mini, rect(9., 9., 30., 30.), wash(), 15., false);
+    let menu = flat(mini, d, "任务和队列", 800, rect(9., 9., 30., 30.));
+    glyph(menu, "list.bullet", "任务和队列", 14., ink());
+    let mini_transcript = label(mini, "", rect(48., 21., 215., 21.), 14., false);
+    tint(mini_transcript, ink());
+    let _: () = msg_send![mini_transcript,setLineBreakMode:3usize];
+    hide(mini_transcript, true);
+    let mini_status = label(mini, "", rect(48., 5., 184., 15.), 11., false);
     let _: () = msg_send![mini_status,setLineBreakMode:4usize];
-    let mini_hint = icon(mini, d, "设置", 3, rect(206., 7., 24., 26.), "slider.horizontal.3");
-    glyph(mini_hint, "slider.horizontal.3", "设置", 12., rgb(198, 210, 236));
-    let mini_stop = icon(mini, d, "停止", 2, rect(206., 7., 24., 26.), "stop.fill");
-    glyph(mini_stop, "stop.fill", "停止", 11., rgb(255, 114, 132));
-    let mini_mic_bg = card(mini, rect(260., 5., 30., 30.), rgb(244, 247, 255), 15., false);
-    let mini_mic = icon(mini, d, "语音", 4, rect(260., 5., 30., 30.), "mic.fill");
-    glyph(mini_mic, "mic.fill", "语音", 11.5, rgb(13, 18, 36));
-    let expand = icon(mini, d, "展开对话", 16, rect(232., 7., 24., 26.), "chevron.up");
-    glyph(expand, "chevron.up", "展开对话", 11., rgb(205, 216, 240));
+    let mini_pause = icon(mini, d, "暂停或继续", 17, rect(237., 9., 30., 30.), "pause.fill");
+    let mini_stop = icon(mini, d, "停止", 2, rect(268., 9., 30., 30.), "stop.fill");
+    glyph(mini_stop, "stop.fill", "停止", 12., rgb(209, 57, 65));
+    let mini_send = group(mini, rect(268., 9., 30., 30.));
+    card(mini_send, rect(0., 0., 30., 30.), rgb(17, 139, 116), 15., false);
+    let arrow = flat(mini_send, d, "发送", 1, rect(0., 0., 30., 30.));
+    glyph(arrow, "arrow.up", "发送", 15., rgb(255, 255, 255));
+    let settings_button = flat(mini, d, "设置", 3, rect(300., 8., 32., 32.));
+    glyph(settings_button, "slider.horizontal.3", "设置", 15., ink());
+    icon(mini, d, "展开对话", 16, rect(334., 8., 32., 32.), "square.and.pencil");
+    card(mini, rect(369., 14., 1., 20.), line(), 0., false);
+    let bars = wave_mini(mini, BAR_X, MINI / 2.);
+    let mini_mic = flat(mini, d, "语音", 4, rect(373., 7., 34., 34.));
+    let _: () = msg_send![mini_mic,setTitle:&*ns("")];
     let island = Island {
+        tasks,
+        pause,
+        stop,
+        mini_pause,
         shell,
         transition: None,
         chat,
@@ -183,12 +212,13 @@ pub unsafe fn build() -> App {
         scroll,
         model,
         last_stopping: None,
+        last_paused: None,
         effort,
         mini_mic,
-        mini_mic_bg,
+        mini_transcript,
         mini_status,
         mini_stop,
-        mini_hint,
+        mini_send,
         send_bg,
         send,
         bars,
@@ -234,7 +264,11 @@ pub unsafe fn build() -> App {
     let session = Session::default();
     let conversation = conversation::Channel::with_session_id(session.session_id());
     let mut app = App {
+        guided: None,
+        player: None,
+        tray: NIL,
         input_router: input_router::Router::default(),
+        voice_timing: None,
         headless: false,
         archive: archive::Archive::build(chat, d),
         demo,
@@ -305,6 +339,7 @@ pub unsafe fn build() -> App {
         run_completion: 0,
         conversation,
         task_activity: String::new(),
+        phase: None,
         attention: crate::conversation::attention::Attention::default(),
         guidance: crate::conversation::guidance::Session::new(crate::conversation::guidance::Controls::default()),
         history_delete_pending: false,
@@ -324,9 +359,11 @@ pub unsafe fn build() -> App {
             f.as_bool()
         }
     };
-    if used && super::cli_args().len() == 1 {
+    let welcomed: Bool = msg_send![defaults(),boolForKey:&*ns("oriwakeWelcomed")];
+    if used && welcomed.as_bool() && super::cli_args().len() == 1 {
         app.switch_surface(Surface::Mini)
     }
+    restore_hidden_window(app.w, app.island.state);
     let frame: NSRect = msg_send![app.w, frame];
     app.island.rest = (frame.origin.x, frame.origin.y);
     app
@@ -334,7 +371,7 @@ pub unsafe fn build() -> App {
 pub unsafe fn menus(app: Obj) {
     let menu: Retained<AnyObject> = msg_send![class!(NSMenu), new];
     for (name, items) in [
-        ("WaLi-Skydive", vec![("退出 WaLi-Skydive", sel!(terminate:), "q")]),
+        ("Oriwake", vec![("退出 Oriwake", sel!(terminate:), "q")]),
         (
             "编辑",
             vec![

@@ -5,7 +5,7 @@
 - [approval.rs](approval.rs)　标识需要用户确认的具体动作
 - [binding.rs](binding.rs)　拒绝偏离任务目标的窗口写入
 - [coordinator/](coordinator/AGENTS.md)　维护CommitGate与观察快照
-- [coordinator.rs](coordinator.rs)　维护CommitGate与观察快照
+- [coordinator.rs](coordinator.rs)　串行化目标修订、分流等待与动作提交
 - [mod.rs](mod.rs)　汇集任务状态和目标判断规则
 - [navigation/](navigation/AGENTS.md)　解析启动目标并排序应用
 - [navigation.rs](navigation.rs)　解析启动目标并排序应用

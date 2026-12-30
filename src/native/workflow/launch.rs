@@ -1,5 +1,5 @@
 // [INPUT]: 用户目标和任务计划。
-// [OUTPUT]: 启动任务线程及屏幕采集。
+// [OUTPUT]: 启动任务线程并在取消时撤销分流与专用任务。
 // [POS]: 由 native/workflow/mod.rs 装配。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -35,10 +35,10 @@ impl App {
         }
     }
     pub(in crate::native) unsafe fn cancel_request(&mut self) {
-        self.input_router.cancel();
         if let Some(job) = self.job.as_ref() {
             job.cancel.stop();
         }
+        self.input_router.cancel();
         self.cancel_conversation();
         self.conversation.session.reset();
         self.cancel_execution();
@@ -66,6 +66,7 @@ impl App {
                     summary: "任务已中断，已提交但未知的动作必须重新核验。".into(),
                 },
             );
+            self.persist_session_context();
         }
         // An interrupted task is still part of the conversation record.
         if let Some(goal) = self.job.as_ref().and_then(|j| j.goal.clone())
@@ -81,6 +82,9 @@ impl App {
         {
             self.doubao_finish_job(task, "桌面任务已中断。若有动作已经提交，请先核对结果。");
         }
+        self.input_router.cancel();
+        self.cancel_guided();
+        self.phase = None;
         self.job = None;
         self.duplex.set_task(false);
         if !self.conversation.session.busy {
@@ -144,6 +148,7 @@ impl App {
     pub(in crate::native) unsafe fn begin_job(&mut self) {
         self.clear_confirm();
         self.task_activity.clear();
+        self.phase = None;
         self.last_action = None;
         self.unmatched_app = None;
         self.last_label = None;
@@ -317,6 +322,9 @@ impl App {
         }
         let resume_pending = resume.as_ref().is_some_and(AgentState::needs_verification);
         let verify_first = resume_pending || self.session.journal().needs_recovery_observation();
+        if verify_first {
+            context.push_str("\n历史动作尚未核验。只执行本轮目标，不重放历史操作。写入前先用 ui_inspect 或 screen_read 核对当前目标。");
+        }
         let Some(job) = self.job.as_mut() else { return };
         if let Some(pid) = resume_pid {
             job.pid = pid;
@@ -337,6 +345,9 @@ impl App {
         );
 
         let startup_pid = job.pid;
+        if let Err(reason) = self.persist_session_context_result() {
+            return self.complete(Err(reason));
+        }
         let screen = screen_frame().size;
         let profile = self.profile.clone();
         let tx = self.tx.clone();
@@ -405,7 +416,7 @@ impl App {
                 let _ = tx.send(Event::AgentLog(id, kind.to_owned(), detail.to_owned()));
             };
             let timing = crate::diagnostics::performance::Span::new("agent_task");
-            timing.record("begin", serde_json::json!({"task_id":id}));
+            timing.record("begin", serde_json::json!({"task_id":id, "job_id":task_id.get()}));
             let result = {
                 let mut recorded_brain = crate::harness::RecordedBrain {
                     inner: &mut brain,

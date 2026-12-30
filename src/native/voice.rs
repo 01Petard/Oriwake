@@ -327,6 +327,11 @@ impl App {
             v.last_frame = Instant::now();
             v.revived = false;
             if rms >= 0.0015 || peak >= 0.012 {
+                if !v.doubao && self.voice_timing.is_none() {
+                    let t = crate::diagnostics::performance::Span::new("local_asr");
+                    t.record("first_audio", serde_json::json!({"mic":self.mic}));
+                    self.voice_timing = Some(t);
+                }
                 v.last_audio = Some(v.last_frame);
                 v.heard = true;
             }
@@ -439,6 +444,14 @@ impl App {
             }
             self.write_preview("");
         }
+        if let Some(t) = &self.voice_timing {
+            let silence = self
+                .voice
+                .as_ref()
+                .and_then(|v| v.last_audio)
+                .map(|at| at.elapsed().as_millis());
+            t.record("transcript_commit", serde_json::json!({"silence_ms":silence}));
+        }
         if let Some(v) = &mut self.voice {
             v.last_audio = None;
             v.hint = "";
@@ -506,6 +519,9 @@ impl App {
     }
 
     pub(super) unsafe fn speech_failure(&mut self, reason: &str) {
+        if let Some(t) = self.voice_timing.take() {
+            t.record("speech_error", serde_json::json!({}));
+        }
         self.attention.reset();
         self.mic += 1;
         self.doubao_reset();
@@ -562,6 +578,8 @@ impl App {
         self.settings.speak_enabled && self.settings.duplex_enabled
     }
     pub(super) unsafe fn resume_mic(&mut self) {
+        self.voice_timing = None;
+        self.input_router.finish_preview();
         self.attention.end_utterance();
         if !self.mic_on {
             return;

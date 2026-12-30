@@ -658,6 +658,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "oriwake"
+version = "1.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "block2",
+ "flate2",
+ "objc2",
+ "objc2-foundation",
+ "reqwest",
+ "rusqlite",
+ "rust_xlsxwriter",
+ "rustls",
+ "security-framework",
+ "serde",
+ "serde_json",
+ "tokio",
+ "webpki-roots",
+ "zip",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1255,26 +1276,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "wali-skydive"
-version = "0.8.0"
-dependencies = [
- "base64 0.22.1",
- "block2",
- "objc2",
- "objc2-foundation",
- "reqwest",
- "rusqlite",
- "rust_xlsxwriter",
- "rustls",
- "security-framework",
- "serde",
- "serde_json",
- "tokio",
- "webpki-roots",
- "zip",
-]
 
 [[package]]
 name = "want"

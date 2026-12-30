@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# [INPUT]: 应用包和已配置模型。
+# [OUTPUT]: 核对同一进程的多轮对话与继续回答。
+# [POS]: 通过已打包的 Oriwake 验证原生操作。
+# [PROTOCOL]: Update this header on change, then check AGENTS.md
 """Exercise model-backed dialogue turns and a bare continuation in one process."""
 import json
 import os
@@ -8,7 +12,7 @@ import tempfile
 
 
 def main():
-    app = Path(__file__).resolve().parent.parent / "dist/WaLi-Skydive.app/Contents/MacOS/wali-skydive"
+    app = Path(__file__).resolve().parent.parent / "dist/Oriwake.app/Contents/MacOS/oriwake"
     tasks = [
         "测试代号 WALI-7 是什么？请只回复已记住。",
         "刚才的测试代号是什么？请只回复代号。",

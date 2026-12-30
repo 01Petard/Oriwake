@@ -1,5 +1,5 @@
 // [INPUT]: CommitGate与任务标识。
-// [OUTPUT]: 提供取消、动作租约和Desktop协议。
+// [OUTPUT]: 为执行器提供意图修订、分流等待与动作租约。
 // [POS]: 连接计划校验、执行器和桌面实现。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -85,6 +85,15 @@ impl Cancel {
     }
     // A task stays alive across corrections. Each planning round and its
     // tools share one snapshot; an older snapshot can never become current.
+    pub fn publish_revision(&self, inbox: &Sender<String>, text: String) -> bool {
+        self.gate().publish_revision(|| inbox.send(text).is_ok())
+    }
+    pub fn set_routing(&self, held: bool) {
+        self.gate().set_routing(held);
+    }
+    pub fn wait_for_route(&self) {
+        self.gate().wait_for_route();
+    }
     pub fn revise(&self) -> bool {
         self.gate().revise()
     }

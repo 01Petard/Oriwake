@@ -1,5 +1,5 @@
 // [INPUT]: 会话、任务及意图版本。
-// [OUTPUT]: 维护CommitGate与观察快照。
+// [OUTPUT]: 串行化目标修订、分流等待与动作提交。
 // [POS]: 由 task::Cancel 共享门控状态。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -294,6 +294,7 @@ struct GateState {
     intent: IntentId,
     generation: u64,
     revision: u64,
+    routing: bool,
     stopped: bool,
     finished: bool,
     unknown: bool,
@@ -322,6 +323,7 @@ impl GateState {
             // Generation zero is reserved for an invalid/unissued ticket.
             generation: 1,
             revision: 1,
+            routing: false,
             stopped: false,
             finished: false,
             unknown: false,
@@ -348,6 +350,7 @@ impl GateState {
 
     fn write_error(&self) -> Option<String> {
         self.lifecycle_error()
+            .or_else(|| self.routing.then(|| "正在确认用户意图，未提交动作".to_owned()))
             .or_else(|| self.unknown.then(|| "上次操作结果待核对，已停止".to_owned()))
     }
 
@@ -400,6 +403,7 @@ impl GateState {
 #[derive(Clone)]
 pub struct CommitGate {
     state: Arc<Mutex<GateState>>,
+    routed: Arc<std::sync::Condvar>,
 }
 
 impl Default for CommitGate {
@@ -411,6 +415,7 @@ impl Default for CommitGate {
 impl CommitGate {
     pub fn identified(session: SessionId, task: TaskId, intent: IntentId) -> Self {
         Self {
+            routed: Arc::default(),
             state: Arc::new(Mutex::new(GateState::identified(session, task, intent))),
         }
     }
@@ -466,6 +471,7 @@ impl CommitGate {
     pub fn stop(&self) {
         let mut state = self.lock();
         state.stopped = true;
+        self.routed.notify_all();
         state.normalize_unresolved_dispatch();
     }
 
@@ -500,9 +506,24 @@ impl CommitGate {
 
     // Correction and completion share one linearization word. Exactly one can
     // win, even when they arrive on different threads at the same instant.
-    pub fn revise(&self) -> bool {
+    pub fn set_routing(&self, held: bool) {
+        self.lock().routing = held;
+        self.routed.notify_all();
+    }
+    // 仅任务线程等待；主线程继续接收控制指令和写入回执。
+    pub fn wait_for_route(&self) {
         let mut state = self.lock();
-        if state.stopped || state.finished {
+        while state.routing && !state.stopped && !state.finished {
+            state = self.routed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    pub fn revise(&self) -> bool {
+        self.publish_revision(|| true)
+    }
+    // 持锁期间只允许往无界通道发送，禁止等待 UI 或再次访问 gate。
+    pub fn publish_revision(&self, publish: impl FnOnce() -> bool) -> bool {
+        let mut state = self.lock();
+        if state.stopped || state.finished || !publish() {
             return false;
         }
         state.generation = state.generation.saturating_add(1);
@@ -527,6 +548,7 @@ impl CommitGate {
 
     fn write_scope_error(state: &GateState, expected_revision: Option<u64>) -> Option<String> {
         Self::lifecycle_scope_error(state, expected_revision)
+            .or_else(|| state.routing.then(|| "正在确认用户意图，未提交动作".to_owned()))
             .or_else(|| state.unknown.then(|| "上次操作结果待核对，已停止".to_owned()))
     }
 
@@ -590,7 +612,8 @@ impl CommitGate {
 
     pub fn try_finish_scoped_at(&self, expected_revision: u64) -> bool {
         let mut state = self.lock();
-        if state.revision != expected_revision
+        if state.routing
+            || state.revision != expected_revision
             || state.stopped
             || state.finished
             || state.unknown

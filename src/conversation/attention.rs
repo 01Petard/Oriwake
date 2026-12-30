@@ -15,48 +15,9 @@ pub enum Speech {
     Text(String),
 }
 
-// The local recognizer has no context for the name "瓦力" and routinely
-// writes it with a homophone (瓦丽/瓦砾/wa利), or turns "嘿瓦力" into
-// "黑瓦力". Accept those spellings as the same invocation so the wake word
-// works reliably offline; ordinary words that only share one character
-// (瓦解, 瓦片) never match.
-const WAKE_PREFIXES: &[&str] = &["你好", "您好", "嘿", "黑", "嗨", "喂", "哎", "诶"];
-const WAKE_STEMS: &[&str] = &[
-    "hey wali",
-    "小瓦力",
-    "小瓦丽",
-    "wall-e",
-    "wally",
-    "walle",
-    "wali",
-    "小瓦",
-    "瓦力",
-    "瓦丽",
-    "瓦莉",
-    "瓦利",
-    "瓦砾",
-    "瓦里",
-    "瓦立",
-    "瓦粒",
-    "瓦厉",
-    "瓦励",
-    "瓦历",
-    "瓦例",
-    "瓦俐",
-    "瓦栗",
-    "瓦笠",
-    "瓦荔",
-    "娃力",
-    "哇力",
-    "挖力",
-    "袜力",
-    "wa利",
-    "wa力",
-    "wa丽",
-    "wa莉",
-    "wa里",
-    "wa砾",
-];
+// 称呼只影响本次语音的接收，不参与品牌名和应用查找。
+const WAKE_PREFIXES: &[&str] = &["你好", "您好", "嘿", "嗨", "喂", "哎", "诶"];
+const WAKE_STEMS: &[&str] = &["hey oriwake", "oriwake", "奥里", "小奥"];
 fn wake_stem(raw: &str) -> Option<usize> {
     for stem in WAKE_STEMS {
         if stem.is_ascii() {
@@ -64,7 +25,7 @@ fn wake_stem(raw: &str) -> Option<usize> {
                 && raw.is_char_boundary(stem.len())
                 && raw[..stem.len()].eq_ignore_ascii_case(stem)
             {
-                // Don't treat names such as Waline as an invocation.
+                // Don't treat names such as Oriwaker as an invocation.
                 if raw[stem.len()..].starts_with(|c: char| c.is_ascii_alphabetic()) {
                     continue;
                 }
@@ -99,6 +60,7 @@ pub fn silence(raw: &str) -> bool {
     let key: String = raw.chars().filter(|c| c.is_alphanumeric()).collect();
     [
         "别读了",
+        "别念了",
         "不用读了",
         "停止朗读",
         "暂停朗读",
@@ -237,12 +199,12 @@ mod tests {
             Speech::Text("整理成 Excel".into())
         );
         assert_eq!(hear_during_task("进度怎么样", true), Speech::Text("进度怎么样".into()));
-        assert_eq!(hear_during_task("瓦力，整理成 Excel", false), Speech::Ignore);
+        assert_eq!(hear_during_task("奥里，整理成 Excel", false), Speech::Ignore);
         assert_eq!(
-            hear_during_task("瓦力，整理成 Excel", true),
+            hear_during_task("奥里，整理成 Excel", true),
             Speech::Text("整理成 Excel".into())
         );
-        assert_eq!(hear_during_task("瓦力，嗯", true), Speech::Ignore);
+        assert_eq!(hear_during_task("奥里，嗯", true), Speech::Ignore);
         assert_eq!(hear_during_task("停止任务", false), Speech::Ignore);
         assert_eq!(hear_during_task("停止任务。", true), Speech::Text("停止任务".into()));
         assert_eq!(hear_during_task("别读了", true), Speech::Silence);
@@ -256,7 +218,7 @@ mod tests {
         attention.refresh(Duration::from_secs(1));
         assert!(attention.awaiting_invocation());
         assert_eq!(
-            attention.hear("瓦力，继续", Duration::from_secs(2), false, true),
+            attention.hear("奥里，继续", Duration::from_secs(2), false, true),
             Speech::Text("继续".into())
         );
         assert!(!attention.awaiting_invocation());
@@ -284,9 +246,9 @@ mod tests {
     #[test]
     fn explicit_invocation_admits_the_whole_utterance() {
         let mut gate = Attention::default();
-        assert_eq!(gate.hear("瓦力", Duration::ZERO, true, false), Speech::Wake);
+        assert_eq!(gate.hear("奥里", Duration::ZERO, true, false), Speech::Wake);
         assert_eq!(
-            gate.hear("瓦力，为什么用柱状图？", Duration::ZERO, true, true),
+            gate.hear("奥里，为什么用柱状图？", Duration::ZERO, true, true),
             Speech::Text("为什么用柱状图？".into())
         );
         assert_eq!(
@@ -305,39 +267,33 @@ mod tests {
         let mut gate = Attention::default();
         assert_eq!(gate.hear("别读了", Duration::ZERO, true, true), Speech::Silence);
         assert_eq!(
-            gate.hear("瓦力，停止任务", Duration::ZERO, true, true),
+            gate.hear("奥里，停止任务", Duration::ZERO, true, true),
             Speech::Text("停止任务".into())
         );
-        assert!(invocation("WALI，打开计算器").is_some());
-        assert!(invocation("打开瓦力 API").is_none());
-        assert!(invocation("Waline 网站").is_none());
+        assert!(invocation("ORIWAKE，打开计算器").is_some());
+        assert!(invocation("打开奥里 API").is_none());
+        assert!(invocation("Oriwaker 网站").is_none());
     }
     #[test]
-    fn recognizer_homophones_still_invoke_the_wake_word() {
+    fn voice_names_are_only_leading_addresses() {
         for (spoken, tail) in [
-            ("瓦丽", ""),
-            ("wa利", ""),
-            ("瓦砾", ""),
-            ("娃力", ""),
-            ("黑瓦力", ""),
-            ("你好，瓦丽", ""),
-            ("嘿，瓦力", ""),
-            ("瓦丽别读了", "别读了"),
-            ("瓦砾停止任务", "停止任务"),
-            ("瓦丽，帮我打开计算器", "帮我打开计算器"),
-            ("你好，瓦丽，打开计算器", "打开计算器"),
-            ("小瓦丽，继续", "继续"),
-            ("WaLi，打开计算器", "打开计算器"),
+            ("小奥", ""),
+            ("奥里", ""),
+            ("嘿，奥里", ""),
+            ("小奥别读了", "别读了"),
+            ("奥里停止任务", "停止任务"),
+            ("你好，小奥，打开计算器", "打开计算器"),
+            ("Oriwake，打开计算器", "打开计算器"),
         ] {
             assert_eq!(invocation(spoken), Some(tail), "{spoken}");
         }
-        for ordinary in ["瓦解", "瓦片有什么用途", "瓷砖"] {
+        for ordinary in ["哦咦，醒醒", "播放小奥的视频", "折舟", "瓦力"] {
             assert!(invocation(ordinary).is_none(), "{ordinary}");
         }
         let mut gate = Attention::default();
-        assert_eq!(gate.hear("瓦丽", Duration::ZERO, true, false), Speech::Wake);
+        assert_eq!(gate.hear("奥里", Duration::ZERO, true, false), Speech::Wake);
         assert!(!gate.awaiting_invocation());
-        assert_eq!(gate.hear("瓦砾，别读了", Duration::ZERO, true, true), Speech::Silence);
+        assert_eq!(gate.hear("小奥，别读了", Duration::ZERO, true, true), Speech::Silence);
     }
     #[test]
     fn follow_up_after_long_answer_does_not_require_wake_word() {

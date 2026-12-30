@@ -1,5 +1,5 @@
 // [INPUT]: 用户步骤和模型参数。
-// [OUTPUT]: 校验操作类型、参数和计划长度。
+// [OUTPUT]: 校验计划并识别无需模型的单步启动。
 // [POS]: 由 task/mod.rs 装配。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -258,6 +258,7 @@ impl Plan {
                 Op::Baidu if i > 0 && (i == last || ops.get(i + 1) == Some(&Op::Digest)) => {
                     let browser = match app_query(app_label(&step.label)).as_deref() {
                         Some(DEFAULT_BROWSER) => DEFAULT_BROWSER,
+                        Some("com.microsoft.edgemac") => "Microsoft Edge",
                         Some("com.google.chrome") => "Google Chrome",
                         Some("com.apple.safari") => "Safari",
                         _ => return Err("搜索步骤需要可识别的浏览器，例如「默认浏览器」".into()),
@@ -324,6 +325,26 @@ impl Plan {
     pub fn opening(&self) -> Option<&str> {
         let first = self.0.first()?;
         (first.op == Op::Open).then_some(first.label.as_str())
+    }
+    pub(crate) fn direct_launch(raw: &str) -> Option<Self> {
+        let mut plan = Self::local(raw).ok()?;
+        let [step] = plan.0.as_mut_slice() else { return None };
+        match step.op {
+            Op::Open => Some(plan),
+            Op::Baidu if step.text.as_deref() == Some("") => {
+                if step.label == "浏览器" {
+                    step.label = crate::desktop::navigation::DEFAULT_BROWSER.into();
+                }
+                Some(plan)
+            }
+            Op::Web
+                if !raw.trim_end_matches('。').contains(['，', '、', '。', '；', ',', ';'])
+                    && !raw.contains("然后") =>
+            {
+                Some(plan)
+            }
+            _ => None,
+        }
     }
     pub fn single_open(&self) -> Option<&str> {
         self.opening().filter(|_| self.0.len() == 1)

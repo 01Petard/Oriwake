@@ -20,7 +20,7 @@ pub struct Catalog {
 const PAGE: usize = 4;
 impl Catalog {
     pub unsafe fn build(w: Obj, d: Obj) -> Self {
-        let view = group(w, rect(22., 65., 492., 211.));
+        let view = group(w, rect(22., 245., 492., 211.));
         card(view, rect(0., 0., 492., 211.), paper(), 16., true);
         let search = plain(view, "搜索模型", "搜索模型", rect(25., 167., 254., 23.), false);
         let _: () = msg_send![search,setDelegate:d];

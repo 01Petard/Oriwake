@@ -162,7 +162,7 @@ pub(super) unsafe fn plain_attr(text: &str, size: f64, weight: f64, color: Obj, 
 }
 
 // Lightweight markdown renderer: headings, lists, code fences, bold, inline
-// code and links. Keeps WaLi answers readable without an embedded web view.
+// code and links. Keeps Oriwake answers readable without an embedded web view.
 pub(super) unsafe fn markdown_attr(text: &str) -> Retained<AnyObject> {
     let out = new_mutable();
     let mut code_block = false;

@@ -74,6 +74,6 @@ mod tests {
         assert_eq!(rows[0]["outcome"], "completed");
         assert_eq!(rows[0]["duration_ms"], 120);
         assert_eq!(rows[1]["outcome"], "taken_over");
-        assert_eq!(rows[1]["label"], "WaLi · 已接管");
+        assert_eq!(rows[1]["label"], "Oriwake · 已接管");
     }
 }

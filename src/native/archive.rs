@@ -1,5 +1,5 @@
 // [INPUT]: history::Store和会话快照。
-// [OUTPUT]: 展示、切换和编辑本机历史。
+// [OUTPUT]: 恢复历史和未完成任务提示，禁止自动重放。
 // [POS]: 由 native/mod.rs 装配。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -281,9 +281,40 @@ impl App {
         } else {
             transcript.finish_replayed_activity();
         }
+        let journal = self.session.journal();
+        let unfinished = journal
+            .largest_task_id()
+            .and_then(|id| journal.task(id))
+            .filter(|state| !state.ended && !state.goal.is_empty());
+        if let Some(state) = &unfinished {
+            let goal = state.goal.chars().take(240).collect::<String>();
+            let last = state
+                .verified
+                .last()
+                .map(|s| s.chars().take(140).collect::<String>())
+                .unwrap_or_else(|| "还没有已核实的结果".into());
+            let guard = if state.in_flight || state.pending {
+                "上次操作的结果未知，请先检查现场。"
+            } else {
+                "请先核对现场。"
+            };
+            transcript.push(
+                "Oriwake",
+                &format!(
+                    "**上次任务尚未完成**\n\n{goal}\n\n上次进度 · {last}\n\n{guard} 确认继续时，请重新提交剩余目标。"
+                ),
+            );
+        }
         transcript.finish_replay();
         drop(transcript);
-        set(self.status, "已恢复对话 · 不会自动执行历史操作");
+        set(
+            self.status,
+            if unfinished.is_some() {
+                "有未完成任务 · 未自动执行"
+            } else {
+                "已恢复对话 · 不会自动执行历史操作"
+            },
+        );
         self.refresh_surface();
         Ok(())
     }
@@ -426,7 +457,7 @@ fn write_markdown(r: &Record, root: &std::path::Path) -> Result<PathBuf, String>
         }
     }
     let draft = crate::documents::document::Draft {
-        title: "WaLi 对话".into(),
+        title: "Oriwake 对话".into(),
         content,
         ext: String::new(),
     };
@@ -442,12 +473,12 @@ fn export_and_locate_recorded_files() {
         context: "private context".into(),
         items: vec![
             Item::Line("你".into(), "生成文档".into()),
-            Item::Line("WaLi".into(), "已生成".into()),
+            Item::Line("Oriwake".into(), "已生成".into()),
         ],
     };
     let path = write_markdown(&record, &root).unwrap();
     let exported = std::fs::read_to_string(&path).unwrap();
-    assert!(exported.contains("## WaLi") && exported.contains("生成文档") && !exported.contains("private context"));
+    assert!(exported.contains("## Oriwake") && exported.contains("生成文档") && !exported.contains("private context"));
     record.items.push(Item::File(path.clone()));
     assert_eq!(existing_files(&record), std::slice::from_ref(&path));
     std::fs::remove_file(path).unwrap();

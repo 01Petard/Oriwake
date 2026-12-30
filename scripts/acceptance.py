@@ -34,10 +34,10 @@ import tempfile
 from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
-BUNDLE = ROOT / "dist/WaLi-Skydive.app"
-APP = BUNDLE / "Contents/MacOS/wali-skydive"
+BUNDLE = ROOT / "dist/Oriwake.app"
+APP = BUNDLE / "Contents/MacOS/oriwake"
 # The app reads this once per LaunchServices start (see launch_request.rs).
-REQUEST = Path("/tmp/wali-skydive-request.json")
+REQUEST = Path("/tmp/oriwake-request.json")
 
 CALCULATOR_GOAL = (
     "打开计算器，在计算器里计算 888*199+4 并读取主显示区结果。"
@@ -226,7 +226,7 @@ READ_PAGE = (
     'clearInterval(poll)}},120);</script></body></html>'
 ).encode("utf-8")
 
-FOCUS_PAGE = b"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>WaLi focus fixture</title>
+FOCUS_PAGE = b"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Oriwake focus fixture</title>
 <button id="first" autofocus>First fixture button</button>
 <button id="second">Second fixture button</button>
 <script>
@@ -347,7 +347,7 @@ def build_window_fixture():
     """Compile the three-window AppKit fixture, caching it by source mtime.
 
     The fixture owns the target window, a second document window and an
-    optional same-titled duplicate. WaLi reads them through the same AX path
+    optional same-titled duplicate. Oriwake reads them through the same AX path
     used in production, while the fixture counts key events actually
     delivered, so a refused action is proven undelivered.
     """
@@ -659,7 +659,7 @@ def verify_artifact(stdout, artifact_kind=None):
 def app_pids():
     try:
         out = subprocess.run(
-            ["pgrep", "-x", "wali-skydive"], capture_output=True, text=True, timeout=5
+            ["pgrep", "-x", "oriwake"], capture_output=True, text=True, timeout=5
         ).stdout
     except (OSError, subprocess.SubprocessError):
         return set()
@@ -923,7 +923,7 @@ def environment():
 
 
 def main():
-    parser = argparse.ArgumentParser(description="WaLi-Skydive 统一验收入口")
+    parser = argparse.ArgumentParser(description="Oriwake 统一验收入口")
     parser.add_argument("--only", help="逗号分隔的场景 id")
     parser.add_argument("--repeat", type=int, default=1, help="同一版本重复次数")
     parser.add_argument("--out", default=str(ROOT / "acceptance-report.json"))

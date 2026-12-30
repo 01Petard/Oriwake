@@ -149,6 +149,12 @@ fn resumed_bridge_blocks_writes_until_the_owed_check_is_discharged() {
     assert!(error.contains("尚未核对结果"), "{error}");
     // Only a successful read-only observation discharges it; a failed or
     // another write call leaves the guard in place.
+    let error = b
+        .call("open_url", &serde_json::json!({"url":"https://example.com/"}), &cancel)
+        .unwrap_err();
+    assert!(error.contains("尚未核对结果"));
+    assert!(!resume_guard_discharged(true, "find_apps", true));
+    assert!(!resume_guard_discharged(true, "list_running_apps", true));
     assert!(!resume_guard_discharged(true, "ui_click", true));
     assert!(!resume_guard_discharged(true, "ui_inspect", false));
     assert!(!resume_guard_discharged(false, "ui_inspect", true));

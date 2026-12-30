@@ -469,7 +469,7 @@ unsafe fn capture_error(error: Obj, fallback: &'static str) -> &'static str {
 }
 
 pub(super) const fn screen_permission_error() -> &'static str {
-    "[BLOCKED_PERMISSION_SCREEN] 当前应用未获录屏权限。若设置中已开启，请移除旧条目，重新添加当前 WaLi-Skydive.app 并重启"
+    "[BLOCKED_PERMISSION_SCREEN] 当前应用未获录屏权限。若设置中已开启，请移除旧条目，重新添加当前 Oriwake.app 并重启"
 }
 
 fn capture_error_reason(code: Option<isize>, fallback: &'static str) -> &'static str {

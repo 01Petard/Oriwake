@@ -760,3 +760,30 @@ mod interruptions;
 mod observation;
 mod recovery;
 mod research;
+
+#[test]
+fn displayed_plans_do_not_dispatch_desktop_calls_or_accept_invalid_steps() {
+    let mut brain = SilentScript(VecDeque::from([
+        write_turn("a", "update_plan", json!({"steps":["打开页面", "读取标题"]})),
+        write_turn("b", "update_plan", json!({"steps":["", "拒绝整组"]})),
+        finish_turn("c", "尚未执行。"),
+    ]));
+    let mut fake = Fake { calls: vec![] };
+    let mut shown = vec![];
+    run_report(
+        &mut brain,
+        &mut fake,
+        "告诉我操作计划",
+        None,
+        &Cancel::default(),
+        &mut || None,
+        &mut |kind, text| {
+            if kind.starts_with("计划 · ") {
+                shown.push(text.to_owned());
+            }
+        },
+    )
+    .unwrap();
+    assert!(fake.calls.is_empty());
+    assert_eq!(shown, ["打开页面", "读取标题"]);
+}

@@ -181,7 +181,7 @@ impl Draft {
                         .unwrap_or(s);
                     clean(s).to_string()
                 })
-                .unwrap_or_else(|| "WaLi 随笔".to_string())
+                .unwrap_or_else(|| "Oriwake 随笔".to_string())
         });
         let body = ["内容为", "内容是", "写入", "写上", "内容：", "内容:", "写着", "写下"]
             .iter()

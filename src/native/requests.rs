@@ -1,13 +1,12 @@
 // [INPUT]: 输入来源、会话和任务状态。
-// [OUTPUT]: 路由新请求并推进对话队列。
+// [OUTPUT]: 分派本机启动、专用任务、模型任务与追加输入。
 // [POS]: 由 native/mod.rs 装配。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
 use super::*;
 
 impl App {
-    // Classify an utterance against what is running and route it: noise is
-    // dropped, follow-ups queue behind the active task, corrections replace it.
+    // 控制指令先执行。补充交给分流器，只有明确的后续任务进入队列。
     pub(super) unsafe fn route_input(&mut self, shown: String, from_queue: bool) {
         self.route_input_from(shown, from_queue, if from_queue { "queue" } else { "text" });
     }
@@ -16,14 +15,22 @@ impl App {
         if trimmed.is_empty() {
             return;
         }
-        self.session.journal().record(
-            self.job.as_ref().map(|job| job.task_id.get()),
-            crate::conversation::session::events::Fact::Input {
-                source: source.into(),
-                text: trimmed.clone(),
-            },
-        );
-
+        let timing = if source == "local_asr" || source == "doubao" {
+            self.voice_timing.take()
+        } else {
+            None
+        }
+        .unwrap_or_else(|| crate::diagnostics::performance::Span::new("input"));
+        timing.record("final",serde_json::json!({"source":source,"task_id":self.job.as_ref().map(|j| j.task_id.get()),"revision":self.job.as_ref().map(|j| j.cancel.revision())}));
+        if source != "doubao" {
+            self.session.journal().record(
+                self.job.as_ref().map(|job| job.task_id.get()),
+                crate::conversation::session::events::Fact::Input {
+                    source: source.into(),
+                    text: trimmed.clone(),
+                },
+            );
+        }
         // New input is a barge-in: any new content typed or spoken during
         // reading stops the current speech at once before it is handled.
         // Speed and annotation controls are not conversation and keep reading.
@@ -95,6 +102,14 @@ impl App {
         }
         use crate::conversation::intent::{self, Act};
         let act = intent::classify(&trimmed);
+        if self.job.is_some() && matches!(&act, Act::Correction(rest) if rest.is_empty()) {
+            set(self.status, "当前任务继续 · 请说完整的更正内容");
+            return;
+        }
+        if self.guided.is_some() && matches!(act, Act::Pause | Act::Resume) {
+            self.pause_guided(matches!(act, Act::Pause));
+            return;
+        }
         let task_active = self.job.is_some();
         let busy = task_active || self.suspended.is_some();
         let replying = (self.session.busy || self.conversation.session.busy) && !busy;
@@ -106,9 +121,10 @@ impl App {
                 self.add("你", &trimmed);
             }
             if busy || self.input_router.busy() {
-                self.route_during_task(trimmed);
+                self.route_during_task(trimmed, timing);
             } else {
                 self.route_new_request(&trimmed);
+                timing.record("start",serde_json::json!({"task_id":self.job.as_ref().map(|j| j.task_id.get()), "guided":self.guided.is_some()}));
             }
             return;
         }
@@ -132,7 +148,7 @@ impl App {
                     self.add("你", &trimmed);
                 }
                 self.local_answer(if intent::is_greeting(&trimmed) {
-                    "你好，我是 WaLi。可以直接让我打开应用、操作窗口，或者提问。"
+                    "你好，我是 Oriwake。可以直接让我打开应用、操作窗口，或者提问。"
                 } else {
                     "好的。"
                 });
@@ -163,6 +179,7 @@ impl App {
                     return;
                 }
                 if !busy && !replying && self.session.has_queued() {
+                    self.session.queue_held = false;
                     return;
                 }
                 if busy || replying {
@@ -405,24 +422,51 @@ impl App {
     pub(super) unsafe fn submit(&mut self, s: String) {
         self.route_input(s, false);
     }
-    // Text and local ASR share the model-first entry. Explicit controls are
-    // handled before this point; demo fixtures keep their local runner.
+    // 文本和语音共用执行入口。单步启动走本机，复合目标保留完整指令。
     pub(super) unsafe fn route_new_request(&mut self, goal: &str) {
         if self.demo.active {
             return self.dispatch(goal, false);
+        }
+        if goal.trim_end_matches(['。', '！']) == "重新规划" {
+            if let Some(name) = self.unmatched_app.take() {
+                return self.retry_open(name);
+            }
+            return self.local_answer("没有待重新规划的应用启动请求。");
         }
         self.cancel_execution();
         self.last_utterance = None;
         self.last_input = Instant::now();
         self.start = self.last_input;
-        self.start_agent(goal);
+        if let Some(plan) = crate::task::Plan::direct_launch(goal)
+            && plan
+                .single_open()
+                .is_none_or(|name| navigation::installed(name).is_ok())
+        {
+            self.begin_job();
+            if let Some(job) = self.job.as_mut() {
+                job.goal = Some(goal.into());
+                self.session.journal().record(
+                    Some(job.task_id.get()),
+                    crate::conversation::session::events::Fact::TaskStarted { goal: goal.into() },
+                );
+            }
+            if let Err(reason) = self.persist_session_context_result() {
+                return self.complete(Err(reason));
+            }
+            return self.start_plan(plan);
+        }
+        if !self.start_guided(goal) {
+            self.start_agent(goal);
+        }
     }
     // Run the next queued follow-up once nothing is running, replying or paused.
     pub(super) unsafe fn advance_queue(&mut self) {
-        if self.job.is_some()
+        if self.session.queue_held
+            || self.job.is_some()
             || self.suspended.is_some()
             || self.session.busy
             || self.streaming
+            || self.conversation.session.busy
             || self.island.state == Surface::Config
         {
             return;

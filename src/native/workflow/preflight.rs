@@ -26,9 +26,10 @@ pub(super) fn browser_search_target(args: &serde_json::Value) -> Result<&'static
         None => Ok(crate::desktop::navigation::DEFAULT_BROWSER),
         Some(browser) => match browser.as_str() {
             Some(crate::desktop::navigation::DEFAULT_BROWSER) => Ok(crate::desktop::navigation::DEFAULT_BROWSER),
+            Some("Microsoft Edge") => Ok("Microsoft Edge"),
             Some("Google Chrome") => Ok("Google Chrome"),
             Some("Safari") => Ok("Safari"),
-            _ => Err("请选择默认浏览器、Google Chrome 或 Safari".into()),
+            _ => Err("请选择默认浏览器、Microsoft Edge、Google Chrome 或 Safari".into()),
         },
     }
 }

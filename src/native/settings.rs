@@ -1,5 +1,5 @@
 // [INPUT]: NSUserDefaults、Profile和模型列表。
-// [OUTPUT]: 同步表单、语音模式和模型选项。
+// [OUTPUT]: 同步四页设置、语音模式和模型选项。
 // [POS]: 由 ui 构建，响应 actions 的设置事件。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -19,10 +19,10 @@ fn is_mask(s: &str) -> bool {
 
 pub(super) struct Settings {
     pub view: Obj,
-    model_page: Obj,
-    auth_page: Obj,
-    tab_bgs: [Obj; 2],
-    tabs: [Obj; 2],
+    pages: [Obj; 4],
+    pub(super) pin: Obj,
+    tab_bgs: [Obj; 4],
+    tabs: [Obj; 4],
     tab: usize,
     auth_buttons: Vec<Obj>,
     auth_hint: Obj,
@@ -95,12 +95,17 @@ unsafe extern "C-unwind" fn changed(_: &AnyObject, _: Sel, note: Obj) {
     dispatch(|a| a.settings.edited(sender));
 }
 unsafe extern "C-unwind" fn reopen(_: &AnyObject, _: Sel, _: Obj, _: Bool) -> Bool {
-    dispatch(|a| {
-        let _: () = msg_send![a.w,makeKeyAndOrderFront:NIL];
-    });
+    dispatch(|a| a.show_window(a.island.state));
     Bool::YES
 }
+unsafe extern "C-unwind" fn terminate(_: &AnyObject, _: Sel, _: Obj) {
+    dispatch(|a| a.remember_position());
+}
 pub(super) unsafe fn register(b: &mut ClassBuilder) {
+    b.add_method(
+        sel!(applicationWillTerminate:),
+        terminate as unsafe extern "C-unwind" fn(_, _, _),
+    );
     b.add_method(
         sel!(applicationShouldHandleReopen:hasVisibleWindows:),
         reopen as unsafe extern "C-unwind" fn(_, _, _, _) -> _,
@@ -112,16 +117,16 @@ pub(super) unsafe fn register(b: &mut ClassBuilder) {
 }
 impl Settings {
     pub(super) fn showing_auth(&self) -> bool {
-        self.tab == 1
+        self.tab == 3
     }
     pub(super) unsafe fn show_tab(&mut self, tab: usize) {
-        let tab = tab.min(1);
+        let tab = tab.min(3);
         self.tab = tab;
-        hide(self.model_page, tab != 0);
-        hide(self.auth_page, tab != 1);
-        for i in 0..2 {
+        let _: () = msg_send![self.pin,setState:task_menu::pinned() as isize];
+        for i in 0..self.pages.len() {
+            hide(self.pages[i], i != tab);
             hide(self.tab_bgs[i], i != tab);
-            let _: () = msg_send![self.tabs[i],setContentTintColor:if i == tab { accent() } else { muted() }];
+            let _: () = msg_send![self.tabs[i],setContentTintColor:if i == tab { ink() } else { muted() }];
             typeface(self.tabs[i], 14., if i == tab { 0.42 } else { 0.18 });
         }
     }
@@ -253,7 +258,7 @@ impl Settings {
     // field would.
     unsafe fn refresh_key(&mut self) {
         self.key_shown = false;
-        glyph(self.eye, "eye", "查看密钥", 16., ink());
+        glyph(self.eye, "eye", "查看密钥", 14., muted());
         let mask = self
             .stored_key()
             .map(|s| "*".repeat(s.chars().count()))
@@ -268,7 +273,7 @@ impl Settings {
             Some(secret) => {
                 self.key_shown = true;
                 set(self.key, &secret);
-                glyph(self.eye, "eye.slash", "隐藏密钥", 16., ink());
+                glyph(self.eye, "eye.slash", "隐藏密钥", 14., muted());
             }
             None => self.feedback(
                 "钥匙串中没有已保存的密钥",
@@ -368,7 +373,7 @@ impl Settings {
         self.show_voice_mode(on);
         self.refresh_doubao_key();
         self.doubao_feedback(Self::DOUBAO_TIP, msg_send![class!(NSColor), secondaryLabelColor]);
-        self.show_tab(0);
+        self.show_tab(1);
     }
     pub unsafe fn select(&mut self, p: &Profile) {
         let i: isize = msg_send![self.preset, indexOfSelectedItem];
@@ -437,7 +442,7 @@ impl Settings {
         self.edited(self.key);
         self.loaded(prev, Ok(vec!["outdated".into()]));
         assert!(!self.catalog.showing);
-        self.show_tab(1);
+        self.show_tab(3);
         assert!(self.showing_auth());
         self.show_tab(0);
         assert!(!self.showing_auth());

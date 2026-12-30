@@ -32,8 +32,11 @@ pub struct Job {
 }
 impl Job {
     pub(super) fn supplement(&self, text: &str) -> bool {
-        let sent = self.agent && self.inbox.as_ref().is_some_and(|tx| tx.send(text.into()).is_ok());
-        sent && self.cancel.revise()
+        self.agent
+            && self
+                .inbox
+                .as_ref()
+                .is_some_and(|tx| self.cancel.publish_revision(tx, text.to_owned()))
     }
     fn passive_takeover(&self) -> bool {
         !self.agent || self.desktop_active.load(Ordering::Acquire)
@@ -128,7 +131,7 @@ impl crate::harness::Brain for ProfileBrain {
         let question = format!("用户请求：{goal}\n\n已有执行记录：\n{notes}");
         let (text, usage) = crate::services::model::cancellable(cancel, async move {
             profile.answer(
-            "你是 WaLi。工具步数已用完，请只根据下面已经获得的执行记录，用中文直接回答用户：先给已确认的结论和来源，再简要说明尚未核实或未完成的部分；不要编造记录中没有的数据，不要提及内部步数限制。",
+            "你是 Oriwake。工具步数已用完，请只根据下面已经获得的执行记录，用中文直接回答用户：先给已确认的结论和来源，再简要说明尚未核实或未完成的部分；不要编造记录中没有的数据，不要提及内部步数限制。",
             &question,
         ).await
         })?;
@@ -228,7 +231,7 @@ fn read_only_observation(name: &str) -> bool {
 // was made against the live desktop. A failed one keeps the guard, so the
 // turn still cannot submit the paused action again.
 fn resume_guard_discharged(guard: bool, name: &str, succeeded: bool) -> bool {
-    guard && succeeded && read_only_observation(name)
+    guard && succeeded && name != "find_apps" && read_only_observation(name)
 }
 
 // Decide whether this call may proceed without asking the user. A confirmed

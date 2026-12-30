@@ -1,5 +1,5 @@
 // [INPUT]: 豆包音频事件与工具调用。
-// [OUTPUT]: 核对最终转写并委派桌面任务。
+// [OUTPUT]: 预览增量听写，核对最终转写后委派桌面任务。
 // [POS]: 由 native/mod.rs 装配。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -79,7 +79,7 @@ fn voice_log(event: &str, detail: &str) {
 pub(super) enum VoiceTurn {
     #[default]
     Closed,
-    Listening(Option<DeferredCall>),
+    Listening(Option<DeferredCall>, String),
     Transcribed {
         text: String,
         local_result: Option<LocalVoiceResult>,
@@ -128,7 +128,7 @@ impl VoiceTurn {
         call: DeferredCall,
     ) -> Option<Result<(String, Option<LocalVoiceResult>), &'static str>> {
         match self {
-            Self::Listening(pending) if pending.is_none() => {
+            Self::Listening(pending, _) if pending.is_none() => {
                 *pending = Some(call);
                 None
             }
@@ -147,7 +147,7 @@ impl VoiceTurn {
 
     fn close(&mut self) -> Option<DeferredCall> {
         match std::mem::take(self) {
-            Self::Listening(pending) => pending,
+            Self::Listening(pending, _) => pending,
             _ => None,
         }
     }
@@ -208,18 +208,28 @@ impl App {
                 self.doubao_close_turn();
                 self.voice_routing.reset();
                 self.doubao_text.clear();
-                self.doubao_turn = VoiceTurn::Listening(None);
+                let timing = crate::diagnostics::performance::Span::new("doubao");
+                timing.record("user_started", serde_json::json!({"turn":self.voice_routing.turn}));
+                self.voice_timing = Some(timing);
+                self.doubao_turn = VoiceTurn::Listening(None, String::new());
                 // 用户开口：立刻停掉本地尚未播完的旧音频（模型侧也会自动打断）。
                 self.doubao_player.stop();
                 self.last_input = Instant::now();
                 voice_log("user-started", "服务端检测到说话（含回声误判可能）");
                 set(self.status, "正在听 · 可以直接说话打断");
             }
-            VoiceEvent::UserPartial(_) => {}
+            VoiceEvent::UserPartial(delta) => {
+                if let VoiceTurn::Listening(_, preview) = &mut self.doubao_turn {
+                    preview.push_str(&delta);
+                }
+            }
             VoiceEvent::UserDone(text) => {
                 self.last_input = Instant::now();
-                if !matches!(self.doubao_turn, VoiceTurn::Listening(_)) {
+                if !matches!(self.doubao_turn, VoiceTurn::Listening(..)) {
                     return;
+                }
+                if let Some(t) = &self.voice_timing {
+                    t.record("transcript_commit", serde_json::json!({"turn":self.voice_routing.turn}));
                 }
                 let pending = self.doubao_turn.close();
                 let shown: String = text.chars().take(60).collect();
@@ -263,7 +273,7 @@ impl App {
                     {
                         self.session.remember(question, answer.trim());
                     }
-                    self.add("WaLi · 语音", answer.trim());
+                    self.add("Oriwake · 语音", answer.trim());
                     // 桌面任务进行中时，last_reply 留给本机执行结果回传给模型，
                     // 不被模型自己的过渡话术覆盖。
                     if self.doubao_tool.is_none() {
@@ -336,8 +346,9 @@ impl App {
         let tx = self.tx.clone();
         let revision = self.session.revision;
         let turn = self.voice_routing.turn;
+        set(self.status, "豆包 · 正在判断是否需要操作电脑");
         self.voice_routing.request = Some(crate::services::model::spawn(async move {
-            let result = tokio::time::timeout(std::time::Duration::from_secs(10), profile.answer(
+            let result = tokio::time::timeout(std::time::Duration::from_secs(3), profile.answer(
                 "判断用户本轮是在委托电脑智能体执行任务或继续操作，还是只需语音聊天。结合近期对话理解指代，只有本轮原话可以授权任务。知识咨询、假设和询问操作方法属于 chat；要求实际查询、打开或修改属于 desktop。不确定选 chat。仅输出 JSON，route 取 desktop 或 chat。",
                 &input)).await.map_err(|_| "等待执行模型分流超时".to_owned())
                 .and_then(|answer| answer).and_then(|(raw, _)| parse_voice_route(&raw));
@@ -365,6 +376,9 @@ impl App {
             return;
         };
         let instruction = text.clone();
+        if let Some(t) = &self.voice_timing {
+            t.record("voice_route", serde_json::json!({"ok":result.is_ok()}));
+        }
         let action = match &result {
             Ok(VoiceRoute::Chat) => "chat",
             Ok(VoiceRoute::Desktop) => "desktop",
@@ -415,18 +429,24 @@ impl App {
         use crate::conversation::intent::Act;
         let act = crate::conversation::intent::classify(transcript);
         let active = self.job.is_some() || self.suspended.is_some();
+        if active
+            && !input_router::directed_speech(transcript)
+            && !(self.approval_pending() && crate::desktop::approval::is_confirmation(transcript))
+        {
+            return Some("未收到明确指令，当前任务继续。".into());
+        }
         if matches!(act, Act::Stop) {
             self.stop_task();
         } else if active && matches!(act, Act::Pause | Act::Resume) {
-            self.route_input(transcript.to_owned(), true);
+            self.route_input_from(transcript.to_owned(), true, "doubao");
             if matches!(act, Act::Pause) {
                 let status = text(self.status);
                 self.doubao_return_pending(&status);
             }
         } else if self.approval_pending() && crate::desktop::approval::is_confirmation(transcript) {
-            self.route_input(transcript.to_owned(), true);
+            self.route_input_from(transcript.to_owned(), true, "doubao");
         } else if active {
-            self.route_during_task(transcript.to_owned());
+            self.route_input_from(transcript.to_owned(), true, "doubao");
             return Some("已收到本轮输入，正在结合当前任务判断。尚未执行新的桌面操作。".into());
         } else {
             return None;
@@ -452,7 +472,7 @@ impl App {
                 .doubao_tool
                 .as_ref()
                 .is_some_and(|tool| tool.call_id.as_deref() == Some(call_id.as_str()))
-            || matches!(&self.doubao_turn, VoiceTurn::Listening(Some(call)) if call.id == call_id)
+            || matches!(&self.doubao_turn, VoiceTurn::Listening(Some(call), _) if call.id == call_id)
         {
             return;
         }
@@ -535,6 +555,12 @@ impl App {
         // The voice model selects the desktop tool. The local agent owns
         // semantic planning and tool selection from the verified transcript.
         self.route_new_request(&instruction);
+        if let Some(t) = self.voice_timing.take() {
+            t.record(
+                "start",
+                serde_json::json!({"task_id":self.job.as_ref().map(|j|j.task_id.get())}),
+            );
+        }
         if let Some(pending) = &mut self.doubao_tool {
             pending.task = self.job.as_ref().map(|job| job.task_id);
         }
@@ -657,7 +683,7 @@ mod tests {
 
     #[test]
     fn old_tool_arguments_cannot_replace_current_speech() {
-        let mut turn = VoiceTurn::Listening(None);
+        let mut turn = VoiceTurn::Listening(None, String::new());
         assert!(turn.defer_or_match(call("old", "生成一份 PPT")).is_none());
         let pending = turn.close().unwrap();
         turn = VoiceTurn::Transcribed {
@@ -670,7 +696,7 @@ mod tests {
 
     #[test]
     fn one_voice_turn_dispatches_the_full_transcript_at_most_once() {
-        let mut turn = VoiceTurn::Listening(None);
+        let mut turn = VoiceTurn::Listening(None, String::new());
         assert!(
             turn.defer_or_match(call("ppt", "把这份资料整理成ppt,共 5 页。"))
                 .is_none()

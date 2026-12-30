@@ -24,6 +24,20 @@ mod switch_tests {
     use super::*;
 
     #[test]
+    fn installed_editors_resolve_without_launching_apps() {
+        let names = installed_names("IDE");
+        assert!(unsafe { editor_path("Terminal") }.is_err());
+        for name in &names {
+            assert!(unsafe { editor_path(name) }.unwrap().is_dir());
+        }
+        if PathBuf::from("/Applications/IntelliJ IDEA.app").exists() {
+            assert!(names.iter().any(|name| name == "IntelliJ IDEA"));
+            unsafe {
+                assert_eq!(installed("IDEA").unwrap(), editor_path("IntelliJ IDEA").unwrap());
+            }
+        }
+    }
+    #[test]
     fn terminal_window_problems_stop_immediately_and_readiness_polls() {
         assert_eq!(
             window_problem_action("[BLOCKED_APP_NOT_FOUND] 目标应用已退出"),
@@ -92,7 +106,7 @@ pub(in crate::native) unsafe fn check_document(a: &mut App) {
         );
         return;
     }
-    let file = dir.join("WaLi 随笔.txt");
+    let file = dir.join("Oriwake 随笔.txt");
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
         crate::documents::document::SAMPLE
@@ -112,7 +126,7 @@ pub(in crate::native) unsafe fn check_document(a: &mut App) {
     }
     let material = "## 本地测试资料\n\n- 搜索结果原文。\n";
     a.session.remember(
-        "打开电脑浏览器，搜索WaLi测试样本。",
+        "打开电脑浏览器，搜索Oriwake测试样本。",
         &format!(
             "{}{}",
             crate::desktop::outcome::TaskOutcome::Completed.record_prefix(),
@@ -128,7 +142,7 @@ pub(in crate::native) unsafe fn check_document(a: &mut App) {
         let _: () = msg_send![run,runUntilDate:until];
         a.tick();
     }
-    let saved = std::fs::read_to_string(dir.join("WaLi测试样本资料.md")).unwrap();
+    let saved = std::fs::read_to_string(dir.join("Oriwake测试样本资料.md")).unwrap();
     assert_eq!(saved, material.trim());
     assert!(a.job.is_none() && text(a.status).contains("文本编辑已激活"));
     println!("previous search answer exported as Markdown without model or browser search");
@@ -154,6 +168,7 @@ pub(in crate::native) unsafe fn check_open(a: &mut App, kind: &str) {
         "--check-open-powerpoint" => ("打开 PowerPoint", "PowerPoint", Some("com.microsoft.powerpoint")),
         "--check-open-chrome" => ("打开 Google 浏览器", "Google 浏览器", Some("com.google.chrome")),
         "--check-open-codex" => ("打开 Codex", "Codex", Some("com.openai.codex")),
+        "--check-open-baidu" => ("打开浏览器打开百度", DEFAULT_BROWSER, None),
         "--check-open-browser" => ("打开我的浏览器", DEFAULT_BROWSER, None),
         "--check-doubao-desktop" => ("你好，打开电脑浏览器。", DEFAULT_BROWSER, None),
         "--check-open-waliapi" => ("你好打开瓦砾一片", "瓦砾一片", Some("waliapi")),
@@ -176,7 +191,9 @@ pub(in crate::native) unsafe fn check_open(a: &mut App, kind: &str) {
         println!("豆包桌面入口已核验：无自动派发，拒绝不匹配工具调用");
         return;
     }
-    assert_eq!(route(command), Route::Sequence);
+    if kind != "--check-open-baidu" {
+        assert_eq!(route(command), Route::Sequence);
+    }
     let path = installed(name).expect("应用未安装或名称不唯一");
     if let Some(expected) = expected {
         assert!(bundle_rank(&path, expected, expected, "").is_some());
@@ -210,7 +227,14 @@ pub(in crate::native) unsafe fn check_open(a: &mut App, kind: &str) {
     }
     println!("local launch: {} ({} ms)", text(a.status), start.elapsed().as_millis());
     assert!(
-        a.job.is_none() && text(a.status).contains("已处理 1 步 · 0 步已核实 · 1 步仅确认提交") && a.pid == active()
+        a.job.is_none()
+            && a.player.is_none()
+            && a.pid == active()
+            && if kind == "--check-open-baidu" {
+                text(a.status).contains("百度")
+            } else {
+                text(a.status).contains("已处理 1 步 · 0 步已核实 · 1 步仅确认提交")
+            }
     );
     let app: Obj = msg_send![class!(NSRunningApplication),runningApplicationWithProcessIdentifier:a.pid];
     let url: Obj = msg_send![app, bundleURL];

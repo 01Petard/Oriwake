@@ -158,7 +158,7 @@ pub(super) fn failed_note(detail: &str) -> bool {
 pub(super) unsafe fn make_step(parent: Obj, tv: ToolView, state: State) -> Step {
     let tint = match state {
         State::Running => rgb(blue().0, blue().1, blue().2),
-        State::Done => text_faint(),
+        State::Info | State::Done => text_faint(),
         State::Failed => danger(),
     };
     let icon = symbol_image(tv.symbol, 10.5, tint);
@@ -186,7 +186,7 @@ pub(super) unsafe fn make_step(parent: Obj, tv: ToolView, state: State) -> Step 
 pub(super) unsafe fn restyle_step(step: &Step) {
     let (color, symbol) = match step.state {
         State::Running => (rgb(blue().0, blue().1, blue().2), step.symbol),
-        State::Done => (text_faint(), step.symbol),
+        State::Info | State::Done => (text_faint(), step.symbol),
         State::Failed => (danger(), "exclamationmark.triangle"),
     };
     let image: Obj = msg_send![

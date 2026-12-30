@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# [INPUT]: 本机测试页、操作模式和计时日志。
+# [OUTPUT]: 统计目标变化到实际点击的时间。
+# [POS]: 通过已打包的 Oriwake 验证原生操作。
+# [PROTOCOL]: Update this header on change, then check AGENTS.md
 """Measure real clicks on a loopback-only fixture without exposing its answers to the agent."""
 import argparse
 import json
@@ -14,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 ROOT = Path(__file__).resolve().parent.parent
-APP = ROOT / "dist/WaLi-Skydive.app/Contents/MacOS/wali-skydive"
+APP = ROOT / "dist/Oriwake.app/Contents/MacOS/oriwake"
 EVENT_TYPES = {"ready", "started", "shown", "hit", "wrong", "extra", "timeout", "hidden", "resized", "done"}
 
 
@@ -79,7 +83,7 @@ def main():
     parser.add_argument("--label", help="Identifies the operator or model setting in the report.")
     args = parser.parse_args()
     if args.engine == "wali" and args.mode != "canvas":
-        parser.error("The automated WaLi runner measures canvas tracking. Use operator mode for AX.")
+        parser.error("The automated Oriwake runner measures canvas tracking. Use operator mode for AX.")
 
     config = {"mode": args.mode, "rounds": args.rounds, "seed": args.seed, "deadline_ms": 3000}
     html = Path(__file__).with_name("skydive-latency.html").read_text().replace(
@@ -153,14 +157,14 @@ def main():
                         stdout=log, stderr=subprocess.STDOUT,
                     )
                     if not wait_for(lambda: tracking_ready(performance) or process.poll() is not None, 55):
-                        raise RuntimeError("WaLi did not start continuous observation")
+                        raise RuntimeError("Oriwake did not start continuous observation")
                     if not tracking_ready(performance):
-                        raise RuntimeError("WaLi exited before starting continuous observation")
+                        raise RuntimeError("Oriwake exited before starting continuous observation")
                     armed.set()
                     if not done.wait(45):
                         raise RuntimeError("Fixture did not finish")
                     if process.wait(timeout=12):
-                        raise RuntimeError("WaLi exited with an error")
+                        raise RuntimeError("Oriwake exited with an error")
             else:
                 print(f"Arm after submitting the instruction: curl -fsS -X POST "
                       f"-H 'X-Fixture-Token: {token}' {url}/arm", flush=True)
@@ -201,7 +205,7 @@ def main():
             result["wali_verified_actions"] = len(verified)
             if error is None and (dispatches != verified or len(set(verified)) != args.rounds
                                   or len(verified) != args.rounds):
-                error = "WaLi did not verify a separate action receipt for every target"
+                error = "Oriwake did not verify a separate action receipt for every target"
                 result["error"] = error
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")

@@ -13,7 +13,6 @@ __pycache__/
 node_modules
 .env*
 .pnpm-store
-.DS_Store
 dist
 dist-ssr
 *.local
@@ -61,3 +60,21 @@ output
 .openidea
 .codebuddy
 .workbuddy
+
+# 本地凭据、签名材料和运行数据
+*.p12
+*.pfx
+*.pem
+*.key
+*.p8
+*.keychain-db
+*.mobileprovision
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+*.log
+artifacts.jsonl
+performance.jsonl
+/diagnostics/
+/gitleaks-report.json

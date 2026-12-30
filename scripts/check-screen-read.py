@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# [INPUT]: 应用包、Chrome 和本机测试页。
+# [OUTPUT]: 核对当前页面的读取与滚动结果。
+# [POS]: 通过已打包的 Oriwake 验证原生操作。
+# [PROTOCOL]: Update this header on change, then check AGENTS.md
 """Run the packaged, native Chrome reading/scrolling regression on local data."""
 import json
 import os
@@ -18,7 +22,7 @@ def main():
     ppt_check = sys.argv[1:] == ["--ppt"]
     if sys.argv[1:] and not (focus_check or excel_check or ppt_check):
         raise SystemExit("Usage: check-screen-read.py [--focus | --excel | --ppt]")
-    app = Path(__file__).resolve().parent.parent / "dist/WaLi-Skydive.app/Contents/MacOS/wali-skydive"
+    app = Path(__file__).resolve().parent.parent / "dist/Oriwake.app/Contents/MacOS/oriwake"
     positions = []
     phase = threading.Event()
     focus_events = []
@@ -39,7 +43,7 @@ def main():
         'if(await response.text()==="beta"){document.getElementById("live").textContent="WALI LIVE BETA";clearInterval(poll)}},120);'
         '</script></body></html>'
     ).encode("utf-8")
-    focus_fixture = b"""<!doctype html><meta charset="utf-8"><title>WaLi focus fixture</title>
+    focus_fixture = b"""<!doctype html><meta charset="utf-8"><title>Oriwake focus fixture</title>
 <button id="first" autofocus>First fixture button</button>
 <button id="second">Second fixture button</button>
 <script>

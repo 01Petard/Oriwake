@@ -7,7 +7,7 @@
 // assistant's prose may authorize an action.
 use crate::task::{Op, Plan};
 
-pub const PLANNER: &str = r#"你是 WaLi 桌面操作规划器。把本次明确的操作请求转成最多六步 JSON 数组，只输出数组。
+pub const PLANNER: &str = r#"你是 Oriwake 桌面操作规划器。把本次明确的操作请求转成最多六步 JSON 数组，只输出数组。
 每步包含 op 和 label，带文字的步骤再包含 text。第一步可用 open 打开或 switch 切换到运行中的应用，label 复制用户说出的应用名，泛指用来上网的浏览器时填“默认浏览器”。
 后续可用 find 定位、wait 等待、press 点击、enable 勾选、disable 取消勾选，label 使用用户指定的控件原名；type 向字段填写文字，label 是字段名，text 原样复制用户给出的文字。
 用户要求搜索时，最后一步用 baidu：label 填浏览器（默认浏览器、Google Chrome 或 Safari），text 填搜索词；用户说“随便搜”“任意内容”时可自选一个简短常见的搜索词。
@@ -143,7 +143,7 @@ pub fn introduction(goal: &str) -> Option<&'static str> {
             .is_some_and(|(_, tail)| tail.trim().starts_with("你个") && !wants_action(tail.trim())))
     {
         return Some(
-            "我是 WaLi，你的 Mac 桌面助手。你可以直接说“在桌面新建文本文件，写入你好”或“打开我的浏览器”。点击、勾选和填写会直接执行，随时可以让我停止。",
+            "我是 Oriwake，你的 Mac 桌面助手。你可以直接说“在桌面新建文本文件，写入你好”或“打开我的浏览器”。点击、勾选和填写会直接执行，随时可以让我停止。",
         );
     }
     None

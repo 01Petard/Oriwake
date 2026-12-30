@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
 
 jobs:
-  release:
+  build:
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -23,8 +23,45 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+          targets: ${{ matrix.target }}
+
+      - name: cache cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: check source
+        run: |
+          cargo fmt --check
+          cargo test --locked
+
+      - name: select signing mode
+        env:
+          HAS_CERT: ${{ secrets.APPLE_CERTIFICATE != '' }}
+          HAS_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY != '' }}
+          HAS_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
+          HAS_APPLE_ID: ${{ secrets.APPLE_ID != '' }}
+          HAS_TEAM: ${{ secrets.APPLE_TEAM_ID != '' }}
+          HAS_APP_PASSWORD: ${{ secrets.APPLE_PASSWORD != '' }}
+        run: |
+          case "$HAS_CERT:$HAS_IDENTITY:$HAS_PASSWORD:$HAS_APPLE_ID:$HAS_TEAM:$HAS_APP_PASSWORD" in
+            true:true:true:true:true:true) echo "NOTARIZE=true" >> "$GITHUB_ENV" ;;
+            false:false:false:false:false:false) echo "NOTARIZE=false" >> "$GITHUB_ENV" ;;
+            *) echo "::error::Incomplete Apple signing credentials"; exit 1 ;;
+          esac
 
       - name: setup macOS keychain
+        if: env.NOTARIZE == 'true'
+        env:
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
 
@@ -37,8 +74,12 @@ jobs:
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
 
           # 导入证书（包含私钥的 .p12）
-          (echo "${{ secrets.APPLE_CERTIFICATE }}" | base64 --decode > certificate.p12) || (echo "${{ secrets.APPLE_CERTIFICATE }}" | base64 -D > certificate.p12)
-          security import certificate.p12 -k "$KEYCHAIN_PATH" -P "${{ secrets.APPLE_CERTIFICATE_PASSWORD }}" -T /usr/bin/codesign -T /usr/bin/security -A
+          umask 077
+          : "${CERTIFICATE:?missing APPLE_CERTIFICATE}" "${SIGNING_IDENTITY:?missing APPLE_SIGNING_IDENTITY}"
+          CERT_FILE="$(mktemp "$RUNNER_TEMP/oriwake-cert.XXXXXX")"
+          trap 'rm -f "$CERT_FILE"' EXIT
+          printf '%s' "$CERTIFICATE" | base64 -D > "$CERT_FILE"
+          security import "$CERT_FILE" -k "$KEYCHAIN_PATH" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
 
           # 重要：设置钥匙串分区列表，授予 codesign 访问权限
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
@@ -48,29 +89,27 @@ jobs:
           security default-keychain -s "$KEYCHAIN_PATH"
 
           # 校验：必须至少有一个可用的 codesigning identity，并且与 APPLE_SIGNING_IDENTITY 匹配
-          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
-          security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -Fq "${{ secrets.APPLE_SIGNING_IDENTITY }}" || (echo "APPLE_SIGNING_IDENTITY not found in imported keychain identities." && exit 1)
-
-      - name: install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: cache cargo build
-        uses: Swatinem/rust-cache@v2
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -F -- "$SIGNING_IDENTITY" >/dev/null || (echo "APPLE_SIGNING_IDENTITY not found in imported keychain identities." && exit 1)
 
       # build.sh 完成 cargo build、应用打包、Developer ID 签名。
       # CODESIGN_HARDENED=1 启用 hardened runtime + 安全时间戳（公证必需）。
       - name: build and sign app
         env:
-          CODESIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          CODESIGN_HARDENED: '1'
+          CODESIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
+          CODESIGN_HARDENED: ${{ env.NOTARIZE == 'true' && '1' || '0' }}
         run: bash scripts/build.sh
+
+      - name: remove temporary signing keychain
+        if: always() && env.NOTARIZE == 'true'
+        run: |
+          if [[ -f "$RUNNER_TEMP/app-signing.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db"
+          fi
 
       - name: verify signing
         run: |
-          codesign --verify --strict --deep dist/WaLi-Skydive.app
-          codesign -d -vv dist/WaLi-Skydive.app
+          codesign --verify --strict --deep dist/Oriwake.app
+          lipo dist/Oriwake.app/Contents/MacOS/oriwake -verify_arch "${{ matrix.target == 'aarch64-apple-darwin' && 'arm64' || 'x86_64' }}"
 
       - name: extract version
         run: |
@@ -84,10 +123,11 @@ jobs:
       # 公证前先压缩；notarytool 接受 zip。ditto 保留签名与符号链接。
       - name: zip app for notarization
         run: |
-          ditto -c -k --keepParent dist/WaLi-Skydive.app \
-              "WaLi-Skydive-${VERSION}-macos-${{ matrix.suffix }}.zip"
+          ditto -c -k --keepParent dist/Oriwake.app \
+              "Oriwake-${VERSION}-macos-${{ matrix.suffix }}.zip"
 
       - name: notarize and staple
+        if: env.NOTARIZE == 'true'
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
@@ -95,7 +135,7 @@ jobs:
         run: |
           set -euo pipefail
           # 注意：notarytool 对 Invalid 状态也可能 exit 0，必须显式检查 status。
-          OUTPUT=$(xcrun notarytool submit "WaLi-Skydive-${VERSION}-macos-${{ matrix.suffix }}.zip" \
+          OUTPUT=$(xcrun notarytool submit "Oriwake-${VERSION}-macos-${{ matrix.suffix }}.zip" \
               --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait 2>&1) || true
           echo "$OUTPUT"
           if ! echo "$OUTPUT" | grep -q "status: Accepted"; then
@@ -107,35 +147,53 @@ jobs:
               fi
               exit 1
           fi
-          xcrun stapler staple dist/WaLi-Skydive.app
-          xcrun stapler validate dist/WaLi-Skydive.app
-          spctl -a -t exec -vv dist/WaLi-Skydive.app
+          xcrun stapler staple dist/Oriwake.app
+          xcrun stapler validate dist/Oriwake.app
+          spctl -a -t exec -vv dist/Oriwake.app
           # 重新打包盖过章的 .app
-          ditto -c -k --keepParent dist/WaLi-Skydive.app \
-              "WaLi-Skydive-${VERSION}-macos-${{ matrix.suffix }}.zip"
+          rm -f "Oriwake-${VERSION}-macos-${{ matrix.suffix }}.zip"
+          ditto -c -k --keepParent dist/Oriwake.app \
+              "Oriwake-${VERSION}-macos-${{ matrix.suffix }}.zip"
 
-      - name: extract release notes
-        if: env.VERSION
-        run: |
-          LAST_TAG="$(git describe --tags --abbrev=0 --match 'v*' --exclude "$GITHUB_REF_NAME" 2>/dev/null || true)"
-          if [[ -n "$LAST_TAG" ]]; then
-              BODY=$(git log "$LAST_TAG"..HEAD --pretty='- %h %s')
-          else
-              BODY=$(git log -n 10 --pretty='- %h %s')
-          fi
-          {
-              echo "body<<NOTES_EOF"
-              echo "$BODY"
-              echo "NOTES_EOF"
-          } >> "$GITHUB_OUTPUT"
-        id: notes
-
-      - name: create GitHub release
-        uses: softprops/action-gh-release@v2
+      - name: stage verified package
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: v${{ env.VERSION }}
-          name: WaLi-Skydive v${{ env.VERSION }}
-          body: ${{ steps.notes.outputs.body }}
-          draft: false
-          prerelease: false
-          files: WaLi-Skydive-${{ env.VERSION }}-macos-${{ matrix.suffix }}.zip
+          name: macos-${{ matrix.suffix }}
+          path: Oriwake-${{ env.VERSION }}-macos-${{ matrix.suffix }}.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: macos-*
+          merge-multiple: true
+      - name: publish both architectures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTARIZED: ${{ secrets.APPLE_CERTIFICATE != '' }}
+        run: |
+          set -euo pipefail
+          version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+          tag="v$version"
+          files=("Oriwake-$version-macos-arm64.zip" "Oriwake-$version-macos-intel.zip")
+          for file in "${files[@]}"; do unzip -tq "$file"; done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          if [[ "$NOTARIZED" == true ]]; then
+            note="安装包已通过 Apple 公证。"
+          else
+            note="安装包使用临时签名，未经 Apple 公证。macOS 可能阻止首次启动。"
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" SHA256SUMS.txt --clobber
+          else
+            gh release create "$tag" "${files[@]}" SHA256SUMS.txt --target "$GITHUB_SHA" \
+              --title "Oriwake $tag" --notes "$note" --generate-notes
+          fi

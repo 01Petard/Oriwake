@@ -1,5 +1,5 @@
 // [INPUT]: 顺序记录的Fact。
-// [OUTPUT]: 重放会话事实并重建进度。
+// [OUTPUT]: 重放已生效的目标、工具证据和未完成状态。
 // [POS]: 由 conversation/session.rs 装配。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -192,6 +192,9 @@ impl Projection {
                     goal: goal.clone(),
                     ..TaskState::default()
                 };
+            }
+            Fact::Route { action, text } if action == "applied" && !state.ended => {
+                state.goal = clip(text, MAX_TEXT);
             }
             Fact::ToolCall { name, arguments } => {
                 state.last_call = Some(clip(&format!("{name} {arguments}"), 160));

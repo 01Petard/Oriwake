@@ -453,7 +453,7 @@ impl AgentBridge {
                 && action
                 && result.is_ok()
                 && !(name == "key_press" && read_content_requested(args) && args["expected_text"].is_string()),
-            launch,
+            launch.then_some(name),
             expected,
         );
         if let Ok((view, _)) = &observed

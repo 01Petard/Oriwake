@@ -471,6 +471,11 @@ fn off_window_and_zero_size_text_are_excluded() {
 
 #[test]
 fn only_window_readiness_errors_are_retryable() {
+    for tool in ["open_url", "browser_search"] {
+        assert!(launch_budget(Some(tool)) > Duration::from_secs(10));
+    }
+    assert_eq!(launch_budget(Some("open_app")), Duration::from_secs(5));
+    assert!(launch_budget(None).is_zero());
     assert!(retryable_view_error(
         "[BLOCKED_WINDOW_NOT_READY] 目标应用没有可操作的窗口"
     ));

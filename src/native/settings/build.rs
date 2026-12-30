@@ -1,5 +1,5 @@
 // [INPUT]: 原生控件与设置快照。
-// [OUTPUT]: 构造内容模型、语音和授权面板。
+// [OUTPUT]: 构造通用、模型、语音、权限与数据四页。
 // [POS]: 由 native/settings.rs 装配。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -14,9 +14,14 @@ impl Settings {
         card(root, rect(side - 0.5, 8., 0.5, CONFIG - 16.), line(), 0., false);
         icon(root, d, "返回", 18, rect(10., 500., 34., 38.), "chevron.left");
         label(root, "设置", rect(50., 506., 74., 26.), 18., true);
-        let nav = [("模型设置", "cpu", 40isize), ("授权设置", "lock.shield", 41isize)];
-        let mut tab_bgs = [NIL; 2];
-        let mut tabs = [NIL; 2];
+        let nav = [
+            ("通用", "slider.horizontal.3", 77isize),
+            ("模型", "cpu", 40),
+            ("语音", "waveform", 78),
+            ("权限与数据", "lock.shield", 41),
+        ];
+        let mut tab_bgs = [NIL; 4];
+        let mut tabs = [NIL; 4];
         for (i, (title, symbol_name, tag)) in nav.into_iter().enumerate() {
             let y = 440. - i as f64 * 46.;
             let item = group(root, rect(10., y, 120., 40.));
@@ -33,31 +38,50 @@ impl Settings {
         }
         let version = label(
             root,
-            concat!("WaLi  ", env!("CARGO_PKG_VERSION")),
+            concat!("Oriwake  ", env!("CARGO_PKG_VERSION")),
             rect(21., 17., 110., 20.),
             11.5,
             false,
         );
         tint(version, muted());
+        let general = group(root, rect(side, 0., WIDTH, CONFIG));
+        label(general, "通用", rect(22., 506., 220., 26.), 18., true);
+        let panel = group(general, rect(22., 322., 492., 168.));
+        card(panel, rect(0., 0., 492., 168.), paper(), 16., true);
+        let pin = toggle(panel, d, "窗口置顶", "关闭后，其他应用可以遮住 Oriwake。", 110., "pin");
+        let _: () = msg_send![pin, setTag:803isize];
+        for (y, title, detail) in [(68., "唤出面板", "⌃ ⇧ 空格"), (18., "悬浮条复位", "双击悬浮条背景")]
+        {
+            card(panel, rect(16., y + 35., 460., 1.), line(), 0., false);
+            label(panel, title, rect(18., y, 240., 22.), 13., true);
+            label(panel, detail, rect(353., y, 130., 22.), 13., false);
+        }
+        label(general, "说到一半，随时改口。", rect(24., 264., 450., 28.), 17., true);
+        for (i, (title, detail)) in [
+            ("改当前", "“改到两分十秒”"),
+            ("排下一项", "“做完再打开计算器”"),
+            ("只停朗读", "“别念了”"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let y = 217. - i as f64 * 42.;
+            card(general, rect(22., y, 88., 28.), wash(), 14., false);
+            let tag = label(general, title, rect(22., y + 4., 88., 20.), 12., true);
+            center(tag);
+            tint(tag, accent());
+            label(general, detail, rect(123., y + 2., 350., 24.), 14., false);
+        }
+        pill(general, d, "关于 Oriwake", 805, rect(22., 19., 133., 34.), false);
         let model_page = group(root, rect(side, 0., WIDTH, CONFIG));
         let w = model_page;
-        label(w, "模型设置", rect(22., 506., 220., 26.), 18., true);
-        let content = group(w, rect(22., 292., 492., 198.));
-        card(content, rect(0., 0., 492., 198.), paper(), 16., true);
-        let blue: Obj = msg_send![class!(NSColor), systemBlueColor];
-        card(content, rect(16., 151., 32., 32.), wash(), 9., false);
-        symbol(content, "cpu", rect(23., 158., 18., 18.), blue);
-        label(content, "内容模型", rect(58., 167., 230., 21.), 15., true);
-        label(
-            content,
-            "处理文字问答与桌面任务",
-            rect(58., 150., 240., 17.),
-            11.5,
-            false,
-        );
-
+        label(w, "模型设置", rect(24., 506., 220., 26.), 18., true);
+        label(w, "服务商", rect(26., 464., 125., 21.), 13., true);
+        card(w, rect(324., 458., 186., 34.), wash(), 9., false);
         let pop: Retained<AnyObject> = msg_send![class!(NSPopUpButton), new];
-        let preset = add(content, Retained::as_ptr(&pop) as Obj, rect(317., 152., 160., 32.));
+        let preset = add(w, Retained::as_ptr(&pop) as Obj, rect(332., 459., 170., 32.));
+        let _: () = msg_send![preset,setBordered:Bool::NO];
+        typeface(preset, 14., 0.);
         for (name, _, _) in PROVIDERS {
             let _: () = msg_send![preset,addItemWithTitle:&*ns(name)];
         }
@@ -67,35 +91,35 @@ impl Settings {
         let _: () = msg_send![preset,setTarget:d];
         let _: () = msg_send![preset,setAction:sel!(act:)];
 
-        for y in [142., 94., 61.] {
-            card(content, rect(16., y, 460., 1.), line(), 0., false);
-        }
-        for (title, y) in [("API Host", 115.), ("API Key", 67.), ("Model", 35.)] {
-            label(content, title, rect(18., y, 84., 21.), 13., true);
+        for (title, y) in [("接口地址", 385.), ("API Key", 282.), ("模型 ID", 202.)] {
+            label(w, title, rect(26., y + 42., 180., 20.), 13., true);
+            card(w, rect(26., y, 484., 38.), paper(), 10., true);
         }
         let host = plain(
-            content,
+            w,
             "API Host",
             "https://example.com/v1",
-            rect(108., 115., 367., 22.),
+            rect(37., 393., 462., 22.),
             false,
         );
-        let preview = label(content, "", rect(108., 96., 367., 18.), 11., false);
+        let preview = label(w, "", rect(27., 362., 482., 18.), 11.5, false);
         let _: () = msg_send![preview,setLineBreakMode:5usize];
         let key = plain(
-            content,
+            w,
             "API Key",
             "留空沿用此地址的钥匙串密钥",
-            rect(108., 66., 300., 22.),
+            rect(37., 290., 392., 22.),
             false,
         );
-        let eye = icon(content, d, "查看密钥", 44, rect(414., 64., 30., 26.), "eye");
-        icon(content, d, "复制密钥", 45, rect(444., 64., 30., 26.), "doc.on.doc");
+        let eye = icon(w, d, "查看密钥", 44, rect(436., 285., 32., 32.), "eye");
+        glyph(eye, "eye", "查看密钥", 14., muted());
+        let copy = icon(w, d, "复制密钥", 45, rect(470., 285., 32., 32.), "doc.on.doc");
+        glyph(copy, "doc.on.doc", "复制密钥", 14., muted());
         let model = plain(
-            content,
+            w,
             "Model",
             "输入模型 ID 或从列表选择",
-            rect(108., 34., 247., 22.),
+            rect(37., 210., 370., 22.),
             false,
         );
         for f in [host, key, model] {
@@ -103,12 +127,41 @@ impl Settings {
         }
         let _: () = msg_send![host,setNextKeyView:key];
         let _: () = msg_send![key,setNextKeyView:model];
-        let fetch = pill(content, d, "拉取模型", 21, rect(360., 31., 116., 27.), false);
-        let test = pill(content, d, "测试模型连接", 8, rect(16., 5., 116., 25.), false);
-        let tip = label(content, "", rect(144., 7., 332., 21.), 11.5, false);
+        card(w, rect(418., 211., 1., 20.), line(), 0., false);
+        let fetch = flat(w, d, "拉取模型", 21, rect(420., 205., 88., 32.));
+        let test = pill(w, d, "测试连接", 8, rect(26., 149., 100., 33.), false);
+        let tip = label(w, "", rect(138., 154., 372., 21.), 12., false);
         let _: () = msg_send![tip,setLineBreakMode:4usize];
 
-        let voice = group(w, rect(22., 65., 492., 211.));
+        let voice_page = group(root, rect(side, 0., WIDTH, CONFIG));
+        label(voice_page, "语音", rect(22., 506., 220., 26.), 18., true);
+        let voice = group(voice_page, rect(22., 279., 492., 211.));
+        label(voice_page, "打断与接续", rect(24., 223., 440., 24.), 15., true);
+        for (i, line) in [
+            "朗读中可以先叫一声「小奥」或「奥里」，再说新要求。",
+            "「暂停」会保留进度。「停止」会取消当前任务并暂停队列。",
+            "听写片段不会暂停任务。独立的新任务会排队。",
+        ]
+        .iter()
+        .enumerate()
+        {
+            label(
+                voice_page,
+                line,
+                rect(24., 188. - i as f64 * 26., 482., 22.),
+                13.,
+                false,
+            );
+        }
+        card(voice_page, rect(22., 53., 492., 1.), line(), 0., false);
+        label(
+            voice_page,
+            "模型与语音设置一起保存",
+            rect(25., 17., 300., 20.),
+            12.,
+            false,
+        );
+        pill(voice_page, d, "保存并使用", 7, rect(386., 9., 128., 36.), true);
         card(voice, rect(0., 0., 492., 211.), paper(), 16., true);
         let purple: Obj = msg_send![class!(NSColor), systemPurpleColor];
         card(voice, rect(16., 164., 32., 32.), wash(), 9., false);
@@ -219,13 +272,22 @@ impl Settings {
         let doubao_tip = label(doubao_panel, "", rect(18., 16., 456., 20.), 11.5, false);
         let _: () = msg_send![doubao_tip,setLineBreakMode:4usize];
 
+        for (i, detail) in [
+            "模型会收到当前指令、近期对话和必要的工具结果。",
+            "看屏时还会发送画面或识别出的文字。输入「数据流」查看完整清单。",
+        ]
+        .iter()
+        .enumerate()
+        {
+            label(w, detail, rect(26., 104. - i as f64 * 21., 484., 19.), 12., false);
+        }
         let catalog = Catalog::build(w, d);
-        card(w, rect(22., 53., 492., 1.), line(), 0., false);
-        symbol(w, "lock.fill", rect(24., 20., 13., 15.), muted());
-        label(w, "API Key 保存在本机钥匙串", rect(43., 17., 300., 20.), 12., false);
-        pill(w, d, "保存并使用", 7, rect(386., 9., 128., 36.), true);
+        card(w, rect(26., 64., 484., 1.), line(), 0., false);
+        symbol(w, "lock.fill", rect(26., 25., 13., 15.), muted());
+        label(w, "API Key 保存在本机钥匙串", rect(45., 22., 300., 20.), 12., false);
+        pill_tone(w, d, "保存并使用", 7, rect(394., 14., 116., 36.), ink(), paper());
         let auth = group(root, rect(side, 0., WIDTH, CONFIG));
-        label(auth, "授权设置", rect(22., 506., 220., 26.), 18., true);
+        label(auth, "权限与数据", rect(22., 506., 220., 26.), 18., true);
         pill(auth, d, "一键授权", 37, rect(404., 501., 110., 34.), true);
         let auth_hint = label(
             auth,
@@ -301,11 +363,18 @@ impl Settings {
             12.,
             false,
         );
+        label(
+            auth,
+            "历史保存在本机。输入「数据流清单」查看留存与外发项目。",
+            rect(22., 34., 492., 22.),
+            12.5,
+            false,
+        );
         hide(auth, true);
         let mut form = Self {
             view: root,
-            model_page,
-            auth_page: auth,
+            pages: [general, model_page, voice_page, auth],
+            pin,
             tab_bgs,
             tabs,
             tab: 0,

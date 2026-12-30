@@ -40,6 +40,9 @@ impl Channel {
 
 impl App {
     pub(super) fn task_progress(&self) -> String {
+        if self.guided_paused() {
+            return "任务已暂停，输入“继续”可恢复。".into();
+        }
         if let Some(job) = &self.job {
             format!(
                 "正在执行：{}\n当前阶段：{}。任务仍在继续，尚未收到最终完成回执。",
@@ -70,7 +73,7 @@ impl App {
             self.transcript.borrow_mut().end_parallel(index, "已打断");
             if !self.conversation.text.is_empty() {
                 self.remember_item(Item::Line(
-                    "WaLi · 对话".into(),
+                    "Oriwake · 对话".into(),
                     format!("{}\n\n_已打断_", self.conversation.text),
                 ));
             }
@@ -191,10 +194,10 @@ impl App {
                         .borrow_mut()
                         .finish_parallel(index, &self.conversation.model, usage, elapsed);
                 }
-                self.fragment("WaLi · 对话\n", true);
+                self.fragment("Oriwake · 对话\n", true);
                 self.append(&format!("{answer}\n\n"));
                 self.last_reply = Some(answer.clone());
-                self.remember_item(Item::Line("WaLi · 对话".into(), answer));
+                self.remember_item(Item::Line("Oriwake · 对话".into(), answer));
                 if self.settings.speak_enabled {
                     self.feed_reply("", true);
                 }
@@ -227,7 +230,7 @@ impl App {
         usage: crate::services::model::Usage,
         elapsed: f64,
     ) {
-        self.add("WaLi · 对话", answer);
+        self.add("Oriwake · 对话", answer);
         let mut transcript = self.transcript.borrow_mut();
         let index = transcript.last_index();
         transcript.finish_parallel(index, &self.profile.model, usage, elapsed);
@@ -321,16 +324,29 @@ impl App {
         assert!(self.resume_voice.is_some() && self.utterance.is_none());
         assert!(self.job.is_some() && next_token.check().is_ok());
         self.tx
-            .send(Event::Speech(self.mic, vec!["瓦力".into()], false))
+            .send(Event::Speech(self.mic, vec!["小奥".into()], false))
             .unwrap();
         self.tick();
         assert!(self.resume_voice.is_some() && self.utterance.is_none());
+        assert!(!self.input_router.busy() && next_token.check_write().is_ok());
         self.tx
-            .send(Event::Speech(self.mic, vec!["瓦力".into()], true))
+            .send(Event::Speech(self.mic, vec!["小奥".into()], true))
             .unwrap();
         self.tick();
         assert!(self.resume_voice.is_none() && self.utterance.is_none());
         assert!(self.job.is_some() && next_token.check().is_ok());
+        self.resume_voice = Some(Instant::now());
+        self.tx
+            .send(Event::Speech(self.mic, vec!["小奥，改成".into()], false))
+            .unwrap();
+        self.tick();
+        assert!(self.resume_voice.is_some() && self.input_router.partial() == Some("改成"));
+        assert!(next_token.check_write().is_ok());
+        self.tx
+            .send(Event::Speech(self.mic, vec!["小奥，别念了".into()], true))
+            .unwrap();
+        self.tick();
+        assert!(!self.input_router.busy() && next_token.check_write().is_ok());
         self.resume_voice = Some(Instant::now());
         self.submit("别读了".into());
         assert!(self.resume_voice.is_none());

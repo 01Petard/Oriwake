@@ -33,7 +33,7 @@ impl Ax {
         let mut expected_window: Option<Owned> = None;
         let result = loop {
             cancel.check()?;
-            // Retrying must never follow the user into another app. WaLi's own
+            // Retrying must never follow the user into another app. Oriwake's own
             // process is allowed because its overlay can briefly own focus.
             let front = active();
             if front != self.pid && front != std::process::id() as i32 {
@@ -117,7 +117,7 @@ impl Ax {
         if !ax_ready() {
             accessibility_ready();
             if !settled() {
-                return Err("[BLOCKED_PERMISSION_AX] 请在系统设置 → 隐私与安全性 → 辅助功能中启用 WaLi-Skydive；若已开启仍未生效，请点电脑权限里的「重启应用」".into());
+                return Err("[BLOCKED_PERMISSION_AX] 请在系统设置 → 隐私与安全性 → 辅助功能中启用 Oriwake；若已开启仍未生效，请点电脑权限里的「重启应用」".into());
             }
         }
         // The messaging timeout must absorb a throttled target: a locked

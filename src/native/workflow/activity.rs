@@ -98,7 +98,10 @@ pub(in crate::native) fn agent_activity(kind: &str, detail: &str, steps: &mut us
             };
             format!("第 {} 步 · {}", *steps, action)
         }
-        "智能体 · 结果" => format!("第 {} 步完成 · 判断下一步", (*steps).max(1)),
+        "智能体 · 结果" if detail.starts_with("工具执行失败") || detail.starts_with("[BLOCKED_") => {
+            format!("第 {} 步未完成 · 检查原因", (*steps).max(1))
+        }
+        "智能体 · 结果" => format!("第 {} 步返回 · 判断下一步", (*steps).max(1)),
         "智能体 · 补充" => "收到补充 · 调整执行".into(),
         "智能体 · 阶段" => detail.to_owned(),
         _ => clip(detail, 20),
@@ -113,7 +116,7 @@ fn agent_steps_read_as_operations() {
     );
     assert_eq!(
         agent_activity("智能体 · 结果", "关键词「今日天气」的搜索结果：…", &mut steps),
-        "第 1 步完成 · 判断下一步"
+        "第 1 步返回 · 判断下一步"
     );
     assert_eq!(
         agent_activity("智能体 · 阶段", "已取得浏览器资料 · 正在整理交付", &mut steps),

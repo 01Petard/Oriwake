@@ -1,5 +1,5 @@
 // [INPUT]: 可用工具和参数上限。
-// [OUTPUT]: 生成模型可见的JSON工具定义。
+// [OUTPUT]: 声明模型工具、编辑器选择与计划参数。
 // [POS]: 由 harness/mod.rs 装配。
 // [PROTOCOL]: Update this header on change, then check AGENTS.md
 
@@ -7,6 +7,8 @@ use super::*;
 
 // OpenAI-style function schemas offered to the model on every step.
 pub fn schemas() -> Value {
+    let browser = json!({"type":"string","enum":["默认浏览器","Microsoft Edge","Google Chrome","Safari"],"description":"未指定时使用系统默认浏览器"});
+    let editor = json!({"type":"string","description":"可选。仅用于代码文件或项目，填写 find_apps(keyword=IDE) 返回的本机编辑器全名。"});
     let read_text_max = crate::task::READ_TEXT_MAX;
     let func = |name: &str, description: &str, properties: Value, required: &[&str]| {
         json!({
@@ -25,6 +27,12 @@ pub fn schemas() -> Value {
     };
     json!([
         func(
+            "update_plan",
+            "展示剩余阶段。每项只写动作和可验证的目标，不写内部推理或敏感参数。此工具不会执行操作。",
+            json!({"steps":{"type":"array","minItems":1,"maxItems":6,"items":{"type":"string","minLength":1,"maxLength":32}}}),
+            &["steps"]
+        ),
+        func(
             "calculator_compute",
             "在 macOS 系统计算器计算一条完整四则运算算式；打开计算器，核对实际输入，再提交求值并读回主显示区。适用于用户明确要求使用计算器的运算，无需先 open_app。遇到无法验证的显示值会停止。",
             json!({"expression":{"type":"string","description":"完整四则算式，1 至 64 字符，支持数字、加减乘除、小数、括号"},
@@ -42,7 +50,7 @@ pub fn schemas() -> Value {
             "browser_search",
             "在默认浏览器中打开百度搜索页面，并自动尝试读取当前网页文字；如果回执已包含页面文字就不要重复 screen_read，只需展示搜索页时可凭提交回执结束。需要查阅资料且未读取到正文时再 screen_read，或读取页面中实际出现的链接。",
             json!({"query": {"type": "string", "description": "搜索关键词"},
-                "browser": {"type": "string", "enum": ["默认浏览器", "Google Chrome", "Safari"]}}),
+                "browser": browser}),
             &["query"]
         ),
         func(
@@ -53,20 +61,20 @@ pub fn schemas() -> Value {
         ),
         func(
             "open_url",
-            "在默认浏览器打开一个 http 或 https 网址。",
-            json!({"url": {"type": "string", "description": "完整网址"}}),
+            "在系统默认浏览器或用户指定的浏览器打开一个 http 或 https 网址。",
+            json!({"url": {"type": "string", "description": "完整网址"},"browser":browser}),
             &["url"]
         ),
         func(
             "open_file",
             "用 macOS 默认应用打开一个已存在的本机普通文件。path 只能来自用户或工具结果，不猜测路径。",
-            json!({"path": {"type": "string", "description": "绝对文件路径"}}),
+            json!({"path": {"type": "string", "description": "绝对文件路径"},"editor":editor}),
             &["path"]
         ),
         func(
             "open_folder",
             "在访达中打开一个已存在的本机文件夹。path 只能来自用户或工具结果，不猜测路径。",
-            json!({"path": {"type": "string", "description": "绝对文件夹路径"}}),
+            json!({"path": {"type": "string", "description": "绝对文件夹路径"},"editor":editor}),
             &["path"]
         ),
         func(
@@ -231,7 +239,7 @@ pub fn schemas() -> Value {
         ),
         func(
             "find_apps",
-            "按关键词查找本机已安装应用的实际名称，用来纠正口语化应用名。",
+            "按关键词查找本机已安装应用的实际名称，用来纠正口语化应用名。关键词 IDE 列出支持直接打开项目的已安装编辑器。",
             json!({"keyword": {"type": "string", "description": "应用名或其中几个字"}}),
             &["keyword"]
         ),
@@ -361,6 +369,21 @@ pub(super) fn browser_goal(goal: &str) -> bool {
     // maintaining a second, brittle phrase list here.
     browser
         && !needs_desktop_file(goal)
+        && ![
+            "在ide",
+            "用ide",
+            "vscode",
+            "vs code",
+            "xcode",
+            "intellij",
+            "本地项目",
+            "项目目录",
+            "本地代码",
+            "编辑器",
+            "调试项目",
+        ]
+        .iter()
+        .any(|word| lower.contains(word))
         && ![
             "文件夹",
             "访达",

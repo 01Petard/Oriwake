@@ -627,10 +627,17 @@ unsafe fn scan(pid: i32, cancel: &Cancel) -> Result<View, String> {
     Ok(view)
 }
 pub(in crate::native) fn read(pid: i32, cancel: &Cancel, wait: bool) -> Result<View, String> {
-    read_window(pid, cancel, wait, false)
+    read_window(pid, cancel, wait, Duration::ZERO)
 }
 
-fn read_window(pid: i32, cancel: &Cancel, wait: bool, launching: bool) -> Result<View, String> {
+fn launch_budget(tool: Option<&str>) -> Duration {
+    match tool {
+        Some("open_url" | "browser_search") => Duration::from_secs(20),
+        Some(_) => Duration::from_secs(5),
+        None => Duration::ZERO,
+    }
+}
+fn read_window(pid: i32, cancel: &Cancel, wait: bool, launch_wait: Duration) -> Result<View, String> {
     cancel.check()?;
     // Only a settled failure is a real permission problem; a single probe can
     // misfire while focus switches or a new app builds its window tree.
@@ -650,8 +657,7 @@ fn read_window(pid: i32, cancel: &Cancel, wait: bool, launching: bool) -> Result
                     && (start.elapsed() < VIEW_WINDOW_RETRY_BUDGET
                         // A splash screen can be visible before AX publishes a document.
                         // Only poll the original process. Never replay the launch.
-                        || (launching && e.contains("目标应用没有可操作的窗口")
-                            && start.elapsed() < Duration::from_secs(5))) =>
+                        || (e.contains("目标应用没有可操作的窗口") && start.elapsed() < launch_wait)) =>
             {
                 std::thread::sleep(Duration::from_millis(70));
                 continue;
@@ -689,8 +695,16 @@ fn read_window(pid: i32, cancel: &Cancel, wait: bool, launching: bool) -> Result
             view.stable = false;
             view.ready = false;
         }
-        if !view.still_current(pid, true, cancel)? {
-            if wait && start.elapsed() < VIEW_WINDOW_RETRY_BUDGET {
+        // 浏览器从空窗口切到页面时，最后一次焦点复核也会短暂读不到窗口。
+        let current = match view.still_current(pid, true, cancel) {
+            Err(e) if wait && retryable_view_error(&e) && start.elapsed() < launch_wait => {
+                std::thread::sleep(VIEW_POLL_INTERVAL);
+                continue;
+            }
+            result => result?,
+        };
+        if !current {
+            if wait && start.elapsed() < VIEW_WINDOW_RETRY_BUDGET.max(launch_wait) {
                 std::thread::sleep(Duration::from_millis(70));
                 continue;
             }
@@ -706,7 +720,7 @@ pub(in crate::native) fn after(
     cancel: &Cancel,
     prior: Option<&View>,
     posted: bool,
-    launching: bool,
+    launch_tool: Option<&str>,
     expected: Option<&str>,
 ) -> Result<(View, bool), String> {
     let start = Instant::now();
@@ -717,8 +731,8 @@ pub(in crate::native) fn after(
         let view = read_window(
             pid,
             cancel,
-            !posted || start.elapsed() < Duration::from_millis(100),
-            launching,
+            launch_tool.is_some() || !posted || start.elapsed() < Duration::from_millis(100),
+            launch_budget(launch_tool).saturating_sub(start.elapsed()),
         )?;
         let changed = prior.is_some_and(|old| {
             old.selection != view.selection
