@@ -1,5 +1,10 @@
+// [INPUT]: history::Store和会话快照。
+// [OUTPUT]: 展示、切换和编辑本机历史。
+// [POS]: 由 native/mod.rs 装配。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 use super::*;
-use crate::history::{Item, Record, Row, Store};
+use crate::conversation::history::{Item, Record, Row, Store};
 use island::*;
 use std::path::PathBuf;
 const PAGE: usize = 5;
@@ -67,22 +72,8 @@ impl Archive {
             rows.push((b, time, more, detail));
         }
         let tip = label(view, "", rect(24., 32., 336., 30.), 12., false);
-        let prev = icon(
-            view,
-            d,
-            "上一页",
-            52,
-            rect(414., 30., 38., 36.),
-            "chevron.left",
-        );
-        let next = icon(
-            view,
-            d,
-            "下一页",
-            53,
-            rect(472., 30., 38., 36.),
-            "chevron.right",
-        );
+        let prev = icon(view, d, "上一页", 52, rect(414., 30., 38., 36.), "chevron.left");
+        let next = icon(view, d, "下一页", 53, rect(472., 30., 38., 36.), "chevron.right");
         let actions = group(view, rect(22., 105., 490., 235.));
         label(
             actions,
@@ -93,23 +84,9 @@ impl Archive {
         );
         pill(actions, d, "保存名称", 55, rect(2., 139., 110., 36.), true);
         let pin = pill(actions, d, "置顶", 56, rect(121., 139., 98., 36.), false);
-        pill(
-            actions,
-            d,
-            "导出 Markdown",
-            57,
-            rect(228., 139., 146., 36.),
-            false,
-        );
+        pill(actions, d, "导出 Markdown", 57, rect(228., 139., 146., 36.), false);
         let delete = pill(actions, d, "删除", 58, rect(383., 139., 104., 36.), false);
-        let files = pill(
-            actions,
-            d,
-            "在访达中显示成果文件",
-            59,
-            rect(2., 80., 219., 36.),
-            false,
-        );
+        let files = pill(actions, d, "在访达中显示成果文件", 59, rect(2., 80., 219., 36.), false);
         flat(actions, d, "返回列表", 75, rect(0., 14., 94., 36.));
         hide(view, true);
         Self {
@@ -134,8 +111,7 @@ impl Archive {
     }
     fn store<T>(&self, f: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
         let mut db = self.db.borrow_mut();
-        f(db.as_mut()
-            .ok_or("本地历史不可用，当前对话仅在内存中保留")?)
+        f(db.as_mut().ok_or("本地历史不可用，当前对话仅在内存中保留")?)
     }
     pub(super) fn close_db(&self) {
         self.db.replace(None);
@@ -210,18 +186,15 @@ impl Archive {
 }
 impl App {
     pub(super) unsafe fn init_archive(&mut self) -> Result<(), String> {
-        let db = if launch_args().iter().skip(1).any(|a| {
-            a.starts_with("--check-")
-                || a.starts_with("--speech-")
-                || matches!(a.as_str(), "--smoke" | "--bench" | "--settings-preview")
-        }) {
-            Store::memory()?
-        } else {
-            let home = std::env::var_os("HOME").ok_or("未找到主目录")?;
-            Store::open(
-                &PathBuf::from(home).join("Library/Application Support/WaLi-Skydive/wali.db"),
-            )?
-        };
+        let db =
+            if cli_args().iter().skip(1).any(|a| {
+                a.starts_with("--check-") || matches!(a.as_str(), "--smoke" | "--bench" | "--settings-preview")
+            }) {
+                Store::memory()?
+            } else {
+                let home = std::env::var_os("HOME").ok_or("未找到主目录")?;
+                Store::open(&PathBuf::from(home).join("Library/Application Support/WaLi-Skydive/wali.db"))?
+            };
         self.archive.db.replace(Some(db));
         self.restore_archive()
     }
@@ -236,12 +209,16 @@ impl App {
         Ok(())
     }
     pub(super) unsafe fn persist_session_context_result(&self) -> Result<(), String> {
-        if self.demo.active || self.headless { return Ok(()); }
+        if self.demo.active || self.headless {
+            return Ok(());
+        }
         let context = self.session.checkpoint();
         self.archive.store(|store| store.checkpoint(&context))
     }
     pub(super) unsafe fn persist_session_context(&self) {
-        if let Err(error) = self.persist_session_context_result() { set(self.status, &error); }
+        if let Err(error) = self.persist_session_context_result() {
+            set(self.status, &error);
+        }
     }
     pub(super) unsafe fn remember_item(&self, item: Item) {
         if self.demo.active || self.headless {
@@ -278,10 +255,9 @@ impl App {
         for item in &record.items {
             match item {
                 Item::Line(who, msg) => {
-                    pending = crate::outcome::TaskOutcome::from_label(who).is_none()
-                        && who != "已停止";
+                    pending = crate::desktop::outcome::TaskOutcome::from_label(who).is_none() && who != "已停止";
                     if who == "智能体 · 调用"
-                        && let Some(query) = crate::research::logged_query(msg)
+                        && let Some(query) = crate::services::research::logged_query(msg)
                     {
                         self.last_search = Some(query);
                     }
@@ -362,11 +338,7 @@ impl App {
                 self.archive.paint()?;
             }
             60..=64 => {
-                if let Some(row) = self
-                    .archive
-                    .list
-                    .get(self.archive.offset + (tag - 60) as usize)
-                {
+                if let Some(row) = self.archive.list.get(self.archive.offset + (tag - 60) as usize) {
                     self.load_chat(row.id)?
                 }
             }
@@ -377,9 +349,7 @@ impl App {
                     return Ok(());
                 };
                 match tag {
-                    55 => self
-                        .archive
-                        .store(|db| db.rename(id, &text(self.archive.field)))?,
+                    55 => self.archive.store(|db| db.rename(id, &text(self.archive.field)))?,
                     56 => self.archive.store(|db| db.pin(id))?,
                     58 => {
                         if !self.archive.confirm {
@@ -410,8 +380,7 @@ impl App {
                         }
                         let urls: Obj = msg_send![class!(NSMutableArray), array];
                         for p in files {
-                            let url: Obj =
-                                msg_send![class!(NSURL),fileURLWithPath:&*ns(&p.to_string_lossy())];
+                            let url: Obj = msg_send![class!(NSURL),fileURLWithPath:&*ns(&p.to_string_lossy())];
                             let _: () = msg_send![urls,addObject:url];
                         }
                         let ws: Obj = msg_send![class!(NSWorkspace), sharedWorkspace];
@@ -456,7 +425,7 @@ fn write_markdown(r: &Record, root: &std::path::Path) -> Result<PathBuf, String>
             content.push_str(&format!("\n## {role}\n\n{msg}\n"));
         }
     }
-    let draft = crate::document::Draft {
+    let draft = crate::documents::document::Draft {
         title: "WaLi 对话".into(),
         content,
         ext: String::new(),
@@ -478,11 +447,7 @@ fn export_and_locate_recorded_files() {
     };
     let path = write_markdown(&record, &root).unwrap();
     let exported = std::fs::read_to_string(&path).unwrap();
-    assert!(
-        exported.contains("## WaLi")
-            && exported.contains("生成文档")
-            && !exported.contains("private context")
-    );
+    assert!(exported.contains("## WaLi") && exported.contains("生成文档") && !exported.contains("private context"));
     record.items.push(Item::File(path.clone()));
     assert_eq!(existing_files(&record), std::slice::from_ref(&path));
     std::fs::remove_file(path).unwrap();

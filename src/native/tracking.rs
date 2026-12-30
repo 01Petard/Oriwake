@@ -1,6 +1,11 @@
+// [INPUT]: 屏幕采样和窗口身份。
+// [OUTPUT]: 定位并跟踪蓝色圆形目标。
+// [POS]: 由 native/mod.rs 装配。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 use super::*;
-use crate::coordinator::{ActionOutcome, ObservationSnapshot};
-use crate::performance::Span;
+use crate::desktop::coordinator::{ActionOutcome, ObservationSnapshot};
+use crate::diagnostics::performance::Span;
 use crate::task::{ActionGuard, Cancel, Notice};
 use std::time::Duration;
 
@@ -132,15 +137,9 @@ fn wait_capture(tx: &UiSender, id: u64, cancel: &Cancel) -> Result<(), String> {
     }
 }
 
-fn verify_window(
-    pid: i32,
-    window: controls::pilot::CgWindow,
-    cancel: &Cancel,
-) -> Result<(), String> {
+fn verify_window(pid: i32, window: controls::pilot::CgWindow, cancel: &Cancel) -> Result<(), String> {
     cancel.check()?;
-    if unsafe { navigation::screen_locked() }
-        || controls::pilot::tracking_window(pid) != Some(window)
-    {
+    if unsafe { navigation::screen_locked() } || controls::pilot::tracking_window(pid) != Some(window) {
         return Err("目标窗口或前台应用已变化，连续点击已停止".into());
     }
     Ok(())
@@ -214,12 +213,8 @@ fn track(
 
         after = watermark;
         loop {
-            let Some(later) = video::Reference::next_window_frame(
-                after.capture,
-                after.sequence,
-                start + FEEDBACK_TIMEOUT,
-                cancel,
-            )?
+            let Some(later) =
+                video::Reference::next_window_frame(after.capture, after.sequence, start + FEEDBACK_TIMEOUT, cancel)?
             else {
                 return Err(format!(
                     "已核实 {verified}/{count} 次。最后一次点击后未能核实目标消失，已停止"
@@ -256,13 +251,9 @@ fn track(
         )));
     }
     if verified == count {
-        Ok(format!(
-            "已点击 {verified} 次蓝色圆形，逐次核实点击后目标消失。"
-        ))
+        Ok(format!("已点击 {verified} 次蓝色圆形，逐次核实点击后目标消失。"))
     } else {
-        Err(format!(
-            "已核实 {verified}/{count} 次。等待新位置目标超时，已停止"
-        ))
+        Err(format!("已核实 {verified}/{count} 次。等待新位置目标超时，已停止"))
     }
 }
 

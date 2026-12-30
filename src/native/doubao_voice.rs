@@ -1,3 +1,8 @@
+// [INPUT]: 豆包音频事件与工具调用。
+// [OUTPUT]: 核对最终转写并委派桌面任务。
+// [POS]: 由 native/mod.rs 装配。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 // 豆包端到端实时语音（Seeduplex）在桌面端的接入层：
 // 麦克风采集与回声消除在 voice::listen_doubao，网络会话在 realtime::doubao，
 // 这里把会话事件接到现有 UI / 任务执行器上，并用函数调用让语音模型驱动电脑操作。
@@ -9,7 +14,7 @@ pub(super) struct PendingTool {
     turn: u64,
     instruction: String,
     started: Instant,
-    task: Option<crate::coordinator::TaskId>,
+    task: Option<crate::desktop::coordinator::TaskId>,
 }
 
 #[derive(Clone, Copy, serde::Deserialize, Debug, PartialEq, Eq)]
@@ -127,9 +132,9 @@ impl VoiceTurn {
                 *pending = Some(call);
                 None
             }
-            Self::Transcribed { text, .. } if !same_utterance(text, &call.instruction) => Some(
-                Err("桌面指令与本轮语音转写不一致，未执行。请让用户重新说一遍。"),
-            ),
+            Self::Transcribed { text, .. } if !same_utterance(text, &call.instruction) => {
+                Some(Err("桌面指令与本轮语音转写不一致，未执行。请让用户重新说一遍。"))
+            }
             Self::Transcribed { .. } => {
                 let Self::Transcribed { text, local_result } = std::mem::take(self) else {
                     unreachable!();
@@ -149,7 +154,7 @@ impl VoiceTurn {
 }
 
 impl App {
-    // 当前麦克风会话就是豆包全双工（而不是本地听写）。
+    // 当前麦克风会话就是豆包全双工（而不是系统听写）。
     pub(super) fn doubao_live(&self) -> bool {
         self.voice.as_ref().is_some_and(|v| v.is_doubao())
     }
@@ -174,20 +179,14 @@ impl App {
                 | VoiceEvent::ReplyTextDone(_)
                 | VoiceEvent::Audio { .. }
                 | VoiceEvent::ResponseDone
-        ) && matches!(
-            &self.doubao_turn,
-            VoiceTurn::Transcribed {
-                local_result: None,
-                ..
-            }
-        ) && !self.voice_routing.reviewed
+        ) && matches!(&self.doubao_turn, VoiceTurn::Transcribed { local_result: None, .. })
+            && !self.voice_routing.reviewed
         {
             self.review_doubao_turn();
             if let VoiceEvent::Audio { samples, .. } = &event {
                 self.voice_routing.samples += samples.len();
             }
-            if self.voice_routing.samples > 24_000 * 30 || self.voice_routing.buffered.len() >= 4096
-            {
+            if self.voice_routing.samples > 24_000 * 30 || self.voice_routing.buffered.len() >= 4096 {
                 self.voice_route_decision(
                     self.voice_routing.turn,
                     self.session.revision,
@@ -203,10 +202,7 @@ impl App {
                 self.doubao_ready = true;
                 self.last_input = Instant::now();
                 self.doubao_text.clear();
-                set(
-                    self.status,
-                    "豆包实时语音已连接 · 直接说话即可对话或操作电脑",
-                );
+                set(self.status, "豆包实时语音已连接 · 直接说话即可对话或操作电脑");
             }
             VoiceEvent::UserStarted => {
                 self.doubao_close_turn();
@@ -229,16 +225,14 @@ impl App {
                 let shown: String = text.chars().take(60).collect();
                 self.session.journal().record(
                     self.job.as_ref().map(|job| job.task_id.get()),
-                    crate::session::events::Fact::Input {
+                    crate::conversation::session::events::Fact::Input {
                         source: "doubao".into(),
                         text: text.clone(),
                     },
                 );
                 self.add("你", &text);
                 set(self.status, &format!("已听到：{shown}"));
-                let local_result = self
-                    .doubao_local_control(&text)
-                    .map(LocalVoiceResult::Finished);
+                let local_result = self.doubao_local_control(&text).map(LocalVoiceResult::Finished);
                 self.doubao_turn = VoiceTurn::Transcribed { text, local_result };
                 if let Some(call) = pending {
                     self.doubao_match_call(call);
@@ -291,13 +285,7 @@ impl App {
             VoiceEvent::ResponseDone => {
                 // A completed desktop response may arrive while the next
                 // turn is still listening or waiting for its tool call.
-                if matches!(
-                    self.doubao_turn,
-                    VoiceTurn::Transcribed {
-                        local_result: None,
-                        ..
-                    }
-                ) {
+                if matches!(self.doubao_turn, VoiceTurn::Transcribed { local_result: None, .. }) {
                     self.doubao_close_turn();
                 }
                 self.doubao_text.clear();
@@ -343,13 +331,12 @@ impl App {
         else {
             return;
         };
-        let input =
-            serde_json::json!({"本轮原话": text, "近期对话": self.session.recent(2)}).to_string();
+        let input = serde_json::json!({"本轮原话": text, "近期对话": self.session.recent(2)}).to_string();
         let profile = self.profile.clone();
         let tx = self.tx.clone();
         let revision = self.session.revision;
         let turn = self.voice_routing.turn;
-        self.voice_routing.request = Some(crate::model::spawn(async move {
+        self.voice_routing.request = Some(crate::services::model::spawn(async move {
             let result = tokio::time::timeout(std::time::Duration::from_secs(10), profile.answer(
                 "判断用户本轮是在委托电脑智能体执行任务或继续操作，还是只需语音聊天。结合近期对话理解指代，只有本轮原话可以授权任务。知识咨询、假设和询问操作方法属于 chat；要求实际查询、打开或修改属于 desktop。不确定选 chat。仅输出 JSON，route 取 desktop 或 chat。",
                 &input)).await.map_err(|_| "等待执行模型分流超时".to_owned())
@@ -358,12 +345,7 @@ impl App {
         }));
     }
 
-    pub(super) unsafe fn voice_route_decision(
-        &mut self,
-        turn: u64,
-        revision: u64,
-        result: Result<VoiceRoute, String>,
-    ) {
+    pub(super) unsafe fn voice_route_decision(&mut self, turn: u64, revision: u64, result: Result<VoiceRoute, String>) {
         if self.voice_routing.turn != turn || self.voice_routing.request.is_none() {
             return;
         }
@@ -390,7 +372,7 @@ impl App {
         };
         self.session.journal().record(
             None,
-            crate::session::events::Fact::Route {
+            crate::conversation::session::events::Fact::Route {
                 action: format!("doubao_{action}"),
                 text: instruction.clone(),
             },
@@ -426,14 +408,12 @@ impl App {
             VoiceTurn::Closed => self.doubao_tool.as_ref().and_then(|pending| pending.task),
             _ => None,
         };
-        self.job
-            .as_ref()
-            .is_some_and(|job| task == Some(job.task_id))
+        self.job.as_ref().is_some_and(|job| task == Some(job.task_id))
     }
 
     unsafe fn doubao_local_control(&mut self, transcript: &str) -> Option<String> {
-        use crate::intent::Act;
-        let act = crate::intent::classify(transcript);
+        use crate::conversation::intent::Act;
+        let act = crate::conversation::intent::classify(transcript);
         let active = self.job.is_some() || self.suspended.is_some();
         if matches!(act, Act::Stop) {
             self.stop_task();
@@ -443,7 +423,7 @@ impl App {
                 let status = text(self.status);
                 self.doubao_return_pending(&status);
             }
-        } else if self.approval_pending() && crate::approval::is_confirmation(transcript) {
+        } else if self.approval_pending() && crate::desktop::approval::is_confirmation(transcript) {
             self.route_input(transcript.to_owned(), true);
         } else if active {
             self.route_during_task(transcript.to_owned());
@@ -505,19 +485,11 @@ impl App {
         let (instruction, local_result) = match result {
             Ok(matched) => matched,
             Err(reason) => {
-                if matches!(
-                    self.doubao_turn,
-                    VoiceTurn::Transcribed {
-                        local_result: None,
-                        ..
-                    }
-                ) && !self.voice_routing.reviewed
+                if matches!(self.doubao_turn, VoiceTurn::Transcribed { local_result: None, .. })
+                    && !self.voice_routing.reviewed
                 {
                     self.review_doubao_turn();
-                    self.doubao_reply(
-                        &call_id,
-                        "工具参数未通过核对。本机正在独立判断本轮语音，请等待结果。",
-                    );
+                    self.doubao_reply(&call_id, "工具参数未通过核对。本机正在独立判断本轮语音，请等待结果。");
                 } else {
                     self.doubao_reply(&call_id, reason);
                 }
@@ -579,12 +551,7 @@ impl App {
 
     // 把本机任务结果回传给豆包，触发它继续说话；没有待回传调用时为空操作。
     pub(super) unsafe fn doubao_complete_tool(&mut self) {
-        if self.job.is_some()
-            || !self
-                .doubao_tool
-                .as_ref()
-                .is_some_and(|pending| pending.task.is_none())
-        {
+        if self.job.is_some() || !self.doubao_tool.as_ref().is_some_and(|pending| pending.task.is_none()) {
             return;
         }
         let output = self
@@ -599,17 +566,13 @@ impl App {
         self.doubao_return_pending(&output);
     }
 
-    pub(super) fn doubao_owns_job(&self, task: crate::coordinator::TaskId) -> bool {
+    pub(super) fn doubao_owns_job(&self, task: crate::desktop::coordinator::TaskId) -> bool {
         self.doubao_tool
             .as_ref()
             .is_some_and(|pending| pending.task == Some(task))
     }
 
-    pub(super) unsafe fn doubao_finish_job(
-        &mut self,
-        task: crate::coordinator::TaskId,
-        output: &str,
-    ) {
+    pub(super) unsafe fn doubao_finish_job(&mut self, task: crate::desktop::coordinator::TaskId, output: &str) {
         if self
             .doubao_tool
             .as_ref()
@@ -634,9 +597,7 @@ impl App {
         if let Some(pending) = &self.doubao_tool
             && pending.started.elapsed().as_secs() >= 120
         {
-            self.doubao_return_pending(
-                "桌面任务已运行超过 120 秒，当前尚无最终结果。可询问进度或说停止。",
-            );
+            self.doubao_return_pending("桌面任务已运行超过 120 秒，当前尚无最终结果。可询问进度或说停止。");
         }
     }
 }
@@ -651,10 +612,7 @@ mod tests {
             parse_voice_route(r#"{"route":"desktop"}"#).unwrap(),
             VoiceRoute::Desktop
         );
-        assert_eq!(
-            parse_voice_route(r#"{"route":"chat"}"#).unwrap(),
-            VoiceRoute::Chat
-        );
+        assert_eq!(parse_voice_route(r#"{"route":"chat"}"#).unwrap(), VoiceRoute::Chat);
         assert!(parse_voice_route(r#"{"route":"desktop","instruction":"打开别的应用"}"#).is_err());
         assert!(parse_voice_route("desktop").is_err());
     }
@@ -681,10 +639,7 @@ mod tests {
             turn.defer_or_match(call("exact", transcript)),
             Some(Ok((transcript.into(), None)))
         );
-        assert!(matches!(
-            turn.defer_or_match(call("retry", transcript)),
-            Some(Err(_))
-        ));
+        assert!(matches!(turn.defer_or_match(call("retry", transcript)), Some(Err(_))));
     }
 
     #[test]
@@ -726,10 +681,7 @@ mod tests {
             text: transcript.into(),
             local_result: None,
         };
-        assert_eq!(
-            turn.defer_or_match(pending),
-            Some(Ok((transcript.into(), None)))
-        );
+        assert_eq!(turn.defer_or_match(pending), Some(Ok((transcript.into(), None))));
         assert!(matches!(
             turn.defer_or_match(call("duplicate", transcript)),
             Some(Err(_))
@@ -745,8 +697,8 @@ mod tests {
             local_result: Some(LocalVoiceResult::Finished("已停止任务".into())),
         };
         assert_eq!(
-            crate::intent::classify("别做了。"),
-            crate::intent::Act::Stop
+            crate::conversation::intent::classify("别做了。"),
+            crate::conversation::intent::Act::Stop
         );
         assert_eq!(
             turn.defer_or_match(call("stop", "别做了！")),

@@ -1,14 +1,14 @@
+// [INPUT]: 模型轮次和工具回执。
+// [OUTPUT]: 定义Brain、Tools及验收记录器。
+// [POS]: 由 harness/mod.rs 装配。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 // Provider-independent model and computer capability contracts.
 use super::*;
 
 pub trait Brain {
     fn turn(&mut self, messages: &[Value], tools: &Value) -> Result<Turn, String>;
-    fn turn_scoped(
-        &mut self,
-        messages: &[Value],
-        tools: &Value,
-        scope: &Cancel,
-    ) -> Result<Turn, String> {
+    fn turn_scoped(&mut self, messages: &[Value], tools: &Value, scope: &Cancel) -> Result<Turn, String> {
         scope.check()?;
         self.turn(messages, tools)
     }
@@ -16,12 +16,7 @@ pub trait Brain {
     fn wrap_up(&mut self, _goal: &str, _notes: &str) -> Result<String, String> {
         Err("无法整理已有结果".into())
     }
-    fn wrap_up_scoped(
-        &mut self,
-        goal: &str,
-        notes: &str,
-        scope: &Cancel,
-    ) -> Result<String, String> {
+    fn wrap_up_scoped(&mut self, goal: &str, notes: &str, scope: &Cancel) -> Result<String, String> {
         scope.check()?;
         self.wrap_up(goal, notes)
     }
@@ -49,14 +44,14 @@ pub trait Tools {
 /// Provider continuation/reasoning and binary screen/audio payloads are excluded.
 pub(crate) struct RecordedBrain<'a, B> {
     pub inner: &'a mut B,
-    pub journal: crate::session::events::Journal,
+    pub journal: crate::conversation::session::events::Journal,
     pub task: u64,
 }
 impl<B: Brain> RecordedBrain<'_, B> {
     fn record(&self, turn: &Turn) {
         self.journal.record(
             Some(self.task),
-            crate::session::events::Fact::ModelDecision {
+            crate::conversation::session::events::Fact::ModelDecision {
                 content: turn.content.clone(),
                 calls: json!(
                     turn.calls
@@ -76,24 +71,14 @@ impl<B: Brain> Brain for RecordedBrain<'_, B> {
         }
         result
     }
-    fn turn_scoped(
-        &mut self,
-        messages: &[Value],
-        tools: &Value,
-        scope: &Cancel,
-    ) -> Result<Turn, String> {
+    fn turn_scoped(&mut self, messages: &[Value], tools: &Value, scope: &Cancel) -> Result<Turn, String> {
         let result = self.inner.turn_scoped(messages, tools, scope);
         if let Ok(turn) = &result {
             self.record(turn);
         }
         result
     }
-    fn wrap_up_scoped(
-        &mut self,
-        goal: &str,
-        notes: &str,
-        scope: &Cancel,
-    ) -> Result<String, String> {
+    fn wrap_up_scoped(&mut self, goal: &str, notes: &str, scope: &Cancel) -> Result<String, String> {
         self.inner.wrap_up_scoped(goal, notes, scope)
     }
 }
@@ -101,7 +86,7 @@ pub(crate) struct RecordedTools<'a, T> {
     pub flush: Option<&'a mut dyn FnMut(&Cancel) -> Result<(), String>>,
     pub dispatched: Option<bool>,
     pub inner: &'a mut T,
-    pub journal: crate::session::events::Journal,
+    pub journal: crate::conversation::session::events::Journal,
     pub task: u64,
 }
 impl<T: Tools> Tools for RecordedTools<'_, T> {
@@ -124,7 +109,7 @@ impl<T: Tools> Tools for RecordedTools<'_, T> {
         self.dispatched
     }
     fn call(&mut self, name: &str, args: &Value, cancel: &Cancel) -> Result<String, String> {
-        use crate::session::events::Fact;
+        use crate::conversation::session::events::Fact;
         self.journal.record(
             Some(self.task),
             Fact::ToolCall {
@@ -138,7 +123,7 @@ impl<T: Tools> Tools for RecordedTools<'_, T> {
                 let error = if cancel.check().is_err() {
                     error
                 } else {
-                    format!("{} {error}", crate::session::events::CHECKPOINT_BLOCK)
+                    format!("{} {error}", crate::conversation::session::events::CHECKPOINT_BLOCK)
                 };
                 self.journal.record(
                     Some(self.task),
@@ -187,7 +172,7 @@ mod recording_tests {
             }
         }
         let mut native = Native(0);
-        let journal = crate::session::events::Journal::new(8);
+        let journal = crate::conversation::session::events::Journal::new(8);
         let mut refuse = |_: &Cancel| Err("检查点写入失败".to_owned());
         let mut tools = RecordedTools {
             inner: &mut native,
@@ -221,7 +206,7 @@ mod recording_tests {
                 })
             }
         }
-        let journal = crate::session::events::Journal::new(2);
+        let journal = crate::conversation::session::events::Journal::new(2);
         let mut model = Model;
         let mut brain = RecordedBrain {
             inner: &mut model,

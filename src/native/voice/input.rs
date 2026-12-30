@@ -1,3 +1,8 @@
+// [INPUT]: AVAudioEngine采样。
+// [OUTPUT]: 统计音量并供实时验收读取。
+// [POS]: 由 native/voice.rs 装配。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 use super::*;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::time::Duration;
@@ -23,8 +28,7 @@ impl Meter {
         let rms = (sum / samples.len() as f64).sqrt() as f32;
         self.peak.fetch_max(peak.to_bits(), Ordering::Relaxed);
         self.rms.fetch_max(rms.to_bits(), Ordering::Relaxed);
-        self.frames
-            .fetch_add(samples.len() as u64, Ordering::Release);
+        self.frames.fetch_add(samples.len() as u64, Ordering::Release);
     }
     pub fn take(&self) -> (u64, f32, f32) {
         (
@@ -37,8 +41,7 @@ impl Meter {
 
 // One bounded, explicit diagnostics run. No recognizer or model is initialized.
 pub(crate) unsafe fn diagnostic() {
-    let permission: isize =
-        msg_send![class!(AVCaptureDevice),authorizationStatusForMediaType:&*ns("soun")];
+    let permission: isize = msg_send![class!(AVCaptureDevice),authorizationStatusForMediaType:&*ns("soun")];
     if permission == 0 {
         let (tx, rx) = mpsc::channel();
         let grant = RcBlock::new(move |allowed: Bool| {
@@ -71,8 +74,7 @@ pub(crate) unsafe fn diagnostic() {
     let meter = Arc::new(Meter::default());
     let levels = meter.clone();
     let tap = RcBlock::new(move |pcm: Obj, _: Obj| levels.measure(channel(&*pcm)));
-    let _: () =
-        msg_send![input,installTapOnBus:0usize,bufferSize:1024u32,format:format,block:&*tap];
+    let _: () = msg_send![input,installTapOnBus:0usize,bufferSize:1024u32,format:format,block:&*tap];
     let ok: Bool = msg_send![&*engine,startAndReturnError:std::ptr::null_mut::<Obj>()];
     if ok.as_bool() {
         std::thread::sleep(Duration::from_secs(5));
@@ -103,8 +105,7 @@ unsafe impl Send for LiveInput {}
 
 impl LiveInput {
     pub(crate) unsafe fn start() -> Result<Self, String> {
-        let permission: isize =
-            msg_send![class!(AVCaptureDevice),authorizationStatusForMediaType:&*ns("soun")];
+        let permission: isize = msg_send![class!(AVCaptureDevice),authorizationStatusForMediaType:&*ns("soun")];
         if permission != 3 {
             return Err(format!(
                 "[BLOCKED_PERMISSION_MIC] 需要麦克风权限才能验证实时语音（当前状态 {permission}）"
@@ -132,8 +133,7 @@ impl LiveInput {
             let samples = channel(&*pcm);
             let _ = tx.send(samples.to_vec());
         });
-        let _: () =
-            msg_send![input,installTapOnBus:0usize,bufferSize:1024u32,format:format,block:&*tap];
+        let _: () = msg_send![input,installTapOnBus:0usize,bufferSize:1024u32,format:format,block:&*tap];
         let ok: Bool = msg_send![&*engine,startAndReturnError:std::ptr::null_mut::<Obj>()];
         if !ok.as_bool() {
             let _: () = msg_send![input,removeTapOnBus:0usize];

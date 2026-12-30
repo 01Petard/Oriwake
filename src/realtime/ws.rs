@@ -1,3 +1,8 @@
+// [INPUT]: 本机回环网关。
+// [OUTPUT]: 传输实时验收的事件和音频帧。
+// [POS]: 由 realtime/mod.rs 装配。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 // A minimal RFC 6455 websocket client, just enough for a realtime audio
 // model gateway: one blocking worker thread per connection, JSON text frames
 // for events, binary frames for audio. No TLS — realtime models are reached
@@ -88,14 +93,9 @@ fn worker(url: String, commands: Receiver<Msg>, events: SyncSender<ServerEvent>)
     }
 }
 
-fn serve(
-    url: &str,
-    commands: &Receiver<Msg>,
-    events: &SyncSender<ServerEvent>,
-) -> Result<(), String> {
+fn serve(url: &str, commands: &Receiver<Msg>, events: &SyncSender<ServerEvent>) -> Result<(), String> {
     let (addr, path) = parse_url(url)?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
-        .map_err(|e| format!("连接失败: {e}"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| format!("连接失败: {e}"))?;
     let _ = stream.set_nodelay(true);
     handshake(&mut stream, &addr.to_string(), &path)?;
     let _ = stream.set_read_timeout(Some(IO_SLICE));
@@ -108,10 +108,7 @@ fn serve(
         // frame; a full command queue drops the chunk (try_send upstream).
         while let Ok(msg) = commands.try_recv() {
             let frame = encode_msg(&msg)?;
-            frames
-                .stream
-                .write_all(&frame)
-                .map_err(|e| format!("发送失败: {e}"))?;
+            frames.stream.write_all(&frame).map_err(|e| format!("发送失败: {e}"))?;
         }
         match frames.next() {
             Ok(Some((opcode, fin, payload))) => match opcode {
@@ -133,10 +130,7 @@ fn serve(
                 0x8 => return Err("服务端关闭连接".into()),
                 0x9 => {
                     let pong = encode_frame(0xA, &payload);
-                    frames
-                        .stream
-                        .write_all(&pong)
-                        .map_err(|e| format!("pong 失败: {e}"))?;
+                    frames.stream.write_all(&pong).map_err(|e| format!("pong 失败: {e}"))?;
                 }
                 _ => {}
             },
@@ -194,9 +188,7 @@ fn handshake(stream: &mut TcpStream, host: &str, path: &str) -> Result<(), Strin
     let mut response = Vec::new();
     let mut byte = [0u8; 1];
     loop {
-        stream
-            .read(&mut byte)
-            .map_err(|e| format!("握手读取失败: {e}"))?;
+        stream.read(&mut byte).map_err(|e| format!("握手读取失败: {e}"))?;
         response.push(byte[0]);
         if response.ends_with(b"\r\n\r\n") {
             break;
@@ -350,10 +342,7 @@ impl FrameReader {
             match self.stream.read(&mut chunk) {
                 Ok(0) => return Err("对端关闭".into()),
                 Ok(bytes) => self.buf.extend_from_slice(&chunk[..bytes]),
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut =>
-                {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
                     return Ok(false);
                 }
                 Err(e) => return Err(format!("读取失败: {e}")),
@@ -493,16 +482,9 @@ mod tests {
         assert_eq!(frame[0], 0x81);
         let key: [u8; 4] = frame[2..6].try_into().unwrap();
         let masked = &frame[6..];
-        let json: Vec<u8> = masked
-            .iter()
-            .enumerate()
-            .map(|(i, b)| b ^ key[i % 4])
-            .collect();
+        let json: Vec<u8> = masked.iter().enumerate().map(|(i, b)| b ^ key[i % 4]).collect();
         assert_eq!(masked.len(), 20);
-        assert_eq!(
-            String::from_utf8(json).unwrap(),
-            r#"{"type":"interrupt"}"#
-        );
+        assert_eq!(String::from_utf8(json).unwrap(), r#"{"type":"interrupt"}"#);
     }
 
     #[test]

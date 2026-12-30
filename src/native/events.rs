@@ -1,3 +1,8 @@
+// [INPUT]: AppKit事件循环和通道。
+// [OUTPUT]: 唤醒主线程并投递界面事件。
+// [POS]: 由 native/mod.rs 装配。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 // The dispatch callback holds no UI pointers. AppKit state lives on the main thread.
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -62,12 +67,7 @@ fn guarded_tick(app: &mut App) {
 pub(super) unsafe fn idle_pump() {
     unsafe extern "C" {
         static _dispatch_source_type_timer: u8;
-        fn dispatch_source_create(
-            type_: *const u8,
-            handle: u64,
-            mask: u64,
-            queue: *const u8,
-        ) -> Obj;
+        fn dispatch_source_create(type_: *const u8, handle: u64, mask: u64, queue: *const u8) -> Obj;
         fn dispatch_source_set_timer(source: Obj, start: u64, interval: u64, leeway: u64);
         fn dispatch_source_set_event_handler_f(source: Obj, work: extern "C" fn(*mut c_void));
         fn dispatch_resume(source: Obj);

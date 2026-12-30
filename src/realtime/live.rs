@@ -1,3 +1,8 @@
+// [INPUT]: 实时转写和写入提议。
+// [OUTPUT]: 限制未定稿语音的操作并记录等待。
+// [POS]: 由 realtime/mod.rs 装配。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 // Realtime live-session seam: preparation while the user is still speaking,
 // explicit-intent gating for writes, and wait-origin tracking for media,
 // model and action phases. Pure logic; the native realtime check supplies the
@@ -177,7 +182,16 @@ const GUIDANCE_WORDS: &[&str] = &[
 /// Material nouns that let preparation begin while the sentence is still
 /// being spoken (partial recognition).
 const MATERIAL_NOUNS: &[&str] = &[
-    "报表", "表格", "文档", "文件", "资料", "网页", "清单", "图片", "数据", "工作表",
+    "报表",
+    "表格",
+    "文档",
+    "文件",
+    "资料",
+    "网页",
+    "清单",
+    "图片",
+    "数据",
+    "工作表",
 ];
 
 /// Return an explicit, non-negated write verb in `text`, if any.
@@ -205,8 +219,7 @@ pub fn explicit_write_intent(text: &str) -> Option<&'static str> {
 }
 
 pub fn guidance_only(text: &str) -> bool {
-    explicit_write_intent(text).is_none()
-        && GUIDANCE_WORDS.iter().any(|word| text.contains(word))
+    explicit_write_intent(text).is_none() && GUIDANCE_WORDS.iter().any(|word| text.contains(word))
 }
 
 /// A partial utterance may start read-only preparation for the material it
@@ -383,10 +396,7 @@ mod tests {
         assert!(live.partial("把桌面那份报表", base).is_some());
         let verb = live.commit("把桌面那份报表整理成 Excel 保存到桌面", base);
         assert_eq!(verb, Some("保存"));
-        let decision = live.propose(
-            &WriteProposal::write("create_excel_table", "保存 整理表.xlsx"),
-            base,
-        );
+        let decision = live.propose(&WriteProposal::write("create_excel_table", "保存 整理表.xlsx"), base);
         assert!(matches!(decision, Decision::Execute(msg) if msg.contains("已提交") && msg.contains("保存")));
         assert_eq!(live.executed(), &["create_excel_table".to_string()]);
     }
@@ -396,7 +406,9 @@ mod tests {
         let (mut live, base) = session();
         live.commit("告诉我预览按钮在哪里", base);
         let decision = live.propose(&WriteProposal::write("ui_click", "点击预览"), base);
-        assert!(matches!(decision, Decision::Refuse(reason) if reason.contains("[NO_WRITE_INTENT]") && reason.contains("指引")));
+        assert!(
+            matches!(decision, Decision::Refuse(reason) if reason.contains("[NO_WRITE_INTENT]") && reason.contains("指引"))
+        );
         live.commit("先别保存，只告诉我文件在哪", base);
         assert_eq!(explicit_write_intent("先别保存，只告诉我文件在哪"), None);
         let decision = live.propose(&WriteProposal::write("write_desktop_file", "写入 a.txt"), base);
@@ -424,9 +436,18 @@ mod tests {
         let action = waits.begin(WaitKind::Action, "写入提交到读回", base + Duration::from_millis(220));
         let lines = waits.report();
         assert_eq!(lines.len(), 3);
-        assert!(lines[0].contains("媒体「开麦到首块音频」 起点 5ms → 结束 35ms（等待 30ms）"), "{lines:?}");
-        assert!(lines[1].contains("模型「发出文本到首个回复」 起点 40ms → 结束 210ms（等待 170ms）"), "{lines:?}");
-        assert!(lines[2].contains("动作「写入提交到读回」 起点 220ms（等待中）"), "{lines:?}");
+        assert!(
+            lines[0].contains("媒体「开麦到首块音频」 起点 5ms → 结束 35ms（等待 30ms）"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("模型「发出文本到首个回复」 起点 40ms → 结束 210ms（等待 170ms）"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[2].contains("动作「写入提交到读回」 起点 220ms（等待中）"),
+            "{lines:?}"
+        );
         waits.end(action, base + Duration::from_millis(300));
         assert!(waits.report()[2].contains("等待 80ms"));
     }

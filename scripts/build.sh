@@ -1,12 +1,12 @@
 #!/bin/bash
+# [INPUT]: Cargo 发布产物、应用资源与签名身份。
+# [OUTPUT]: 生成并验证 dist/WaLi-Skydive.app。
+# [POS]: 本地与发布工作流共用的打包入口。
+# [PROTOCOL]: Update this header on change, then check AGENTS.md
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build --release --locked "$@"
 destination="dist/WaLi-Skydive.app"
-offline=""
-for arg in "$@"; do
-    if [[ "$arg" == --offline || "$arg" == --frozen ]]; then offline=--offline; fi
-done
 # TCC (辅助功能/录屏/文件访问) keys on the code-signing requirement. An ad-hoc
 # signature changes its cdhash on every rebuild, so macOS treats each build as a
 # brand-new app and forgets the grants. Use a stable local certificate instead.
@@ -31,7 +31,6 @@ if [[ -z "$identity" ]]; then
     echo "warning: no code-signing certificate found; falling back to ad-hoc (permissions reset on every rebuild)" >&2
     identity="-"
 fi
-export CODESIGN_IDENTITY="$identity"
 echo "signing with: $identity"
 # Local builds keep --timestamp=none for a stable TCC identity. CI notarization
 # sets CODESIGN_HARDENED=1 to require the hardened runtime and a secure timestamp.
@@ -39,11 +38,10 @@ sign_args=(--timestamp=none)
 if [[ "${CODESIGN_HARDENED:-}" == "1" ]]; then
     sign_args=(--options runtime --timestamp)
 fi
-# Avoid rewriting libraries mapped by a running copy.
+# 在独立目录签名并验证，成功后再替换旧应用。
 mkdir -p dist
 stage="$(mktemp -d dist/.build.XXXXXXXX)"
 app="$stage/WaLi-Skydive.app"
-bash scripts/bundle-speech.sh "$app/Contents" "$offline"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp resources/Info.plist "$app/Contents/"
 cp resources/logo/AppIcon.icns "$app/Contents/Resources/"
@@ -52,11 +50,19 @@ cp target/release/wali-skydive "$app/Contents/MacOS/"
 # This allows a rebuild to be checked against the installed app bundle.
 shasum -a 256 target/release/wali-skydive > "$app/Contents/Resources/build-source.sha256"
 codesign --force --sign "$identity" "${sign_args[@]}" "$app/Contents/MacOS/wali-skydive"
-for lib in "$app/Contents/Frameworks/"*.dylib; do
-    [[ -f "$lib" ]] && codesign --force --sign "$identity" "${sign_args[@]}" "$lib"
-done
 codesign --force --sign "$identity" "${sign_args[@]}" "$app"
 codesign --verify --strict --deep "$app"
+
+# 限定随包文件。额外资源需要显式列入发布清单。
+unexpected="$(cd "$app/Contents" && find . ! -type d \
+    ! -path './Info.plist' ! -path './MacOS/wali-skydive' \
+    ! -path './Resources/AppIcon.icns' ! -path './Resources/build-source.sha256' \
+    ! -path './_CodeSignature/CodeResources' -print)"
+if [[ -n "$unexpected" ]]; then
+    printf '应用包包含清单外文件\n%s\n' "$unexpected" >&2
+    exit 1
+fi
+du -sh "$app"
 
 if [[ -n "$previous_requirement" && "$previous_requirement" != "$(codesign -d -r- "$app" 2>&1 | grep "^designated =>")" ]]; then
     echo "Warning: signing requirement changed. Remove the old Screen Recording entry and authorize $destination again if macOS rejects capture." >&2

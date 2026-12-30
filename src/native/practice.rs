@@ -1,6 +1,11 @@
+// [INPUT]: 内置练习控件和Desktop协议。
+// [OUTPUT]: 模拟定位、点击及状态回读。
+// [POS]: 由 native/mod.rs 装配。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 // Practice shares the task state machine, but can only touch these three in-app controls.
 use super::*;
-use crate::coordinator::ActionLease;
+use crate::desktop::coordinator::ActionLease;
 use crate::task::{Bounds, Cancel, Desktop, Op, Step};
 use std::time::Duration;
 
@@ -55,15 +60,8 @@ impl Desktop for Demo {
     fn checked(&self, target: &Snapshot) -> Option<bool> {
         Some(target.checked)
     }
-    fn press(
-        &mut self,
-        step: &Step,
-        target: Snapshot,
-        cancel: &Cancel,
-        _lease: ActionLease,
-    ) -> Result<(), String> {
-        self.query(step, Some(target), cancel)?
-            .ok_or("练习目标已变化")?;
+    fn press(&mut self, step: &Step, target: Snapshot, cancel: &Cancel, _lease: ActionLease) -> Result<(), String> {
+        self.query(step, Some(target), cancel)?.ok_or("练习目标已变化")?;
         Ok(())
     }
 }
@@ -80,9 +78,7 @@ impl Practice {
         let (item, view) = match r.step.label.as_str() {
             "自动保存" if r.step.op != Op::Press => (Item::Save, self.check),
             "预览" if r.step.wanted().is_none() => (Item::Preview, self.button),
-            "预览完成" if !r.step.modifies() && text(self.result) == "预览完成" => {
-                (Item::Result, self.result)
-            }
+            "预览完成" if !r.step.modifies() && text(self.result) == "预览完成" => (Item::Result, self.result),
             _ => return Ok(None),
         };
         let state: isize = msg_send![self.check, state];
@@ -123,18 +119,14 @@ impl App {
         self.stop();
         self.last_label = None;
         self.demo.active = show;
-        let _: () =
-            msg_send![self.island.scroll,setFrame:rect(18.,150.,500.,if show{144.}else{226.})];
+        let _: () = msg_send![self.island.scroll,setFrame:rect(18.,150.,500.,if show{144.}else{226.})];
         self.refresh_surface();
         let p = &self.demo;
         if show {
             let _: () = msg_send![p.check,setState:0isize];
             set(p.result, "尚未预览");
             island::hide(p.window, false);
-            set(
-                self.entry,
-                "勾选 自动保存，然后点击 预览，然后等待 预览完成",
-            );
+            set(self.entry, "勾选 自动保存，然后点击 预览，然后等待 预览完成");
             set(self.status, "练习模式 · 点发送，再按提示逐步确认");
         } else {
             island::hide(p.window, true);

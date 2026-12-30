@@ -1,3 +1,8 @@
+// [INPUT]: LaunchServices启动请求。
+// [OUTPUT]: 读取并过滤命令参数与环境项。
+// [POS]: 由 native/mod.rs 装配。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 //! One-shot local request file so automated acceptance can drive the app
 //! through LaunchServices (the identity macOS grants Accessibility to).
 //! Spawning the binary directly from a terminal or an IDE attributes TCC
@@ -65,10 +70,7 @@ fn parse(text: &str) -> Option<Request> {
                 .collect()
         })
         .unwrap_or_default();
-    let stdout = value
-        .get("stdout")
-        .and_then(|item| item.as_str())
-        .map(str::to_string);
+    let stdout = value.get("stdout").and_then(|item| item.as_str()).map(str::to_string);
     Some(Request { args, env, stdout })
 }
 

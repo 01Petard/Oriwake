@@ -1,3 +1,8 @@
+// [INPUT]: 独立对话请求和流式回复。
+// [OUTPUT]: 展示任务执行期间的并行问答。
+// [POS]: 由 native/mod.rs 装配。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 // The conversational channel has its own generation, request and transcript
 // block. It cannot dispatch tools or invalidate the desktop executor.
 use super::*;
@@ -10,7 +15,7 @@ pub(super) struct Channel {
     model: String,
     text: String,
     question: String,
-    timing: Option<crate::performance::Span>,
+    timing: Option<crate::diagnostics::performance::Span>,
 }
 impl Default for Channel {
     fn default() -> Self {
@@ -19,7 +24,7 @@ impl Default for Channel {
 }
 
 impl Channel {
-    pub(super) fn with_session_id(session_id: crate::coordinator::SessionId) -> Self {
+    pub(super) fn with_session_id(session_id: crate::desktop::coordinator::SessionId) -> Self {
         Self {
             session: Session::with_session_id(session_id),
             request: None,
@@ -85,13 +90,13 @@ impl App {
             context.push('\n');
             context.push_str(&notes);
         }
-        let artifacts = crate::artifacts::context(3);
+        let artifacts = crate::documents::artifacts::context(3);
         if !artifacts.is_empty() {
             context.push('\n');
             context.push_str(&artifacts);
         }
         let (id, history) = self.begin_conversation(question);
-        let timing = crate::performance::Span::new("conversation_task");
+        let timing = crate::diagnostics::performance::Span::new("conversation_task");
         timing.record(
             "begin",
             serde_json::json!({
@@ -108,7 +113,7 @@ impl App {
         let profile = self.profile.clone();
         let question = question.to_owned();
         let tx = self.tx.clone();
-        self.conversation.request = Some(crate::model::spawn(async move {
+        self.conversation.request = Some(crate::services::model::spawn(async move {
             let result = profile
                 .conversation(&question, &context, &history, |delta| {
                     let _ = tx.send(Event::ConversationDelta(id, delta));
@@ -155,7 +160,7 @@ impl App {
     pub(super) unsafe fn finish_conversation(
         &mut self,
         id: u64,
-        result: Result<(String, crate::model::Usage), String>,
+        result: Result<(String, crate::services::model::Usage), String>,
     ) {
         if !self.conversation.session.busy || self.conversation.session.revision != id {
             return;
@@ -182,12 +187,9 @@ impl App {
                 self.conversation.session.finish(id, &answer);
                 self.session.remember(&self.conversation.question, &answer);
                 if let Some(index) = self.conversation.block.take() {
-                    self.transcript.borrow_mut().finish_parallel(
-                        index,
-                        &self.conversation.model,
-                        usage,
-                        elapsed,
-                    );
+                    self.transcript
+                        .borrow_mut()
+                        .finish_parallel(index, &self.conversation.model, usage, elapsed);
                 }
                 self.fragment("WaLi · 对话\n", true);
                 self.append(&format!("{answer}\n\n"));
@@ -201,7 +203,7 @@ impl App {
                 self.cancel_conversation();
                 self.conversation_answer(
                     &format!("暂时无法回答：{error}。桌面任务状态未改变。"),
-                    crate::model::Usage::default(),
+                    crate::services::model::Usage::default(),
                     elapsed,
                 );
             }
@@ -222,7 +224,7 @@ impl App {
     pub(super) unsafe fn conversation_answer(
         &mut self,
         answer: &str,
-        usage: crate::model::Usage,
+        usage: crate::services::model::Usage,
         elapsed: f64,
     ) {
         self.add("WaLi · 对话", answer);
@@ -249,16 +251,13 @@ impl App {
         self.conversation_delta(first, "因为");
         self.add("智能体 · 结果", "已获得搜索结果");
         self.transcript.borrow().check_running_steps(1);
-        self.add(
-            "智能体 · 调用",
-            r#"read_page {"url":"https://example.com"}"#,
-        );
+        self.add("智能体 · 调用", r#"read_page {"url":"https://example.com"}"#);
         self.conversation_delta(first, "安全。");
         self.finish_conversation(
             first,
             Ok((
                 "因为安全。".into(),
-                crate::model::Usage {
+                crate::services::model::Usage {
                     prompt: 4,
                     completion: 3,
                 },
@@ -277,7 +276,7 @@ impl App {
         self.conversation_delta(old, "旧回答");
         let (current, _) = self.begin_conversation("第二问");
         self.conversation_delta(old, "不应显示");
-        self.finish_conversation(old, Ok(("不应记住".into(), crate::model::Usage::default())));
+        self.finish_conversation(old, Ok(("不应记住".into(), crate::services::model::Usage::default())));
         assert!(self.conversation.text.is_empty());
         assert!(self.conversation.session.busy);
         self.conversation_delta(current, "新回答");
@@ -285,7 +284,7 @@ impl App {
         assert!(self.job.is_some() && token.check().is_ok());
         self.finish_conversation(
             current,
-            Ok(("迟到回答".into(), crate::model::Usage::default())),
+            Ok(("迟到回答".into(), crate::services::model::Usage::default())),
         );
         assert!(!self.conversation.session.busy);
         assert!(!self.session.recent(6).contains("迟到回答"));
@@ -307,7 +306,7 @@ impl App {
         self.conversation_delta(continuing, "跨任务回答");
         self.finish_conversation(
             continuing,
-            Ok(("跨任务回答".into(), crate::model::Usage::default())),
+            Ok(("跨任务回答".into(), crate::services::model::Usage::default())),
         );
         assert!(self.job.is_some() && next_token.check().is_ok());
         // Real Speech events must pass the addressing gate before touching
@@ -316,11 +315,7 @@ impl App {
         self.attention.open(self.attention_clock.elapsed());
         self.resume_voice = Some(Instant::now());
         self.tx
-            .send(Event::Speech(
-                self.mic,
-                vec!["今天晚上吃什么".into()],
-                false,
-            ))
+            .send(Event::Speech(self.mic, vec!["今天晚上吃什么".into()], false))
             .unwrap();
         self.tick();
         assert!(self.resume_voice.is_some() && self.utterance.is_none());
@@ -346,16 +341,31 @@ impl App {
         let checkpoint_revision = self.session.revision;
         let checkpoint_scope = self.job.as_ref().unwrap().cancel.scoped();
         let (reply, receipt) = mpsc::channel();
-        self.tx.send(Event::SessionCheckpoint(checkpoint_revision, checkpoint_scope.clone(), reply)).unwrap();
+        self.tx
+            .send(Event::SessionCheckpoint(
+                checkpoint_revision,
+                checkpoint_scope.clone(),
+                reply,
+            ))
+            .unwrap();
         self.tick();
         assert!(receipt.recv_timeout(std::time::Duration::from_secs(1)).unwrap().is_ok());
         checkpoint_scope.stop();
         let (reply, receipt) = mpsc::channel();
-        self.tx.send(Event::SessionCheckpoint(checkpoint_revision, checkpoint_scope, reply)).unwrap();
+        self.tx
+            .send(Event::SessionCheckpoint(checkpoint_revision, checkpoint_scope, reply))
+            .unwrap();
         self.tick();
-        assert!(receipt.recv_timeout(std::time::Duration::from_secs(1)).unwrap().is_err());
+        assert!(
+            receipt
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap()
+                .is_err()
+        );
         self.cancel_execution();
-        println!("checkpoint check: main-thread acknowledgement and canceled-request fencing verified without model or desktop tools");
+        println!(
+            "checkpoint check: main-thread acknowledgement and canceled-request fencing verified without model or desktop tools"
+        );
         println!(
             "duplex check: dialogue/task isolation, interleaved activity, addressed speech, local progress, generation fencing and stop verified"
         );

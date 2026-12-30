@@ -1,3 +1,8 @@
+// [INPUT]: 合成像素缓冲。
+// [OUTPUT]: 测量视觉处理开销。
+// [POS]: 由 native/mod.rs 装配。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 // All pixels originate here. No desktop or camera access in this fixture.
 use super::*;
 #[link(name = "CoreVideo", kind = "framework")]
@@ -81,14 +86,7 @@ unsafe fn paint(n: usize, repeat: bool) -> (Obj, NSRect, &'static str) {
             if n.is_multiple_of(2) {
                 ["订单甲", "查看", "取消", "订单乙", "查看", "取消"][i]
             } else {
-                [
-                    "Order Alpha",
-                    "Review",
-                    "Cancel",
-                    "Order Beta",
-                    "Review",
-                    "Cancel",
-                ][i]
+                ["Order Alpha", "Review", "Cancel", "Order Beta", "Review", "Cancel"][i]
             }
         } else if target || (repeat && i == (key + 1) % 6) {
             labels[0]
@@ -131,11 +129,7 @@ pub unsafe fn bench() {
         objc2::rc::autoreleasepool(|_| {
             let (buf, f, label) = paint(n, (206..216).contains(&n));
             let label = if n >= 366 {
-                if n % 2 == 0 {
-                    "保存文档"
-                } else {
-                    "Previem"
-                }
+                if n % 2 == 0 { "保存文档" } else { "Previem" }
             } else if !(216..266).contains(&n) {
                 label
             } else if n % 2 == 0 {

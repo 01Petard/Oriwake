@@ -1,3 +1,8 @@
+// [INPUT]: 模型列表和筛选条件。
+// [OUTPUT]: 渲染模型搜索及分页选择。
+// [POS]: 由 native/mod.rs 装配。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 use super::*;
 use island::*;
 pub struct Catalog {
@@ -17,32 +22,12 @@ impl Catalog {
     pub unsafe fn build(w: Obj, d: Obj) -> Self {
         let view = group(w, rect(22., 65., 492., 211.));
         card(view, rect(0., 0., 492., 211.), paper(), 16., true);
-        let search = plain(
-            view,
-            "搜索模型",
-            "搜索模型",
-            rect(25., 167., 254., 23.),
-            false,
-        );
+        let search = plain(view, "搜索模型", "搜索模型", rect(25., 167., 254., 23.), false);
         let _: () = msg_send![search,setDelegate:d];
         let count = label(view, "", rect(283., 166., 83., 22.), 12., false);
         center(count);
-        let prev = icon(
-            view,
-            d,
-            "上一页",
-            22,
-            rect(365., 160., 36., 33.),
-            "chevron.left",
-        );
-        let next = icon(
-            view,
-            d,
-            "下一页",
-            23,
-            rect(404., 160., 36., 33.),
-            "chevron.right",
-        );
+        let prev = icon(view, d, "上一页", 22, rect(365., 160., 36., 33.), "chevron.left");
+        let next = icon(view, d, "下一页", 23, rect(404., 160., 36., 33.), "chevron.right");
         icon(view, d, "收起列表", 24, rect(446., 160., 36., 33.), "xmark");
         card(view, rect(14., 155., 464., 1.), line(), 0., false);
         let mut rows = vec![];
@@ -53,14 +38,7 @@ impl Catalog {
             let _: () = msg_send![row,setAlignment:0isize];
             let cell: Obj = msg_send![row, cell];
             let _: () = msg_send![cell,setLineBreakMode:4usize];
-            let check = icon(
-                view,
-                d,
-                "选中",
-                100 + i as isize,
-                rect(443., y, 34., 35.),
-                "checkmark",
-            );
+            let check = icon(view, d, "选中", 100 + i as isize, rect(443., y, 34., 35.), "checkmark");
             rows.push((row, bg, check));
         }
         hide(view, true);
@@ -132,10 +110,7 @@ impl Catalog {
         let _: () = msg_send![self.prev,setEnabled:Bool::new(self.start>0)];
         let _: () = msg_send![self.next,setEnabled:Bool::new(self.start+PAGE<total)];
         for (j, &(row, bg, check)) in self.rows.iter().enumerate() {
-            let name = self
-                .hits
-                .get(j + self.start)
-                .map(|&i| self.models[i].as_str());
+            let name = self.hits.get(j + self.start).map(|&i| self.models[i].as_str());
             hide(row, name.is_none());
             hide(bg, name != Some(selected));
             hide(check, name != Some(selected));

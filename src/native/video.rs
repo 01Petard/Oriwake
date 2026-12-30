@@ -1,3 +1,8 @@
+// [INPUT]: ScreenCaptureKit和采集令牌。
+// [OUTPUT]: 控制采集流生命周期及帧归属。
+// [POS]: 向 workflow 和 controls 提供带标识的帧。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 // SCStream owns its output callback. Local OCR never shares frames. Only an approved look-at-screen task can export a frame.
 use super::*;
 mod feedback;
@@ -25,11 +30,7 @@ pub struct CaptureToken(u64);
 impl CaptureToken {
     pub(super) fn next() -> Self {
         let value = NEXT_CAPTURE_TOKEN.fetch_add(1, Ordering::Relaxed);
-        Self(if value == 0 || value == u64::MAX {
-            1
-        } else {
-            value
-        })
+        Self(if value == 0 || value == u64::MAX { 1 } else { value })
     }
 
     fn is_valid(self) -> bool {
@@ -139,16 +140,10 @@ impl CaptureOwnership {
     }
 
     pub fn stop_task(&mut self) -> Option<CaptureToken> {
-        if self
-            .starting
-            .is_some_and(|lease| lease.owner == CaptureOwner::Task)
-        {
+        if self.starting.is_some_and(|lease| lease.owner == CaptureOwner::Task) {
             return self.starting.take().map(CaptureLease::token);
         }
-        if self
-            .active
-            .is_some_and(|lease| lease.owner == CaptureOwner::Task)
-        {
+        if self.active.is_some_and(|lease| lease.owner == CaptureOwner::Task) {
             return self.active.take().map(CaptureLease::token);
         }
         None
@@ -331,13 +326,12 @@ pub(super) unsafe fn locate(pixel: Obj, query: &str) -> Option<NSRect> {
     objc2::rc::autoreleasepool(|_| {
         let handler: Allocated<AnyObject> = msg_send![class!(VNImageRequestHandler), alloc];
         let options: Obj = msg_send![class!(NSDictionary), dictionary];
-        let handler: Retained<AnyObject> =
-            msg_send![handler,initWithCVPixelBuffer:pixel,options:options];
+        let handler: Retained<AnyObject> = msg_send![handler,initWithCVPixelBuffer:pixel,options:options];
         let zones = read_text(&handler, query)?;
-        if let Some(hit) = crate::scene::resolve(&zones, query) {
+        if let Some(hit) = crate::desktop::scene::resolve(&zones, query) {
             return Some(hit);
         }
-        let b = crate::scene::retry_region(&zones, query)?;
+        let b = crate::desktop::scene::retry_region(&zones, query)?;
         let image: Obj = msg_send![class!(CIImage),imageWithCVPixelBuffer:pixel];
         let extent: NSRect = msg_send![image, extent];
         let w = extent.size.width;
@@ -348,9 +342,9 @@ pub(super) unsafe fn locate(pixel: Obj, query: &str) -> Option<NSRect> {
         let top = ((b.origin.y + b.size.height) * h + 12.).min(h).ceil();
         let crop: Obj = msg_send![image,imageByCroppingToRect:rect(x,y,right-x,top-y)];
         let scale: Obj = msg_send![class!(NSNumber),numberWithDouble:2.0f64];
-        let params: Obj =
-            msg_send![class!(NSDictionary),dictionaryWithObject:scale,forKey:&*ns("inputScale")];
-        let zoom: Obj = msg_send![crop,imageByApplyingFilter:&*ns("CILanczosScaleTransform"),withInputParameters:params];
+        let params: Obj = msg_send![class!(NSDictionary),dictionaryWithObject:scale,forKey:&*ns("inputScale")];
+        let zoom: Obj =
+            msg_send![crop,imageByApplyingFilter:&*ns("CILanczosScaleTransform"),withInputParameters:params];
         if zoom.is_null() {
             return None;
         }
@@ -360,15 +354,15 @@ pub(super) unsafe fn locate(pixel: Obj, query: &str) -> Option<NSRect> {
         let [line] = refined.as_slice() else {
             return None;
         };
-        (crate::scene::norm(&line.text) == crate::scene::norm(query)).then_some(b)
+        (crate::desktop::scene::norm(&line.text) == crate::desktop::scene::norm(query)).then_some(b)
     })
 }
 #[link(name = "CoreImage", kind = "framework")]
 unsafe extern "C" {}
-unsafe fn read_text(handler: &AnyObject, query: &str) -> Option<Vec<crate::scene::Region>> {
+unsafe fn read_text(handler: &AnyObject, query: &str) -> Option<Vec<crate::desktop::scene::Region>> {
     let req: Retained<AnyObject> = msg_send![class!(VNRecognizeTextRequest), new];
     let langs: Obj = msg_send![class!(NSMutableArray), array];
-    for lang in if crate::scene::target(query).is_ascii() {
+    for lang in if crate::desktop::scene::target(query).is_ascii() {
         ["en-US", "zh-Hans"]
     } else {
         ["zh-Hans", "en-US"]
@@ -396,7 +390,7 @@ unsafe fn read_text(handler: &AnyObject, query: &str) -> Option<Vec<crate::scene
         }
         let value: *const NSString = msg_send![first, string];
         let rect: NSRect = msg_send![obs, boundingBox];
-        zones.push(crate::scene::Region {
+        zones.push(crate::desktop::scene::Region {
             text: (*value).to_string(),
             rect,
         });
@@ -406,7 +400,7 @@ unsafe fn read_text(handler: &AnyObject, query: &str) -> Option<Vec<crate::scene
 // Run the local Vision text recognizer over a PNG/JPEG file produced by the
 // system screenshot tool. Regions are normalized to the image (origin
 // bottom-left); no pixels leave this process.
-pub(in crate::native) unsafe fn ocr_image_file(path: &str) -> Result<Vec<crate::scene::Region>, String> {
+pub(in crate::native) unsafe fn ocr_image_file(path: &str) -> Result<Vec<crate::desktop::scene::Region>, String> {
     objc2::rc::autoreleasepool(|_| unsafe {
         let file: Obj = msg_send![class!(NSString), stringWithUTF8String: path.as_ptr() as *const i8];
         if file.is_null() {
@@ -445,10 +439,9 @@ pub unsafe fn register() {
     // Initialize the system OCR pipeline during startup on generated pixels.
     // No capture permission or real image is needed, and UI startup can continue.
     std::thread::spawn(|| {
-        let timing = crate::performance::Span::new("ocr_warmup");
+        let timing = crate::diagnostics::performance::Span::new("ocr_warmup");
         let result = objc2::rc::autoreleasepool(|_| unsafe {
-            let color: Obj =
-                msg_send![class!(CIColor), colorWithRed:1.0f64, green:1.0f64, blue:1.0f64];
+            let color: Obj = msg_send![class!(CIColor), colorWithRed:1.0f64, green:1.0f64, blue:1.0f64];
             let image: Obj = msg_send![class!(CIImage), imageWithColor:color];
             if image.is_null() {
                 return Err("无法生成预热图像");
@@ -494,10 +487,7 @@ pub unsafe fn start(tx: UiSender, id: u64, token: CaptureToken) {
         let mut state = STATE.lock().unwrap();
         // Selection is immediate and linearized with the callback identity.
         // Any older completion, frame, snapshot or stop is stale from here on.
-        state.capture = CaptureStamp {
-            generation: id,
-            token,
-        };
+        state.capture = CaptureStamp { generation: id, token };
         state.active = 0;
         state.frames = 0;
         state.pixel = None;
@@ -516,12 +506,7 @@ pub unsafe fn start(tx: UiSender, id: u64, token: CaptureToken) {
     }
     let block = RcBlock::new(move |content: Obj, error: Obj| {
         let current = STATE.lock().unwrap().capture;
-        if current
-            != (CaptureStamp {
-                generation: id,
-                token,
-            })
-        {
+        if current != (CaptureStamp { generation: id, token }) {
             return;
         }
         let fail = |reason| {
@@ -551,14 +536,15 @@ pub unsafe fn start(tx: UiSender, id: u64, token: CaptureToken) {
             let pid: i32 = msg_send![app, processID];
             let identifier: *const NSString = msg_send![app, bundleIdentifier];
             if pid == std::process::id() as i32
-                || (!identifier.is_null() && (*identifier).to_string() == crate::model::ID)
+                || (!identifier.is_null() && (*identifier).to_string() == crate::services::model::ID)
             {
                 let _: () = msg_send![excluded,addObject:app];
             }
         }
         let empty: Obj = msg_send![class!(NSArray), array];
         let filter: Allocated<AnyObject> = msg_send![class!(SCContentFilter), alloc];
-        let filter: Retained<AnyObject> = msg_send![filter,initWithDisplay:display,excludingApplications:excluded,exceptingWindows:empty];
+        let filter: Retained<AnyObject> =
+            msg_send![filter,initWithDisplay:display,excludingApplications:excluded,exceptingWindows:empty];
         let config: Retained<AnyObject> = msg_send![class!(SCStreamConfiguration), new];
         let area: NSRect = msg_send![&*filter, contentRect];
         let scale: f32 = msg_send![&*filter, pointPixelScale];
@@ -572,19 +558,13 @@ pub unsafe fn start(tx: UiSender, id: u64, token: CaptureToken) {
         let _: () = msg_send![&*config,setPixelFormat:u32::from_be_bytes(*b"BGRA")];
         let _: () = msg_send![&*config,setShowsCursor:Bool::NO];
         let stream: Allocated<AnyObject> = msg_send![class!(SCStream), alloc];
-        let stream: Retained<AnyObject> =
-            msg_send![stream,initWithFilter:&*filter,configuration:&*config,delegate:NIL];
+        let stream: Retained<AnyObject> = msg_send![stream,initWithFilter:&*filter,configuration:&*config,delegate:NIL];
         let out: Retained<AnyObject> = msg_send![class!(WaliOutput), new];
         unsafe extern "C" {
             fn objc_setAssociatedObject(o: Obj, k: *const u8, v: Obj, policy: usize);
         }
         static KEY: u8 = 0;
-        objc_setAssociatedObject(
-            Retained::as_ptr(&stream) as Obj,
-            &KEY,
-            Retained::as_ptr(&out) as Obj,
-            1,
-        );
+        objc_setAssociatedObject(Retained::as_ptr(&stream) as Obj, &KEY, Retained::as_ptr(&out) as Obj, 1);
         let queue = dispatch_queue_create(c"cn.xiaofuge.ai.video".as_ptr(), NIL);
         let ok: Bool = msg_send![&*stream,addStreamOutput:&*out,type:0isize,sampleHandlerQueue:queue,error:std::ptr::null_mut::<Obj>()];
         dispatch_release(queue);
@@ -595,12 +575,7 @@ pub unsafe fn start(tx: UiSender, id: u64, token: CaptureToken) {
         let handle = Retained::as_ptr(&stream) as usize;
         {
             let mut state = STATE.lock().unwrap();
-            if state.capture
-                != (CaptureStamp {
-                    generation: id,
-                    token,
-                })
-            {
+            if state.capture != (CaptureStamp { generation: id, token }) {
                 return;
             }
             state.meter = Some(feedback::Meter::new());
@@ -624,10 +599,7 @@ pub unsafe fn start(tx: UiSender, id: u64, token: CaptureToken) {
                     token,
                     Err(capture_error(error, "屏幕采集启动失败，请重试")),
                 ));
-            } else if completion_tx
-                .send(Event::Video(id, token, Ok(handle)))
-                .is_err()
-            {
+            } else if completion_tx.send(Event::Video(id, token, Ok(handle))).is_err() {
                 stop_token(token);
                 drop(Retained::from_raw(handle as Obj));
             }
@@ -757,125 +729,4 @@ pub(super) unsafe fn check_encoding(file: &str) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capture_permission_failures_keep_the_hard_block_code() {
-        let permission = capture_error_reason(Some(-3801), "屏幕采集启动失败，请重试");
-        assert_eq!(permission, screen_permission_error());
-        assert!(permission.starts_with("[BLOCKED_PERMISSION_SCREEN]"));
-
-        let missing = screen_permission_error();
-        assert!(missing.starts_with("[BLOCKED_PERMISSION_SCREEN]"));
-
-        let transient = capture_error_reason(Some(-3802), "屏幕采集启动失败，请重试");
-        assert_eq!(transient, "屏幕采集启动失败，请重试");
-        assert!(!transient.starts_with("[BLOCKED_"));
-    }
-
-    #[test]
-    fn capture_tokens_are_unique_and_only_the_selected_capture_is_current() {
-        let first = CaptureToken::next();
-        let second = CaptureToken::next();
-        assert!(first.is_valid() && second.is_valid());
-        assert_ne!(first, second);
-
-        let first_stamp = CaptureStamp {
-            generation: 1,
-            token: first,
-        };
-        let second_stamp = CaptureStamp {
-            generation: 2,
-            token: second,
-        };
-        assert_ne!(first_stamp, second_stamp);
-        assert!(first_stamp.is_valid());
-        assert!(!CaptureStamp::default().is_valid());
-    }
-
-    #[test]
-    fn task_capture_never_stops_or_claims_a_user_stream() {
-        let mut ownership = CaptureOwnership::default();
-        let user = CaptureToken::next();
-        assert_eq!(ownership.request(CaptureOwner::Task), CaptureRequest::Start);
-        assert_eq!(ownership.request(CaptureOwner::User), CaptureRequest::Start);
-
-        assert_eq!(ownership.begin(CaptureOwner::User, user), None);
-        assert_eq!(ownership.request(CaptureOwner::Task), CaptureRequest::Wait);
-        assert_eq!(ownership.finish(user, true), Some(CaptureOwner::User));
-        assert_eq!(ownership.request(CaptureOwner::Task), CaptureRequest::Reuse);
-        assert_eq!(ownership.stop_task(), None);
-        assert_eq!(ownership.owner(), Some(CaptureOwner::User));
-        assert_eq!(ownership.token(), Some(user));
-    }
-
-    #[test]
-    fn task_stream_is_reused_only_by_the_task_and_can_be_stopped_by_it() {
-        let mut ownership = CaptureOwnership::default();
-        let task = CaptureToken::next();
-        assert_eq!(ownership.begin(CaptureOwner::Task, task), None);
-        assert_eq!(ownership.finish(task, true), Some(CaptureOwner::Task));
-        assert_eq!(ownership.request(CaptureOwner::Task), CaptureRequest::Reuse);
-        // A user toggle must cancel/replace the task owner explicitly rather
-        // than silently reclassifying the existing stream as user-owned.
-        assert_eq!(ownership.request(CaptureOwner::User), CaptureRequest::Wait);
-        assert_eq!(ownership.stop_task(), Some(task));
-        assert!(!ownership.is_requested());
-    }
-
-    #[test]
-    fn late_callbacks_cannot_retire_or_replace_a_new_capture_generation() {
-        let mut ownership = CaptureOwnership::default();
-        let old = CaptureToken::next();
-        let new = CaptureToken::next();
-        assert_eq!(ownership.begin(CaptureOwner::Task, old), None);
-        assert_eq!(ownership.begin(CaptureOwner::Task, new), Some(old));
-        assert_eq!(ownership.finish(old, true), None);
-        assert_eq!(ownership.finish(old, false), None);
-        assert!(!ownership.stop_token(old));
-        assert_eq!(ownership.token(), Some(new));
-        assert_eq!(ownership.finish(new, true), Some(CaptureOwner::Task));
-    }
-
-    #[test]
-    fn capture_ownership_accepts_one_current_receipt_and_cleans_up_failures() {
-        let mut ownership = CaptureOwnership::default();
-        let current = CaptureToken::next();
-        assert_eq!(ownership.begin(CaptureOwner::User, current), None);
-        assert_eq!(ownership.finish(current, true), Some(CaptureOwner::User));
-        assert_eq!(ownership.finish(current, true), None);
-        assert_eq!(ownership.finish(current, false), None);
-        assert_eq!(ownership.owner(), Some(CaptureOwner::User));
-        assert_eq!(ownership.token(), Some(current));
-        assert_eq!(ownership.stop_task(), None);
-
-        let failed = CaptureToken::next();
-        assert_eq!(ownership.begin(CaptureOwner::Task, failed), Some(current));
-        assert_eq!(ownership.finish(failed, false), Some(CaptureOwner::Task));
-        assert!(!ownership.is_requested());
-        assert_eq!(ownership.owner(), None);
-        assert_eq!(ownership.token(), None);
-        assert_eq!(ownership.request(CaptureOwner::Task), CaptureRequest::Start);
-    }
-
-    #[test]
-    fn expired_capture_callbacks_cannot_clear_or_replace_the_new_stream() {
-        let mut ownership = CaptureOwnership::default();
-        let old = CaptureToken::next();
-        let new = CaptureToken::next();
-        assert_eq!(ownership.begin(CaptureOwner::Task, old), None);
-        assert_eq!(ownership.finish(old, true), Some(CaptureOwner::Task));
-        assert_eq!(ownership.begin(CaptureOwner::Task, new), Some(old));
-        assert_eq!(ownership.finish(old, true), None);
-        assert_eq!(ownership.finish(old, false), None);
-        assert_eq!(ownership.finish(new, true), Some(CaptureOwner::Task));
-        assert_eq!(ownership.finish(old, true), None);
-        assert_eq!(ownership.finish(old, false), None);
-        assert!(!ownership.stop_token(old));
-        assert_eq!(ownership.owner(), Some(CaptureOwner::Task));
-        assert_eq!(ownership.token(), Some(new));
-        assert_eq!(ownership.request(CaptureOwner::Task), CaptureRequest::Reuse);
-        assert_eq!(ownership.stop_task(), Some(new));
-    }
-}
+mod tests;

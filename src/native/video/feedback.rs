@@ -1,3 +1,8 @@
+// [INPUT]: 像素帧与动作基线。
+// [OUTPUT]: 核对画面变化并生成动作回执。
+// [POS]: 由 native/video.rs 装配。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 use super::*;
 use std::time::Duration;
 
@@ -100,10 +105,7 @@ pub(in crate::native) struct PixelSamples {
 }
 
 impl Reference {
-    pub(in crate::native) fn acquire(
-        after: Option<FrameMark>,
-        cancel: &crate::task::Cancel,
-    ) -> Result<Self, String> {
+    pub(in crate::native) fn acquire(after: Option<FrameMark>, cancel: &crate::task::Cancel) -> Result<Self, String> {
         let start = Instant::now();
         let mut s = STATE.lock().unwrap();
         let capture = s.capture;
@@ -122,19 +124,10 @@ impl Reference {
                 drop(s);
                 return Self::snapshot(capture, cancel);
             }
-            let Some(delay) = wait_for(
-                after,
-                count,
-                s.received.map(|t| t.elapsed()),
-                start.elapsed(),
-            )?
-            else {
+            let Some(delay) = wait_for(after, count, s.received.map(|t| t.elapsed()), start.elapsed())? else {
                 break;
             };
-            s = NEW
-                .wait_timeout(s, delay.min(Duration::from_millis(40)))
-                .unwrap()
-                .0;
+            s = NEW.wait_timeout(s, delay.min(Duration::from_millis(40))).unwrap().0;
         }
         let pixel = s
             .pixel
@@ -173,8 +166,7 @@ impl Reference {
     ) -> Result<Option<(WindowPixels, String)>, String> {
         let deadline = Instant::now() + Duration::from_millis(1600);
         while Instant::now() < deadline {
-            let Some(mut reference) = Self::next_window_frame(capture, after, deadline, cancel)?
-            else {
+            let Some(mut reference) = Self::next_window_frame(capture, after, deadline, cancel)? else {
                 break;
             };
             after = reference.sequence;
@@ -185,9 +177,7 @@ impl Reference {
             // request proceeds. Only the latest snapshot can be cached.
             let settle = deadline.min(Instant::now() + Duration::from_millis(180));
             while Instant::now() < settle {
-                let Some(next) =
-                    Self::next_window_frame(capture, reference.sequence, settle, cancel)?
-                else {
+                let Some(next) = Self::next_window_frame(capture, reference.sequence, settle, cancel)? else {
                     break;
                 };
                 reference = next;
@@ -235,18 +225,12 @@ impl Reference {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            s = NEW
-                .wait_timeout(s, remaining.min(Duration::from_millis(20)))
-                .unwrap()
-                .0;
+            s = NEW.wait_timeout(s, remaining.min(Duration::from_millis(20))).unwrap().0;
         }
     }
-    pub(in crate::native) fn snapshot(
-        capture: CaptureStamp,
-        cancel: &crate::task::Cancel,
-    ) -> Result<Self, String> {
+    pub(in crate::native) fn snapshot(capture: CaptureStamp, cancel: &crate::task::Cancel) -> Result<Self, String> {
         cancel.check()?;
-        let timing = crate::performance::Span::new("screen_snapshot");
+        let timing = crate::diagnostics::performance::Span::new("screen_snapshot");
         let (source, before) = {
             let state = STATE.lock().unwrap();
             if !capture.is_valid() || capture != state.capture || state.active == 0 {
@@ -285,9 +269,7 @@ impl Reference {
                 Ok(result) => break result?,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
                 _ => {
-                    return Err(
-                        "[BLOCKED_WINDOW_NOT_READY] 操作后未能取得新画面，请检查原窗口".into(),
-                    );
+                    return Err("[BLOCKED_WINDOW_NOT_READY] 操作后未能取得新画面，请检查原窗口".into());
                 }
             }
         };
@@ -315,9 +297,7 @@ impl Reference {
             pixel: Pixel(unsafe { CFRetain(pixel.0) }),
             capture,
             sequence: state.frames,
-            received: state
-                .received
-                .ok_or("[BLOCKED_PERMISSION_SCREEN] 没有可用的屏幕画面")?,
+            received: state.received.ok_or("[BLOCKED_PERMISSION_SCREEN] 没有可用的屏幕画面")?,
             prep: Duration::ZERO,
         };
         timing.record("ready", serde_json::json!({}));
@@ -340,36 +320,28 @@ impl Reference {
         if after_mark.capture.is_valid() && after_mark.capture != capture {
             return Err("屏幕感知已变化".into());
         }
-        let mut reference = match Self::next_window_frame(
-            capture,
-            after_mark.sequence,
-            start + Duration::from_millis(320),
-            cancel,
-        )? {
-            Some(frame) => frame,
-            None => Self::snapshot(capture, cancel)?,
-        };
+        let mut reference =
+            match Self::next_window_frame(capture, after_mark.sequence, start + Duration::from_millis(320), cancel)? {
+                Some(frame) => frame,
+                None => Self::snapshot(capture, cancel)?,
+            };
         let Ok(mut pixels) = reference.copy_window(frame, screen) else {
             let reference = Self::acquire(Some(after_mark), cancel)?;
             return Ok((reference, None));
         };
         // An unchanged target receives the full settle budget to allow delayed
         // app updates. Unrelated animation outside it does not reset the timer.
-        let cap = (start + Duration::from_millis(320))
-            .max(reference.received + Duration::from_millis(80));
+        let cap = (start + Duration::from_millis(320)).max(reference.received + Duration::from_millis(80));
         // A quick toolbar or scrollbar redraw can arrive before the actual
         // page scroll. Keep a minimum observation interval after dispatch.
         let earliest = start + Duration::from_millis(240);
         let mut changed_at = reference.received;
         loop {
-            let deadline =
-                window_settle_deadline(cap, earliest, changed_at, prior == Some(&pixels));
+            let deadline = window_settle_deadline(cap, earliest, changed_at, prior == Some(&pixels));
             if Instant::now() >= deadline {
                 break;
             }
-            let Some(next) =
-                Self::next_window_frame(capture, reference.sequence, deadline, cancel)?
-            else {
+            let Some(next) = Self::next_window_frame(capture, reference.sequence, deadline, cancel)? else {
                 break;
             };
             if !pixels.matches(&next, frame, screen)? {
@@ -382,11 +354,7 @@ impl Reference {
         cancel.check()?;
         Ok((reference, Some(pixels)))
     }
-    pub(in crate::native) fn copy_window(
-        &self,
-        frame: NSRect,
-        screen: NSSize,
-    ) -> Result<WindowPixels, String> {
+    pub(in crate::native) fn copy_window(&self, frame: NSRect, screen: NSSize) -> Result<WindowPixels, String> {
         let region = PixelRegion::window(&self.pixel, frame, screen)?;
         let mut bytes = Vec::with_capacity(region.byte_len()?);
         region.with_rows(&self.pixel, |row| {
@@ -435,25 +403,19 @@ impl Reference {
     pub(super) fn encode(mut self, image: bool) -> Result<(String, Self), String> {
         let start = Instant::now();
         let data = objc2::rc::autoreleasepool(|_| unsafe {
-            let ci: Obj =
-                msg_send![class!(CIImage),imageWithCVPixelBuffer:self.pixel.0.cast::<CVBuffer>()];
+            let ci: Obj = msg_send![class!(CIImage),imageWithCVPixelBuffer:self.pixel.0.cast::<CVBuffer>()];
             encode_observation(ci, image)
         })?;
         self.prep = start.elapsed();
         self.check()?;
         Ok((data, self))
     }
-    pub(in crate::native) fn window_text(
-        mut self,
-        frame: NSRect,
-        screen: NSSize,
-    ) -> Result<(String, Self), String> {
+    pub(in crate::native) fn window_text(mut self, frame: NSRect, screen: NSSize) -> Result<(String, Self), String> {
         let start = Instant::now();
         let (width, height) = dimensions(self.pixel.0);
         let crop = window_crop(frame, screen, width, height)?;
         let data = objc2::rc::autoreleasepool(|_| unsafe {
-            let ci: Obj =
-                msg_send![class!(CIImage),imageWithCVPixelBuffer:self.pixel.0.cast::<CVBuffer>()];
+            let ci: Obj = msg_send![class!(CIImage),imageWithCVPixelBuffer:self.pixel.0.cast::<CVBuffer>()];
             if ci.is_null() {
                 return Err("无法读取画面");
             }
@@ -500,12 +462,7 @@ impl Reference {
         }
         self.check()
     }
-    pub(in crate::native) fn same_patch(
-        &self,
-        later: &Self,
-        screen: NSSize,
-        at: NSPoint,
-    ) -> Result<bool, String> {
+    pub(in crate::native) fn same_patch(&self, later: &Self, screen: NSSize, at: NSPoint) -> Result<bool, String> {
         if self.capture != later.capture || dimensions(self.pixel.0) != dimensions(later.pixel.0) {
             return Err("目标画面已变化，无法核对原目标".into());
         }
@@ -513,12 +470,7 @@ impl Reference {
     }
 }
 
-fn window_settle_deadline(
-    cap: Instant,
-    earliest: Instant,
-    changed_at: Instant,
-    unchanged: bool,
-) -> Instant {
+fn window_settle_deadline(cap: Instant, earliest: Instant, changed_at: Instant, unchanged: bool) -> Instant {
     if unchanged {
         cap
     } else {
@@ -528,12 +480,7 @@ fn window_settle_deadline(
 
 // AX uses top-left points; CI uses bottom-left pixels. Only expose fully
 // visible pixels on the captured main display, rounded inward at the edges.
-fn window_crop(
-    frame: NSRect,
-    screen: NSSize,
-    width: usize,
-    height: usize,
-) -> Result<NSRect, String> {
+fn window_crop(frame: NSRect, screen: NSSize, width: usize, height: usize) -> Result<NSRect, String> {
     if screen.width <= 0. || screen.height <= 0. || width == 0 || height == 0 {
         return Err("无法确定屏幕范围".into());
     }
@@ -583,11 +530,7 @@ impl PixelRegion {
             .filter(|n| *n <= 32 * 1024 * 1024)
             .ok_or("目标区域过大，无法缓存像素".into())
     }
-    fn with_rows(
-        &self,
-        pixel: &Pixel,
-        mut inspect: impl FnMut(&[u8]) -> bool,
-    ) -> Result<bool, String> {
+    fn with_rows(&self, pixel: &Pixel, mut inspect: impl FnMut(&[u8]) -> bool) -> Result<bool, String> {
         let (width, height) = dimensions(pixel.0);
         if (width, height) != (self.display_width, self.display_height)
             || self.left + self.width > width
@@ -617,10 +560,7 @@ impl PixelRegion {
                 return Err("无效的画面布局".into());
             }
             for row in self.top..self.top + self.height {
-                let bytes = std::slice::from_raw_parts(
-                    base.add(row * stride + self.left * 4),
-                    self.width * 4,
-                );
+                let bytes = std::slice::from_raw_parts(base.add(row * stride + self.left * 4), self.width * 4);
                 if !inspect(bytes) {
                     return Ok(false);
                 }
@@ -642,9 +582,7 @@ impl WindowPixels {
         frame: NSRect,
         screen: NSSize,
     ) -> Result<bool, String> {
-        if reference.capture != self.capture
-            || PixelRegion::window(&reference.pixel, frame, screen)? != self.region
-        {
+        if reference.capture != self.capture || PixelRegion::window(&reference.pixel, frame, screen)? != self.region {
             return Ok(false);
         }
         let mut offset = 0;
@@ -729,179 +667,11 @@ fn patch(p: &Pixel, size: NSSize, at: NSPoint) -> Result<Vec<u8>, String> {
         let len = ((x + 17).min(w) - left) * 4;
         let mut out = Vec::with_capacity(len * 33);
         for row in y.saturating_sub(16)..(y + 17).min(h) {
-            out.extend_from_slice(std::slice::from_raw_parts(
-                base.add(row * stride + left * 4),
-                len,
-            ));
+            out.extend_from_slice(std::slice::from_raw_parts(base.add(row * stride + left * 4), len));
         }
         Ok(out)
     }
 }
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn unchanged_target_waits_for_update_but_unrelated_animation_does_not_delay_a_changed_region() {
-        let now = Instant::now();
-        let cap = now + Duration::from_millis(320);
-        let earliest = now + Duration::from_millis(240);
-        assert_eq!(window_settle_deadline(cap, earliest, now, true), cap);
-        assert_eq!(window_settle_deadline(cap, earliest, now, false), earliest);
-        assert_eq!(
-            window_settle_deadline(cap, earliest, now + Duration::from_millis(300), false),
-            cap
-        );
-    }
-    #[test]
-    fn cache_compares_exact_target_pixels_and_capture_generation() {
-        unsafe extern "C" {
-            fn CVPixelBufferCreate(
-                a: Obj,
-                w: usize,
-                h: usize,
-                fmt: u32,
-                attrs: Obj,
-                out: *mut Obj,
-            ) -> i32;
-        }
-        unsafe {
-            let mut buf = NIL;
-            assert_eq!(
-                CVPixelBufferCreate(NIL, 100, 80, u32::from_be_bytes(*b"BGRA"), NIL, &mut buf),
-                0
-            );
-            let reference = Reference {
-                pixel: Pixel(buf),
-                capture: CaptureStamp {
-                    generation: 1,
-                    token: CaptureToken(1),
-                },
-                sequence: 1,
-                received: Instant::now(),
-                prep: Duration::ZERO,
-            };
-            let screen = NSSize::new(50., 40.);
-            let frame = NSRect::new(NSPoint::new(10., 10.), NSSize::new(20., 20.));
-            assert_eq!(CVPixelBufferLockBaseAddress(buf, 0), 0);
-            let stride = CVPixelBufferGetBytesPerRow(buf);
-            CVPixelBufferGetBaseAddress(buf)
-                .cast::<u8>()
-                .write_bytes(0, stride * 80);
-            assert_eq!(CVPixelBufferUnlockBaseAddress(buf, 0), 0);
-            let cached = reference.copy_window(frame, screen).unwrap();
-            assert!(cached.matches(&reference, frame, screen).unwrap());
-            assert_eq!(CVPixelBufferLockBaseAddress(buf, 0), 0);
-            *CVPixelBufferGetBaseAddress(buf).cast::<u8>() = 1;
-            assert_eq!(CVPixelBufferUnlockBaseAddress(buf, 0), 0);
-            assert!(cached.matches(&reference, frame, screen).unwrap());
-            assert_eq!(CVPixelBufferLockBaseAddress(buf, 0), 0);
-            *CVPixelBufferGetBaseAddress(buf)
-                .cast::<u8>()
-                .add(40 * stride + 40 * 4) = 1;
-            assert_eq!(CVPixelBufferUnlockBaseAddress(buf, 0), 0);
-            assert!(!cached.matches(&reference, frame, screen).unwrap());
-            assert_ne!(cached, reference.copy_window(frame, screen).unwrap());
-            let mut current = reference.copy_window(frame, screen).unwrap();
-            current.capture.token = CaptureToken(2);
-            assert!(!current.matches(&reference, frame, screen).unwrap());
-        }
-    }
-    #[test]
-    fn window_crop_maps_ax_points_to_retina_ci_pixels() {
-        let screen = NSSize::new(1000., 800.);
-        let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
-        assert_eq!(
-            window_crop(rect(100., 200., 400., 300.), screen, 2000, 1600).unwrap(),
-            rect(200., 600., 800., 600.)
-        );
-        assert_eq!(
-            window_crop(rect(-10., 750., 70., 90.), screen, 2000, 1600).unwrap(),
-            rect(0., 0., 120., 100.)
-        );
-        assert!(window_crop(rect(1001., 0., 200., 200.), screen, 2000, 1600).is_err());
-        assert_eq!(
-            window_crop(rect(10.1, 20.1, 5.8, 6.8), screen, 2000, 1600).unwrap(),
-            rect(21., 1547., 10., 12.)
-        );
-    }
-    #[test]
-    fn retina_patch_is_local_and_clips_at_edges() {
-        unsafe extern "C" {
-            fn CVPixelBufferCreate(
-                a: Obj,
-                w: usize,
-                h: usize,
-                fmt: u32,
-                attrs: Obj,
-                out: *mut Obj,
-            ) -> i32;
-        }
-        unsafe {
-            let mut buf = NIL;
-            assert_eq!(
-                CVPixelBufferCreate(NIL, 100, 80, u32::from_be_bytes(*b"BGRA"), NIL, &mut buf),
-                0
-            );
-            let pixel = Pixel(buf);
-            let size = NSSize::new(50., 40.);
-            let middle = NSPoint::new(25., 20.);
-            let corner = NSPoint::new(0., 0.);
-            assert_eq!(CVPixelBufferLockBaseAddress(buf, 0), 0);
-            let stride = CVPixelBufferGetBytesPerRow(buf);
-            CVPixelBufferGetBaseAddress(buf)
-                .cast::<u8>()
-                .write_bytes(0, stride * 80);
-            assert_eq!(CVPixelBufferUnlockBaseAddress(buf, 0), 0);
-            let original = patch(&pixel, size, middle).unwrap();
-            let edge = patch(&pixel, size, corner).unwrap();
-            assert_eq!(edge.len(), 17 * 17 * 4);
-            assert_eq!(CVPixelBufferLockBaseAddress(buf, 0), 0);
-            CVPixelBufferGetBaseAddress(buf)
-                .cast::<u8>()
-                .add(40 * stride + 50 * 4)
-                .write(255);
-            assert_eq!(CVPixelBufferUnlockBaseAddress(buf, 0), 0);
-            assert_ne!(patch(&pixel, size, middle).unwrap(), original);
-            assert_eq!(patch(&pixel, size, corner).unwrap(), edge);
-            assert!(patch(&pixel, size, NSPoint::new(50., 40.)).is_err());
-        }
-    }
-    #[test]
-    fn first_frame_and_quiet_frame_are_ready() {
-        let mark = |sequence| FrameMark {
-            sequence,
-            ..FrameMark::default()
-        };
-        assert_eq!(
-            wait_for(None, 1, Some(Duration::ZERO), Duration::ZERO),
-            Ok(None)
-        );
-        assert_eq!(
-            wait_for(
-                Some(mark(1)),
-                2,
-                Some(Duration::from_millis(80)),
-                Duration::from_millis(90)
-            ),
-            Ok(None)
-        );
-    }
-    #[test]
-    fn animation_is_bounded_but_stale_frames_never_pass() {
-        let check = |count, ms| {
-            wait_for(
-                Some(FrameMark {
-                    sequence: 4,
-                    ..FrameMark::default()
-                }),
-                count,
-                Some(Duration::ZERO),
-                Duration::from_millis(ms),
-            )
-        };
-        assert_eq!(check(5, 300), Ok(Some(Duration::from_millis(20))));
-        assert_eq!(check(6, 320), Ok(None));
-        assert!(check(4, 2000).is_err());
-        assert!(wait_for(None, 0, None, Duration::from_secs(2)).is_err());
-    }
-}
+mod tests;

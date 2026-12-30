@@ -1,3 +1,8 @@
+// [INPUT]: Brain、Tools和取消令牌。
+// [OUTPUT]: 驱动正式任务的模型工具循环。
+// [POS]: 由 harness/mod.rs 装配。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 // Shared tool loop. Planning belongs to the model; execution guards use real receipts.
 use super::*;
 
@@ -13,7 +18,7 @@ pub(crate) fn run_report<B: Brain, T: Tools>(
     run_loop(brain, tools, goal, context, cancel, inbox, log)
 }
 
-pub(super) fn run_loop<B: Brain, T: Tools>(
+fn run_loop<B: Brain, T: Tools>(
     brain: &mut B,
     tools: &mut T,
     goal: &str,
@@ -32,7 +37,7 @@ pub(super) fn run_loop<B: Brain, T: Tools>(
     let mut tools_schema = schemas();
     // An explicit app/directory search scope is a data-egress boundary, not
     // an alternative planner. Keep this restriction in the executor.
-    let scoped_lookup = crate::navigation::scoped_lookup(goal);
+    let scoped_lookup = crate::desktop::navigation::scoped_lookup(goal);
     if scoped_lookup {
         messages[0]["content"] = json!(format!(
             "{SYSTEM}\n只在用户指定的应用或目录内检索，不向外部搜索引擎发送本地搜索词。"
@@ -91,7 +96,7 @@ pub(super) fn run_loop<B: Brain, T: Tools>(
             }));
         }
 
-        let turn = {
+        let mut turn = {
             compact_control_history(&mut messages);
             compact_text_read_history(&mut messages);
             tools.before_model(&scope);
@@ -102,10 +107,7 @@ pub(super) fn run_loop<B: Brain, T: Tools>(
                 Err(_) if scope.superseded() => {
                     cancel.check()?;
                     tools.intent_changed(false);
-                    log(
-                        "智能体 · 提醒",
-                        "已取消旧意图的模型请求，按补充内容重新规划",
-                    );
+                    log("智能体 · 提醒", "已取消旧意图的模型请求，按补充内容重新规划");
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -140,7 +142,7 @@ pub(super) fn run_loop<B: Brain, T: Tools>(
             if !calls.is_empty() {
                 message["tool_calls"] = json!(calls);
             }
-            if let Some(reasoning) = turn.continuation {
+            if let Some(reasoning) = turn.continuation.take() {
                 message["reasoning_content"] = json!(reasoning);
             }
             messages.push(message);
@@ -154,304 +156,22 @@ pub(super) fn run_loop<B: Brain, T: Tools>(
             }
             continue;
         }
-        // A desktop capability failure is a hard boundary. Let the model make
-        // at most one background research fallback, but never accept a plain
-        // answer or allow the same blocked capability to be retried through a
-        // different tool, argument or application name.
-        if let Some(state) = &block {
-            if state.code == CapabilityBlock::WriteProtection {
-                return finish_blocked(state, &research_material, &research_queries, log);
+        if let Some(state) = block.take() {
+            if let Some(failure) = recovery::recover(
+                state,
+                turn,
+                goal,
+                scoped_lookup,
+                tools,
+                &scope,
+                cancel,
+                &mut messages,
+                log,
+            )? {
+                return finish_blocked(&failure, &research_material, &research_queries, log);
             }
-            if state.code == CapabilityBlock::Window && !state.window_recovery_attempted {
-                if turn.calls.len() == 1 && window_recovery_tool(&turn.calls[0].name) {
-                    let recovery = &turn.calls[0];
-                    log(
-                        "智能体 · 恢复",
-                        &format!("window_not_ready · 只读核验一次（{}）", recovery.name),
-                    );
-                    let call = turn.calls[0].clone();
-                    messages.push(json!({
-                        "role": "assistant",
-                        "tool_calls": [{
-                            "id": call.id,
-                            "type": "function",
-                            "function": {"name": call.name, "arguments": call.args.to_string()}
-                        }]
-                    }));
-                    let outcome = tools.call(&call.name, &call.args, &scope);
-                    cancel.check()?;
-                    if matches!(&outcome, Ok(text) if write_protection_error(text))
-                        || matches!(&outcome, Err(error) if write_protection_error(error))
-                    {
-                        return Err(WRITE_PROTECTION_BLOCK.into());
-                    }
-                    if let Some(active) = &mut block {
-                        active.window_recovery_attempted = true;
-                    }
-                    match outcome {
-                        Ok(text)
-                            if !text.starts_with("工具执行失败")
-                                && capability_block(&text).is_none() =>
-                        {
-                            block = None;
-                            ui_error = None;
-                            log("智能体 · 恢复", "只读核验成功，继续原任务");
-                            messages.push(json!({
-                                "role": "tool",
-                                "tool_call_id": call.id,
-                                "content": text
-                            }));
-                            continue;
-                        }
-                        Ok(text) => {
-                            messages.push(json!({
-                                "role": "tool",
-                                "tool_call_id": call.id,
-                                "content": text
-                            }));
-                            return finish_blocked(
-                                block.as_ref().expect("window block active"),
-                                &research_material,
-                                &research_queries,
-                                log,
-                            );
-                        }
-                        Err(error) => {
-                            if let Some(active) = &mut block
-                                && let Some(code) = capability_block(&error)
-                            {
-                                active.code = code;
-                                active.reason =
-                                    error.lines().next().unwrap_or(&error).trim().to_owned();
-                            }
-                            messages.push(json!({
-                                "role": "tool",
-                                "tool_call_id": call.id,
-                                "content": format!("工具执行失败：{error}")
-                            }));
-                            return finish_blocked(
-                                block.as_ref().expect("window block active"),
-                                &research_material,
-                                &research_queries,
-                                log,
-                            );
-                        }
-                    }
-                }
-            }
-            if state.code == CapabilityBlock::ObservationIncomplete
-                && !state.observation_visual_recovery_attempted
-            {
-                let mut recovery_index = None;
-                for (index, candidate) in turn.calls.iter().enumerate() {
-                    if observation_visual_recovery_tool(&candidate.name, &candidate.args)
-                        == Some(true)
-                    {
-                        recovery_index = Some(index);
-                        break;
-                    }
-                }
-                if let Some(index) = recovery_index {
-                    let call = turn.calls[index].clone();
-                    log(
-                        "智能体 · 恢复",
-                        "observation_incomplete · 视觉恢复一次（screen_task）",
-                    );
-                    let calls: Vec<Value> = turn
-                        .calls
-                        .iter()
-                        .map(|item| {
-                            json!({
-                                "id": item.id,
-                                "type": "function",
-                                "function": {"name": item.name, "arguments": item.args.to_string()}
-                            })
-                        })
-                        .collect();
-                    let mut assistant = json!({"role": "assistant", "tool_calls": calls});
-                    if !turn.content.is_empty() {
-                        assistant["content"] = json!(turn.content);
-                    }
-                    if let Some(reasoning) = turn.continuation {
-                        assistant["reasoning_content"] = json!(reasoning);
-                    }
-                    messages.push(assistant);
-                    if let Some(active) = &mut block {
-                        active.observation_visual_recovery_attempted = true;
-                    }
-                    let outcome = tools.call(&call.name, &call.args, &scope);
-                    cancel.check()?;
-                    if matches!(&outcome, Ok(text) if write_protection_error(text))
-                        || matches!(&outcome, Err(error) if write_protection_error(error))
-                    {
-                        return Err(WRITE_PROTECTION_BLOCK.into());
-                    }
-                    for (other_index, other) in turn.calls.iter().enumerate() {
-                        if other_index == index {
-                            continue;
-                        }
-                        messages.push(json!({
-                            "role": "tool",
-                            "tool_call_id": other.id,
-                            "content": "未执行：观察不完整时只允许一次受护栏约束的 screen_task 视觉恢复。"
-                        }));
-                    }
-                    match outcome {
-                        Ok(text)
-                            if !text.starts_with("工具执行失败")
-                                && capability_block(&text).is_none() =>
-                        {
-                            block = None;
-                            ui_error = None;
-                            log("智能体 · 恢复", "视觉恢复成功，继续原任务");
-                            messages.push(json!({
-                                "role": "tool",
-                                "tool_call_id": call.id,
-                                "content": text
-                            }));
-                            continue;
-                        }
-                        Ok(text) => {
-                            if let Some(active) = &mut block
-                                && let Some(code) = capability_block(&text)
-                            {
-                                active.code = code;
-                                active.reason =
-                                    text.lines().next().unwrap_or(&text).trim().to_owned();
-                            }
-                            messages.push(json!({
-                                "role": "tool",
-                                "tool_call_id": call.id,
-                                "content": text
-                            }));
-                            return finish_blocked(
-                                block.as_ref().expect("observation block active"),
-                                &research_material,
-                                &research_queries,
-                                log,
-                            );
-                        }
-                        Err(error) => {
-                            if let Some(active) = &mut block
-                                && let Some(code) = capability_block(&error)
-                            {
-                                active.code = code;
-                                active.reason =
-                                    error.lines().next().unwrap_or(&error).trim().to_owned();
-                            }
-                            messages.push(json!({
-                                "role": "tool",
-                                "tool_call_id": call.id,
-                                "content": format!("工具执行失败：{error}")
-                            }));
-                            return finish_blocked(
-                                block.as_ref().expect("observation block active"),
-                                &research_material,
-                                &research_queries,
-                                log,
-                            );
-                        }
-                    }
-                } else {
-                    // A non-visual or malformed screen_task is not a valid
-                    // sparse-AX recovery. Close immediately instead of asking
-                    // the model for another attempt behind the one-shot guard.
-                    return finish_blocked(state, &research_material, &research_queries, log);
-                }
-            }
-            if state.code == CapabilityBlock::AppResolution && guess_violation(goal, &turn.calls) {
-                log(
-                    "智能体 · 阻塞",
-                    "app_resolution · 禁止猜测相似应用（立即收口）",
-                );
-                return finish_blocked(state, &research_material, &research_queries, log);
-            }
-            let fallback = (!scoped_lookup
-                && state.code != CapabilityBlock::ScreenLocked
-                && state.code != CapabilityBlock::Window
-                && state.code != CapabilityBlock::ObservationIncomplete
-                && state.code != CapabilityBlock::WriteProtection)
-                .then(|| {
-                    turn.calls
-                        .iter()
-                        .find(|call| matches!(call.name.as_str(), "web_search" | "read_page"))
-                })
-                .flatten();
-            if let Some(call) = fallback {
-                if state.background_attempted {
-                    return finish_blocked(state, &research_material, &research_queries, log);
-                }
-                let calls: Vec<Value> = turn
-                    .calls
-                    .iter()
-                    .map(|c| {
-                        json!({
-                            "id": c.id,
-                            "type": "function",
-                            "function": {"name": c.name, "arguments": c.args.to_string()}
-                        })
-                    })
-                    .collect();
-                let mut assistant = json!({"role":"assistant","tool_calls":calls});
-                if !turn.content.is_empty() {
-                    assistant["content"] = json!(turn.content);
-                }
-                if let Some(reasoning) = turn.continuation {
-                    assistant["reasoning_content"] = json!(reasoning);
-                }
-                messages.push(assistant);
-                let label = call.args["query"]
-                    .as_str()
-                    .or_else(|| call.args["url"].as_str())
-                    .unwrap_or("后台资料")
-                    .to_owned();
-                let outcome = if call.name == "web_search" {
-                    crate::research::validate_query(call.args["query"].as_str().unwrap_or(""))
-                        .and_then(|()| tools.call(&call.name, &call.args, &scope))
-                } else {
-                    tools.call(&call.name, &call.args, &scope)
-                };
-                cancel.check()?;
-                if matches!(&outcome, Ok(text) if write_protection_error(text))
-                    || matches!(&outcome, Err(error) if write_protection_error(error))
-                {
-                    return Err(WRITE_PROTECTION_BLOCK.into());
-                }
-                for other in &turn.calls {
-                    if other.id == call.id {
-                        continue;
-                    }
-                    messages.push(json!({
-                        "role": "tool",
-                        "tool_call_id": other.id,
-                        "content": "未执行：桌面能力已阻塞，只允许一次后台资料降级。"
-                    }));
-                }
-                messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": call.id,
-                    "content": match &outcome {
-                        Ok(text) => text.clone(),
-                        Err(e) => format!("工具执行失败：{e}"),
-                    }
-                }));
-                if let Some(active) = &mut block {
-                    active.background_attempted = true;
-                    if let Ok(result) = outcome {
-                        active.background_result = Some((label, call.name.clone(), result));
-                    }
-                }
-                return finish_blocked(
-                    block.as_ref().expect("block still active"),
-                    &research_material,
-                    &research_queries,
-                    log,
-                );
-            }
-            // This includes finish, empty-call prose and any further desktop
-            // call. Close immediately instead of spending the remaining
-            // step budget asking the model to guess an alternative.
-            return finish_blocked(state, &research_material, &research_queries, log);
+            ui_error = None;
+            continue;
         }
 
         if turn.calls.is_empty() {
@@ -501,32 +221,16 @@ pub(super) fn run_loop<B: Brain, T: Tools>(
             continue;
         }
 
-        let calls: Vec<Value> = turn
-            .calls
-            .iter()
-            .map(|c| {
-                json!({
-                    "id": c.id,
-                    "type": "function",
-                    "function": {"name": c.name, "arguments": c.args.to_string()}
-                })
-            })
-            .collect();
-        let mut assistant = json!({"role": "assistant", "tool_calls": calls});
-        if !turn.content.is_empty() {
-            assistant["content"] = json!(turn.content);
-        }
-        if let Some(value) = turn.continuation {
-            assistant["reasoning_content"] = Value::String(value);
-        }
-        messages.push(assistant);
+        messages_for_turn(&mut messages, &mut turn);
         // A model may batch a click, text input and finish based on the old
         // screen. Acknowledge each skipped ID so the next turn can replan.
         let mut observed = false;
         for call in &turn.calls {
             cancel.check()?;
             if scope.superseded() {
-                messages.push(json!({"role":"tool","tool_call_id":call.id,"content":"未执行：用户已更新意图，旧动作失效。"}));
+                messages.push(
+                    json!({"role":"tool","tool_call_id":call.id,"content":"未执行：用户已更新意图，旧动作失效。"}),
+                );
                 continue;
             }
 
@@ -589,20 +293,12 @@ pub(super) fn run_loop<B: Brain, T: Tools>(
                             true,
                         );
                     }
-                    messages.push(
-                        json!({"role":"tool","tool_call_id":call.id,"content":PENDING_ACTION_HINT}),
-                    );
+                    messages.push(json!({"role":"tool","tool_call_id":call.id,"content":PENDING_ACTION_HINT}));
                     verification_requested = true;
                     continue;
                 }
                 if let Some(e) = ui_error {
-                    return finish_partial_or_error(
-                        &e,
-                        &research_material,
-                        &research_queries,
-                        block.as_ref(),
-                        false,
-                    );
+                    return finish_partial_or_error(&e, &research_material, &research_queries, block.as_ref(), false);
                 }
                 let summary = call.args["summary"]
                     .as_str()
@@ -647,12 +343,10 @@ pub(super) fn run_loop<B: Brain, T: Tools>(
                 continue;
             }
 
-            if matches!(
-                call.name.as_str(),
-                "browser_search" | "web_search" | "read_page"
-            ) && let Some((_, _, prior)) = seen_research
-                .iter()
-                .find(|(name, args, _)| name == &call.name && args == &call.args)
+            if matches!(call.name.as_str(), "browser_search" | "web_search" | "read_page")
+                && let Some((_, _, prior)) = seen_research
+                    .iter()
+                    .find(|(name, args, _)| name == &call.name && args == &call.args)
             {
                 log("智能体 · 提醒", "跳过重复的搜索或读取");
                 messages.push(json!({
@@ -665,7 +359,7 @@ pub(super) fn run_loop<B: Brain, T: Tools>(
 
             if matches!(
                 call.name.as_str(),
-                crate::workbook::TOOL | crate::workbook::TABLE_TOOL
+                crate::documents::workbook::TOOL | crate::documents::workbook::TABLE_TOOL
             ) {
                 log(
                     "智能体 · 调用",
@@ -717,13 +411,13 @@ pub(super) fn run_loop<B: Brain, T: Tools>(
                     cached.error
                 ))
             } else if matches!(call.name.as_str(), "browser_search" | "web_search") {
-                crate::research::validate_query(call.args["query"].as_str().unwrap_or(""))
+                crate::services::research::validate_query(call.args["query"].as_str().unwrap_or(""))
                     .and_then(|()| tools.call(&call.name, &call.args, &scope))
             } else {
                 tools.call(&call.name, &call.args, &scope)
             };
             if let Err(error) = &outcome {
-                if error.starts_with(crate::session::events::CHECKPOINT_BLOCK) {
+                if error.starts_with(crate::conversation::session::events::CHECKPOINT_BLOCK) {
                     return Err(error.clone());
                 }
             }
@@ -734,7 +428,7 @@ pub(super) fn run_loop<B: Brain, T: Tools>(
             // user decides; the model may not retry around it, so the turn
             // closes as waiting for the user with the request spelled out.
             if let Err(error) = &outcome
-                && let Some(message) = error.strip_prefix(crate::approval::MARKER)
+                && let Some(message) = error.strip_prefix(crate::desktop::approval::MARKER)
             {
                 let message = message.trim();
                 log("智能体 · 确认", message);
@@ -747,10 +441,7 @@ pub(super) fn run_loop<B: Brain, T: Tools>(
             if matches!(&outcome, Ok(text) if write_protection_error(text))
                 || matches!(&outcome, Err(error) if write_protection_error(error))
             {
-                log(
-                    "智能体 · 结果",
-                    &format!("工具执行失败：{WRITE_PROTECTION_BLOCK}"),
-                );
+                log("智能体 · 结果", &format!("工具执行失败：{WRITE_PROTECTION_BLOCK}"));
                 return Err(WRITE_PROTECTION_BLOCK.into());
             }
             if !duplicate && cached_failure.is_none() {
@@ -784,17 +475,22 @@ pub(super) fn run_loop<B: Brain, T: Tools>(
                             | "rename_file"
                             | "create_folder"
                             | "delete_file"
-                            | crate::workbook::TOOL
-                            | crate::workbook::TABLE_TOOL
-                            | crate::presentation::TOOL
-                            | crate::workbook_edit::TOOL
-                            | crate::workbook_edit::EDIT_TOOL
-                            | crate::word::TOOL
+                            | crate::documents::workbook::TOOL
+                            | crate::documents::workbook::TABLE_TOOL
+                            | crate::documents::presentation::TOOL
+                            | crate::documents::workbook_edit::TOOL
+                            | crate::documents::workbook_edit::EDIT_TOOL
+                            | crate::documents::word::TOOL
                     );
                 tools.intent_changed(may_have_mutated);
                 let receipt = match outcome {
-                    Ok(text) => format!("旧意图已更新；已有执行回执：{}。先核对当前实际状态，不要重放动作。", take_chars(&text, 1600)),
-                    Err(_) => "旧意图已更新，工具已停止等待；此前动作可能已提交，请先核对当前实际状态，不得自动重放。".into(),
+                    Ok(text) => format!(
+                        "旧意图已更新；已有执行回执：{}。先核对当前实际状态，不要重放动作。",
+                        take_chars(&text, 1600)
+                    ),
+                    Err(_) => {
+                        "旧意图已更新，工具已停止等待；此前动作可能已提交，请先核对当前实际状态，不得自动重放。".into()
+                    }
                 };
                 messages.push(json!({"role":"tool","tool_call_id":call.id,"content":receipt}));
                 log("智能体 · 提醒", "旧意图执行已中断，重新观察后继续");
@@ -820,11 +516,7 @@ pub(super) fn run_loop<B: Brain, T: Tools>(
                 });
             }
             if !duplicate
-                && (ui_action(&call.name)
-                    || matches!(
-                        call.name.as_str(),
-                        "open_app" | "open_url" | "browser_search"
-                    ))
+                && (ui_action(&call.name) || matches!(call.name.as_str(), "open_app" | "open_url" | "browser_search"))
             {
                 repeats = 0;
                 last_ui = Some((call.name.clone(), call.args.clone(), revision));
@@ -839,22 +531,13 @@ pub(super) fn run_loop<B: Brain, T: Tools>(
                     failed_mutations = 0;
                 }
                 if failed_mutations >= 4 {
-                    let problem = outcome
-                        .as_ref()
-                        .err()
-                        .map_or("动作结果未核实", String::as_str);
+                    let problem = outcome.as_ref().err().map_or("动作结果未核实", String::as_str);
                     log(
                         "智能体 · 结果",
-                        &format!(
-                            "工具执行失败：{}",
-                            short(problem.lines().next().unwrap_or(problem))
-                        ),
+                        &format!("工具执行失败：{}", short(problem.lines().next().unwrap_or(problem))),
                     );
                     return finish_partial_or_error(
-                        &format!(
-                            "连续界面操作无法完成，已停止继续尝试。最近问题：{}",
-                            short(problem)
-                        ),
+                        &format!("连续界面操作无法完成，已停止继续尝试。最近问题：{}", short(problem)),
                         &research_material,
                         &research_queries,
                         block.as_ref(),
@@ -865,9 +548,7 @@ pub(super) fn run_loop<B: Brain, T: Tools>(
             if window_tool(&call.name) {
                 if let Err(e) = &outcome {
                     ui_error = Some(short(e.lines().next().unwrap_or(e)));
-                } else if call.name != "ui_inspect"
-                    || (needed_verification && !tools.needs_verification())
-                {
+                } else if call.name != "ui_inspect" || (needed_verification && !tools.needs_verification()) {
                     ui_error = None;
                 }
             } else if outcome.is_ok() && call.name == "write_desktop_file" {
@@ -876,12 +557,12 @@ pub(super) fn run_loop<B: Brain, T: Tools>(
 
             if matches!(
                 call.name.as_str(),
-                crate::workbook::TOOL
-                    | crate::workbook::TABLE_TOOL
-                    | crate::presentation::TOOL
-                    | crate::workbook_edit::TOOL
-                    | crate::workbook_edit::EDIT_TOOL
-                    | crate::word::TOOL
+                crate::documents::workbook::TOOL
+                    | crate::documents::workbook::TABLE_TOOL
+                    | crate::documents::presentation::TOOL
+                    | crate::documents::workbook_edit::TOOL
+                    | crate::documents::workbook_edit::EDIT_TOOL
+                    | crate::documents::word::TOOL
             ) && (outcome.is_ok())
                 && scope.try_finish()
             {
@@ -889,7 +570,7 @@ pub(super) fn run_loop<B: Brain, T: Tools>(
                     Ok(receipt) => log("智能体 · 结果", &short(receipt)),
                     Err(error) => log("智能体 · 结果", &format!("工具执行失败：{}", short(error))),
                 }
-                if call.name == crate::presentation::TOOL && tools.needs_verification() {
+                if call.name == crate::documents::presentation::TOOL && tools.needs_verification() {
                     return outcome.map(|text| TaskAnswer {
                         source: None,
                         outcome: TaskOutcome::Partial,
@@ -922,19 +603,12 @@ pub(super) fn run_loop<B: Brain, T: Tools>(
                 if enter_pressed(call, &outcome) {
                     enter_observed = true;
                 }
-                let browser_content = content.is_some()
-                    && matches!(
-                        call.name.as_str(),
-                        "browser_search" | "screen_read" | "ui_scroll"
-                    );
+                let browser_content =
+                    content.is_some() && matches!(call.name.as_str(), "browser_search" | "screen_read" | "ui_scroll");
 
                 current_browser_research = browser_content;
             }
-            if matches!(
-                call.name.as_str(),
-                "browser_search" | "web_search" | "read_page"
-            ) && !duplicate
-            {
+            if matches!(call.name.as_str(), "browser_search" | "web_search" | "read_page") && !duplicate {
                 let prior = match &outcome {
                     Ok(text) => format!("先前结果：{}", take_chars(text, 1200)),
                     Err(e) => format!("先前失败：{e}"),
@@ -1020,127 +694,18 @@ pub(super) fn run_loop<B: Brain, T: Tools>(
         );
     }
 
-    let scope = cancel.scoped();
-    if inbox().is_some() {
-        return finish_error_or_preserve(
-            "已收到新的补充，但本轮执行预算耗尽，请重新提交剩余目标",
-            &research_material,
-            &research_queries,
-            block.as_ref(),
-            tools.needs_verification(),
-        );
-    }
-    let notes = wrap_notes(&messages);
-    log("智能体 · 提醒", "步数用尽，整理已有结果");
-    let wrapped = brain.wrap_up_scoped(goal, &notes, &scope);
-    match wrapped {
-        Ok(text) if !text.trim().is_empty() && scope.try_finish() => {
-            if partial_result_material(&research_material, &research_queries).is_some() {
-                // The wrap-up is still useful, but the verified source must
-                // survive even if the model omits it from its summary.
-                match finish_partial_or_error(
-                    &format!("任务在 {MAX_STEPS} 步内未完成桌面部分"),
-                    &research_material,
-                    &research_queries,
-                    None,
-                    false,
-                ) {
-                    Ok(context) => Ok(TaskAnswer {
-                        source: None,
-                        outcome: TaskOutcome::Partial,
-                        text: format!("{}\n\n{}", text.trim(), context.text),
-                    }),
-                    Err(_) => Ok(TaskAnswer {
-                        source: None,
-                        outcome: TaskOutcome::Partial,
-                        text: text.trim().to_owned(),
-                    }),
-                }
-            } else {
-                Ok(TaskAnswer {
-                    source: None,
-                    outcome: TaskOutcome::Partial,
-                    text: text.trim().to_owned(),
-                })
-            }
-        }
-        _ => finish_partial_or_error(
-            &format!("任务在 {MAX_STEPS} 步内仍未完成，已停止；请缩小范围、指定网站或分步再试"),
-            &research_material,
-            &research_queries,
-            None,
-            false,
-        ),
-    }
+    budget::wrap_up(
+        brain,
+        tools,
+        goal,
+        cancel,
+        inbox,
+        log,
+        &messages,
+        &research_material,
+        &research_queries,
+    )
 }
 
 #[cfg(test)]
-mod model_first_tests {
-    use super::*;
-    struct NoDesktop;
-    impl Tools for NoDesktop {
-        fn call(&mut self, name: &str, _: &Value, _: &Cancel) -> Result<String, String> {
-            panic!("unrequested native call before model decision: {name}")
-        }
-    }
-    struct Clarify {
-        turns: usize,
-    }
-    impl Brain for Clarify {
-        fn turn(&mut self, messages: &[Value], tools: &Value) -> Result<Turn, String> {
-            self.turns += 1;
-            assert!(messages.iter().all(|m| m["role"] != "tool"));
-            let names: Vec<_> = tools
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|t| t["function"]["name"].as_str())
-                .collect();
-            for name in [
-                "calculator_compute",
-                "create_excel_chart",
-                "create_powerpoint",
-                "open_app",
-                "finish",
-            ] {
-                assert!(
-                    names.contains(&name),
-                    "capability was removed by task keywords: {name}"
-                );
-            }
-            Ok(Turn {
-                content: String::new(),
-                continuation: None,
-                calls: vec![Call {
-                    id: "clarify".into(),
-                    name: "finish".into(),
-                    args: json!({"summary":"请补充目标文件或数据。"}),
-                }],
-            })
-        }
-    }
-    #[test]
-    fn production_loop_asks_the_model_before_every_task_category() {
-        for goal in [
-            "用任意数据做 Excel 图表",
-            "打开 PowerPoint 做个宣传页",
-            "打开浏览器搜索天气",
-            "用计算器计算 1+2",
-            "把搜索结果保存为 Word",
-        ] {
-            let mut brain = Clarify { turns: 0 };
-            let answer = run_report(
-                &mut brain,
-                &mut NoDesktop,
-                goal,
-                None,
-                &Cancel::default(),
-                &mut || None,
-                &mut |_, _| {},
-            )
-            .unwrap();
-            assert_eq!(brain.turns, 1, "{goal}");
-            assert!(answer.text.contains("请补充"));
-        }
-    }
-}
+mod model_first_tests;

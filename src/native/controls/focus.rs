@@ -1,19 +1,15 @@
+// [INPUT]: 焦点变化通知。
+// [OUTPUT]: 记录任务期间的焦点切换。
+// [POS]: 由 native/controls.rs 装配。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 use super::*;
-use crate::coordinator::ObservationChanges;
+use crate::desktop::coordinator::ObservationChanges;
 use std::sync::Arc;
 
 unsafe extern "C" {
-    fn AXObserverCreate(
-        pid: i32,
-        callback: extern "C" fn(Obj, Obj, Obj, *mut c_void),
-        observer: *mut Obj,
-    ) -> i32;
-    fn AXObserverAddNotification(
-        observer: Obj,
-        element: Obj,
-        name: Obj,
-        context: *mut c_void,
-    ) -> i32;
+    fn AXObserverCreate(pid: i32, callback: extern "C" fn(Obj, Obj, Obj, *mut c_void), observer: *mut Obj) -> i32;
+    fn AXObserverAddNotification(observer: Obj, element: Obj, name: Obj, context: *mut c_void) -> i32;
     fn AXObserverGetRunLoopSource(observer: Obj) -> Obj;
     fn CFRunLoopGetCurrent() -> Obj;
     fn CFRunLoopAddSource(run_loop: Obj, source: Obj, mode: Obj);
@@ -24,8 +20,7 @@ unsafe extern "C" {
 
 pub(in crate::native) fn is_chrome(pid: i32) -> bool {
     objc2::rc::autoreleasepool(|_| unsafe {
-        let app: Obj =
-            msg_send![class!(NSRunningApplication),runningApplicationWithProcessIdentifier:pid];
+        let app: Obj = msg_send![class!(NSRunningApplication),runningApplicationWithProcessIdentifier:pid];
         if app.is_null() {
             return false;
         }
@@ -80,12 +75,7 @@ extern "C" fn changed(_: Obj, _: Obj, name: Obj, context: *mut c_void) {
     });
 }
 
-fn watch_focus(
-    pid: i32,
-    changes: Arc<ObservationChanges>,
-    stop: Arc<AtomicBool>,
-    ready: mpsc::SyncSender<()>,
-) {
+fn watch_focus(pid: i32, changes: Arc<ObservationChanges>, stop: Arc<AtomicBool>, ready: mpsc::SyncSender<()>) {
     objc2::rc::autoreleasepool(|_| unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
@@ -100,13 +90,7 @@ fn watch_focus(
         let observer = Owned(observer);
         let context = Arc::as_ptr(&changes).cast_mut().cast();
         for name in ["AXFocusedWindowChanged", "AXFocusedUIElementChanged"] {
-            if AXObserverAddNotification(
-                observer.0,
-                app.0,
-                Retained::as_ptr(&ns(name)) as Obj,
-                context,
-            ) != 0
-            {
+            if AXObserverAddNotification(observer.0, app.0, Retained::as_ptr(&ns(name)) as Obj, context) != 0 {
                 return;
             }
         }
@@ -118,8 +102,7 @@ fn watch_focus(
         let center: Obj = msg_send![workspace, notificationCenter];
         let name = ns("NSWorkspaceDidActivateApplicationNotification");
         let activation_changes = changes.clone();
-        let block =
-            RcBlock::new(move |_: Obj| activation_changes.invalidate("application_changed"));
+        let block = RcBlock::new(move |_: Obj| activation_changes.invalidate("application_changed"));
         let subscription: Obj = msg_send![
             center,
             addObserverForName: &*name,

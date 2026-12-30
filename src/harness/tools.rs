@@ -1,3 +1,8 @@
+// [INPUT]: 可用工具和参数上限。
+// [OUTPUT]: 生成模型可见的JSON工具定义。
+// [POS]: 由 harness/mod.rs 装配。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 use super::*;
 
 // OpenAI-style function schemas offered to the model on every step.
@@ -131,7 +136,7 @@ pub fn schemas() -> Value {
             &["url"]
         ),
         func(
-            crate::workbook::TOOL,
+            crate::documents::workbook::TOOL,
             "在桌面新建带原生可编辑图表的工作簿并交给 Microsoft Excel 打开。用户要求把数据做成 Excel 图表时调用；只是询问做法或明确说不要时不要调用。保留原始数据，用户允许模拟时才用示例数据并设 sample=true。",
             json!({
                 "title":{"type":"string","description":"简短标题，不含路径或扩展名"},
@@ -147,7 +152,7 @@ pub fn schemas() -> Value {
             &["title", "kind", "sample", "category", "labels", "series"]
         ),
         func(
-            crate::workbook::TABLE_TOOL,
+            crate::documents::workbook::TABLE_TOOL,
             "在桌面新建普通 .xlsx 表格，校验文件内容后返回路径。用户要把资料整理/发送/保存成新的 Excel 表格时调用，口语说法（发到、放到、存到、记成 Excel 等）都算。表格数据必须来自本轮已取得的资料或用户给出的内容，不在对话中时先搜索或读取核实，不要凭记忆填数。用户只是询问做法、明确说不要生成文件、或要修改已有工作簿时不要调用，改为文字回答。",
             json!({
                 "title":{"type":"string"},
@@ -157,7 +162,7 @@ pub fn schemas() -> Value {
             &["title", "headers", "rows"]
         ),
         func(
-            crate::presentation::TOOL,
+            crate::documents::presentation::TOOL,
             "创建并保存可编辑的 PowerPoint .pptx，返回已核对的文件路径和页数。用户要新建演示文稿时调用，口语说法（做个 PPT、整理成幻灯片等）都算；只是询问做法或明确说不要时不要调用。内容依据对话中已取得的资料，资料不足时先搜索核实，不编造。",
             json!({
                 "title":{"type":"string","description":"演示文稿名，不含路径"},
@@ -172,7 +177,7 @@ pub fn schemas() -> Value {
             &["title", "slides"]
         ),
         func(
-            crate::workbook_edit::EDIT_TOOL,
+            crate::documents::workbook_edit::EDIT_TOOL,
             "编辑已有 .xlsx 工作簿中指定工作表的单元格：写入文本/数字/布尔值、写入公式或设置数字格式，另存为新文件（不覆盖原文件），保存后重开核验并保留其他公式与其他工作表。必须先向用户确认目标工作簿路径和工作表名。",
             json!({
                 "path":{"type":"string","description":"已有工作簿的完整路径"},
@@ -190,7 +195,7 @@ pub fn schemas() -> Value {
             &["path", "sheet", "edits"]
         ),
         func(
-            crate::word::TOOL,
+            crate::documents::word::TOOL,
             "创建并保存可编辑的 Word .docx 文档，返回已核对的文件路径。用户要新建 Word 文档时调用，口语说法（写成文档、发到 Word、整理成 docx 等）都算；只是询问做法或明确说不要时不要调用。内容依据对话中已取得的资料，资料不足时先搜索核实，不编造。",
             json!({
                 "title":{"type":"string","description":"文档文件名，不含路径"},
@@ -200,7 +205,7 @@ pub fn schemas() -> Value {
             &["title", "paragraphs"]
         ),
         func(
-            crate::workbook_edit::TOOL,
+            crate::documents::workbook_edit::TOOL,
             "美化已有 .xlsx 工作簿里指定工作表的表头行，另存为新文件（不覆盖原文件），保存后重开核验并保留公式与其他工作表。必须先向用户确认目标工作簿路径和工作表名。",
             json!({
                 "path":{"type":"string","description":"已有工作簿的完整路径，不含扩展名猜测"},
@@ -348,9 +353,7 @@ pub(super) fn browser_goal(goal: &str) -> bool {
     let browser = has_url
         || lookup_only(goal)
         || research_delivery(goal)
-        || ["浏览器", "网页", "百度"]
-            .iter()
-            .any(|term| lower.contains(term));
+        || ["浏览器", "网页", "百度"].iter().any(|term| lower.contains(term));
     // Desktop-file synthesis needs the full local-file catalog. Browser
     // interactions that deliver into an application field (for example the
     // Codex input box) stay on the compact browser catalog so the model still
@@ -374,42 +377,40 @@ pub(super) fn browser_goal(goal: &str) -> bool {
 
 fn browser_schemas_for(include_research: bool) -> Value {
     let mut all = schemas();
-    all.as_array_mut()
-        .expect("tool schemas are an array")
-        .retain(|item| {
-            let name = item["function"]["name"].as_str();
-            if !include_research && matches!(name, Some("web_search" | "read_page")) {
-                return false;
-            }
-            matches!(
-                name,
-                Some(
-                    "open_app"
-                        | "find_apps"
-                        | "list_running_apps"
-                        | "browser_search"
-                        | "browser_tabs"
-                        | "open_url"
-                        | "web_search"
-                        | "read_page"
-                        | "ui_inspect"
-                        | "ui_find"
-                        | "ui_click"
-                        | "ui_type"
-                        | "type_text"
-                        | "ui_check"
-                        | "ui_sequence"
-                        | "ui_wait"
-                        | "ui_scroll"
-                        | "key_press"
-                        | "screen_read"
-                        | "screen_task"
-                        | "list_windows"
-                        | "switch_window"
-                        | "finish"
-                )
+    all.as_array_mut().expect("tool schemas are an array").retain(|item| {
+        let name = item["function"]["name"].as_str();
+        if !include_research && matches!(name, Some("web_search" | "read_page")) {
+            return false;
+        }
+        matches!(
+            name,
+            Some(
+                "open_app"
+                    | "find_apps"
+                    | "list_running_apps"
+                    | "browser_search"
+                    | "browser_tabs"
+                    | "open_url"
+                    | "web_search"
+                    | "read_page"
+                    | "ui_inspect"
+                    | "ui_find"
+                    | "ui_click"
+                    | "ui_type"
+                    | "type_text"
+                    | "ui_check"
+                    | "ui_sequence"
+                    | "ui_wait"
+                    | "ui_scroll"
+                    | "key_press"
+                    | "screen_read"
+                    | "screen_task"
+                    | "list_windows"
+                    | "switch_window"
+                    | "finish"
             )
-        });
+        )
+    });
     all
 }
 

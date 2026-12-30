@@ -1,3 +1,8 @@
+// [INPUT]: 原生窗口和操作委托。
+// [OUTPUT]: 装配主面板、输入区和App实例。
+// [POS]: 由 startup 调用 build 创建 App。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 // AppKit views are retained by their parent windows. All UI pointers stay on the main thread.
 use super::*;
 pub unsafe fn screen_frame() -> NSRect {
@@ -10,8 +15,7 @@ pub unsafe fn screen_height() -> f64 {
 }
 pub(super) unsafe fn panel(frame: NSRect, style: usize, title: &str) -> Obj {
     let p: Allocated<AnyObject> = msg_send![class!(NSPanel), alloc];
-    let p: Retained<AnyObject> =
-        msg_send![p,initWithContentRect:frame,styleMask:style,backing:2usize,defer:Bool::NO];
+    let p: Retained<AnyObject> = msg_send![p,initWithContentRect:frame,styleMask:style,backing:2usize,defer:Bool::NO];
     let p = Retained::into_raw(p);
     let _: () = msg_send![p,setReleasedWhenClosed:Bool::NO];
     let _: () = msg_send![p,setTitle:&*ns(title)];
@@ -23,18 +27,13 @@ pub(super) unsafe fn panel(frame: NSRect, style: usize, title: &str) -> Obj {
 pub(super) unsafe fn add(p: Obj, v: Obj, f: NSRect) -> Obj {
     let _: () = msg_send![v,setFrame:f];
     let win: Bool = msg_send![p,isKindOfClass:class!(NSWindow)];
-    let root: Obj = if win.as_bool() {
-        msg_send![p, contentView]
-    } else {
-        p
-    };
+    let root: Obj = if win.as_bool() { msg_send![p, contentView] } else { p };
     let _: () = msg_send![root,addSubview:v];
     v
 }
 pub(super) unsafe fn label(p: Obj, s: &str, f: NSRect, size: f64, bold: bool) -> Obj {
     let v: Obj = msg_send![class!(NSTextField),labelWithString:&*ns(s)];
-    let font: Obj =
-        msg_send![class!(NSFont),systemFontOfSize:size,weight:if bold{0.3f64}else{0.0f64}];
+    let font: Obj = msg_send![class!(NSFont),systemFontOfSize:size,weight:if bold{0.3f64}else{0.0f64}];
     let _: () = msg_send![v,setFont:font];
     if !bold {
         let c: Obj = msg_send![class!(NSColor), secondaryLabelColor];
@@ -93,68 +92,27 @@ pub unsafe fn build() -> App {
     let profile = settings::load();
     let settings = settings::Settings::build(w, d, &profile);
     hide(settings.view, true);
-    let title = label(chat, "WaLi", rect(24., 416., 210., 28.), 16., true);
+    let title = label(chat, "WaLi", rect(24., 414., 210., 28.), 17., true);
     tint(title, ink());
-    icon(
-        chat,
-        d,
-        "电脑权限",
-        30,
-        rect(330., 413., 36., 36.),
-        "lock.shield",
-    );
-    icon(
-        chat,
-        d,
-        "新对话",
-        9,
-        rect(368., 413., 36., 36.),
-        "square.and.pencil",
-    );
-    icon(
-        chat,
-        d,
-        "设置",
-        3,
-        rect(406., 413., 36., 36.),
-        "slider.horizontal.3",
-    );
-    icon(
-        chat,
-        d,
-        "收起",
-        16,
-        rect(444., 413., 36., 36.),
-        "chevron.down",
-    );
+    icon(chat, d, "电脑权限", 30, rect(330., 413., 36., 36.), "lock.shield");
+    icon(chat, d, "新对话", 9, rect(368., 413., 36., 36.), "square.and.pencil");
+    icon(chat, d, "设置", 3, rect(406., 413., 36., 36.), "slider.horizontal.3");
+    icon(chat, d, "收起", 16, rect(444., 413., 36., 36.), "chevron.down");
     icon(chat, d, "隐藏", 12, rect(482., 413., 36., 36.), "xmark");
     let welcome = group(chat, rect(0., 148., WIDTH, 250.));
-    wave(welcome, 233., 190., 1.08);
-    let t = label(
-        welcome,
-        "今天想做什么？",
-        rect(0., 124., WIDTH, 40.),
-        26.,
-        true,
-    );
+    wave(welcome, 230., 194., 1.15);
+    let t = label(welcome, "今天想做什么？", rect(0., 124., WIDTH, 40.), 26., true);
     center(t);
     let t = label(
         welcome,
-        "说出你的想法，或让我一起操作这台 Mac",
-        rect(0., 96., WIDTH, 24.),
+        "可以问我问题，也可以让我打开应用、整理文档",
+        rect(0., 94., WIDTH, 24.),
         14.,
         false,
     );
     center(t);
-    pill(
-        welcome,
-        d,
-        "试试桌面操作",
-        14,
-        rect(140., 32., 121., 36.),
-        false,
-    );
-    pill(welcome, d, "连接模型", 3, rect(273., 32., 116., 36.), false);
+    pill(welcome, d, "练习桌面操作", 14, rect(142., 34., 126., 36.), false);
+    pill(welcome, d, "连接模型", 3, rect(280., 34., 114., 36.), true);
     let transcript = transcript::Transcript::build(chat, d);
     let scroll = transcript.scroll;
     hide(scroll, true);
@@ -172,14 +130,9 @@ pub unsafe fn build() -> App {
     let confirm = pill(chat, d, "确认操作", 10, rect(396., 116., 112., 30.), true);
     let _: () = msg_send![confirm,setEnabled:Bool::NO];
 
-    card(chat, rect(16., 15., 504., 95.), paper(), 20., true);
-    let entry = plain(
-        chat,
-        "消息",
-        "输入消息或桌面指令…",
-        rect(36., 74., 462., 25.),
-        false,
-    );
+    card(chat, rect(16., 15., 504., 95.), wash(), 20., true);
+    card(chat, rect(149., 33., 1., 16.), line(), 0., false);
+    let entry = plain(chat, "消息", "输入消息或桌面指令…", rect(36., 74., 462., 25.), false);
     typeface(entry, 15., 0.);
     let _: () = msg_send![entry,setTarget:d];
     let _: () = msg_send![entry,setAction:sel!(act:)];
@@ -196,54 +149,28 @@ pub unsafe fn build() -> App {
         let _: () = msg_send![v,setToolTip:&*ns(title)];
         let cell: Obj = msg_send![v, cell];
         let _: () = msg_send![cell,setLineBreakMode:4isize];
-        typeface(v, 13., 0.22);
+        typeface(v, 12.5, 0.15);
         v
     };
-    let effort = picker(43, "推理强度", rect(32., 26., 116., 30.));
-    let model = picker(42, "切换模型", rect(166., 26., 246., 30.));
+    let effort = picker(43, "推理强度", rect(31., 26., 108., 30.));
+    let model = picker(42, "切换模型", rect(160., 26., 246., 30.));
     let listen_button = icon(chat, d, "语音", 4, rect(421., 23., 36., 36.), "mic.fill");
-    card(chat, rect(469., 24., 34., 34.), ink(), 17., false);
+    let send_bg = card(chat, rect(469., 24., 34., 34.), accent(), 17., false);
     let send = flat(chat, d, "发送", 1, rect(469., 24., 34., 34.));
-    glyph(send, "arrow.up", "发送", 17., paper());
+    glyph(send, "arrow.up", "发送", 17., rgb(255, 255, 255));
     let bars = wave_mini(mini, BAR_X, MINI / 2.);
-    let mini_status = label(mini, "", rect(48., 4., 152., 12.), 9.5, false);
-    typeface(mini_status, 9.5, 0.23);
-    tint(mini_status, rgb(143, 157, 194));
+    let mini_status = label(mini, "", rect(48., 4., 152., 13.), 10., false);
+    typeface(mini_status, 10., 0.12);
+    tint(mini_status, rgb(171, 188, 222));
     let _: () = msg_send![mini_status,setLineBreakMode:4usize];
-    let mini_hint = icon(
-        mini,
-        d,
-        "设置",
-        3,
-        rect(206., 7., 24., 26.),
-        "slider.horizontal.3",
-    );
-    glyph(
-        mini_hint,
-        "slider.horizontal.3",
-        "设置",
-        12.,
-        rgb(198, 210, 236),
-    );
+    let mini_hint = icon(mini, d, "设置", 3, rect(206., 7., 24., 26.), "slider.horizontal.3");
+    glyph(mini_hint, "slider.horizontal.3", "设置", 12., rgb(198, 210, 236));
     let mini_stop = icon(mini, d, "停止", 2, rect(206., 7., 24., 26.), "stop.fill");
     glyph(mini_stop, "stop.fill", "停止", 11., rgb(255, 114, 132));
-    let mini_mic_bg = card(
-        mini,
-        rect(260., 5., 30., 30.),
-        rgb(244, 247, 255),
-        15.,
-        false,
-    );
+    let mini_mic_bg = card(mini, rect(260., 5., 30., 30.), rgb(244, 247, 255), 15., false);
     let mini_mic = icon(mini, d, "语音", 4, rect(260., 5., 30., 30.), "mic.fill");
     glyph(mini_mic, "mic.fill", "语音", 11.5, rgb(13, 18, 36));
-    let expand = icon(
-        mini,
-        d,
-        "展开对话",
-        16,
-        rect(232., 7., 24., 26.),
-        "chevron.up",
-    );
+    let expand = icon(mini, d, "展开对话", 16, rect(232., 7., 24., 26.), "chevron.up");
     glyph(expand, "chevron.up", "展开对话", 11., rgb(205, 216, 240));
     let island = Island {
         shell,
@@ -262,6 +189,7 @@ pub unsafe fn build() -> App {
         mini_status,
         mini_stop,
         mini_hint,
+        send_bg,
         send,
         bars,
         meter: 0.,
@@ -285,15 +213,12 @@ pub unsafe fn build() -> App {
     let _: () = msg_send![layer,setBorderColor:cg];
     let _: () = msg_send![layer,setBorderWidth:3f64];
     let _: () = msg_send![layer,setCornerRadius:6f64];
-    let speaker: Retained<AnyObject> = msg_send![class!(NSSpeechSynthesizer), new];
-    let speaker = Retained::into_raw(speaker);
-    let reader = unsafe { voice::Reader::new(speaker) };
+    let reader = voice::Reader::new();
     let (tx, rx) = UiSender::channel();
     let lab = group(chat, rect(18., 328., 500., 73.));
     card(lab, rect(0., 0., 500., 73.), wash(), 14., false);
     label(lab, "练习文稿", rect(16., 40., 105., 22.), 14., true);
-    let check: Obj =
-        msg_send![class!(NSButton),checkboxWithTitle:&*ns("自动保存"),target:NIL,action:sel!(act:)];
+    let check: Obj = msg_send![class!(NSButton),checkboxWithTitle:&*ns("自动保存"),target:NIL,action:sel!(act:)];
     add(lab, check, rect(14., 10., 118., 24.));
     let preview = pill(lab, d, "预览", 15, rect(140., 10., 68., 29.), false);
     let result = label(lab, "尚未预览", rect(234., 14., 135., 21.), 13., true);
@@ -316,7 +241,7 @@ pub unsafe fn build() -> App {
         compact: false,
         island,
         resume_voice: None,
-        playback: crate::dialogue::Playback::default(),
+        playback: crate::conversation::dialogue::Playback::default(),
         duplex: crate::realtime::Duplex::default(),
         restart_after_read: false,
         echo_tail: None,
@@ -380,18 +305,13 @@ pub unsafe fn build() -> App {
         run_completion: 0,
         conversation,
         task_activity: String::new(),
-        attention: crate::attention::Attention::default(),
-        guidance: crate::guidance::Session::new(crate::guidance::Controls::default()),
+        attention: crate::conversation::attention::Attention::default(),
+        guidance: crate::conversation::guidance::Session::new(crate::conversation::guidance::Controls::default()),
         history_delete_pending: false,
         attention_clock: Instant::now(),
     };
     if let Err(e) = app.init_archive() {
         app.history_error(&e)
-    }
-    // Normal launches prepare the speech engines while the window settles, so
-    // the first spoken reply does not also pay for loading the TTS model.
-    if super::cli_args().len() == 1 && app.settings.speak_enabled {
-        app.reader.prewarm();
     }
     app.refresh_surface();
     let used: bool = {
@@ -414,10 +334,7 @@ pub unsafe fn build() -> App {
 pub unsafe fn menus(app: Obj) {
     let menu: Retained<AnyObject> = msg_send![class!(NSMenu), new];
     for (name, items) in [
-        (
-            "WaLi-Skydive",
-            vec![("退出 WaLi-Skydive", sel!(terminate:), "q")],
-        ),
+        ("WaLi-Skydive", vec![("退出 WaLi-Skydive", sel!(terminate:), "q")]),
         (
             "编辑",
             vec![
@@ -435,8 +352,7 @@ pub unsafe fn menus(app: Obj) {
         let _: () = msg_send![&*menu,addItem:&*item];
         let _: () = msg_send![&*item,setSubmenu:&*sub];
         for (title, action, key) in items {
-            let _: Obj =
-                msg_send![&*sub,addItemWithTitle:&*ns(title),action:action,keyEquivalent:&*ns(key)];
+            let _: Obj = msg_send![&*sub,addItemWithTitle:&*ns(title),action:action,keyEquivalent:&*ns(key)];
         }
     }
     let _: () = msg_send![app,setMainMenu:&*menu];
@@ -466,11 +382,7 @@ pub fn avoid(panel: NSRect, target: NSRect, screen: NSRect) -> Option<NSPoint> {
     ]
     .into_iter()
     .filter(|q| q.x >= min_x && q.y >= min_y && q.x <= max_x && q.y <= max_y)
-    .min_by(|a, b| {
-        (a.x - p.x)
-            .hypot(a.y - p.y)
-            .total_cmp(&(b.x - p.x).hypot(b.y - p.y))
-    })
+    .min_by(|a, b| (a.x - p.x).hypot(a.y - p.y).total_cmp(&(b.x - p.x).hypot(b.y - p.y)))
 }
 #[test]
 fn move_only_when_blocking() {

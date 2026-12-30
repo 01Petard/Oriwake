@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# [INPUT]: 已构建应用、场景参数与测试环境。
+# [OUTPUT]: 汇总场景判定和执行证据，写入 JSON。
+# [POS]: 原生端到端验收入口。
+# [PROTOCOL]: Update this header on change, then check AGENTS.md
 """Unified acceptance entry: one command, one JSON result, every scenario.
 
 Each scenario is one complete task judged on the same five things:
@@ -176,14 +180,6 @@ SCENARIOS = [
         "args": ["--check-guidance", "{vision_fixture}"],
         "expect": "交互控制与引导验证通过",
         "timeout": 100,
-    },
-    {
-        "id": "reading-flow",
-        "title": "连续朗读（断句清理 / 首音延迟 / 并行预取合成 / 无间断播放）",
-        "mode": "command",
-        "args": ["--check-reading-flow"],
-        "expect": "连续朗读验证通过",
-        "timeout": 120,
     },
     {
         "id": "chinese-adaptation",

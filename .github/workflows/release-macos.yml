@@ -59,7 +59,7 @@ jobs:
       - name: cache cargo build
         uses: Swatinem/rust-cache@v2
 
-      # build.sh 完成 cargo build、语音资源打包、Developer ID 签名。
+      # build.sh 完成 cargo build、应用打包、Developer ID 签名。
       # CODESIGN_HARDENED=1 启用 hardened runtime + 安全时间戳（公证必需）。
       - name: build and sign app
         env:

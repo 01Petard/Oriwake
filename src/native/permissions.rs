@@ -1,3 +1,8 @@
+// [INPUT]: 系统授权探测及待办动作。
+// [OUTPUT]: 展示权限状态并接续待办操作。
+// [POS]: 由 native/mod.rs 装配。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 // This view lives in the transcript area. Authorization never submits an action.
 // Keep a pending plan outside Job while System Settings has focus.
 use super::*;
@@ -24,12 +29,15 @@ pub(super) fn agent_permissions(goal: &str) -> (bool, bool) {
     // A model-first question can contain desktop verbs. Wait for an actual
     // desktop tool call before requiring access; tools recheck permissions.
     if goal.trim().ends_with(['?', '？'])
-        && matches!(crate::intent::classify(goal), crate::intent::Act::Chat(_))
+        && matches!(
+            crate::conversation::intent::classify(goal),
+            crate::conversation::intent::Act::Chat(_)
+        )
     {
         return (false, false);
     }
     let lower = goal.to_ascii_lowercase();
-    if crate::calculator::requested(goal).is_some()
+    if crate::services::calculator::requested(goal).is_some()
         || lower.contains("继续算")
         || lower.contains("刚才的结果")
         || lower.contains("上一轮的结果")
@@ -135,11 +143,7 @@ impl Access {
         let hint = label(panel, "", rect(106., 224., 262., 22.), 12., false);
         pill(panel, d, "一键授权", 37, rect(376., 220., 118., 30.), true);
         let rows = [
-            (
-                "辅助功能",
-                "定位控件、点击、输入和滚动",
-                "cursorarrow.click.2",
-            ),
+            ("辅助功能", "定位控件、点击、输入和滚动", "cursorarrow.click.2"),
             (
                 "录屏与系统录音",
                 "在本机识别屏幕文字，不采集系统音频",
@@ -151,14 +155,7 @@ impl Access {
             let (title, detail, symbol) = rows[i];
             let y = 164. - 58. * i as f64;
             card(panel, rect(2., y, 496., 53.), wash(), 13., false);
-            let icon = icon(
-                panel,
-                d,
-                title,
-                31 + i as isize,
-                rect(10., y + 8., 37., 37.),
-                symbol,
-            );
+            let icon = icon(panel, d, title, 31 + i as isize, rect(10., y + 8., 37., 37.), symbol);
             let _: () = msg_send![icon,setContentTintColor:rgb(46,119,222)];
             label(panel, title, rect(53., y + 26., 300., 20.), 14., true);
             label(panel, detail, rect(53., y + 6., 319., 18.), 12., false);
@@ -248,18 +245,10 @@ impl Access {
             tones[i] = tone;
         }
         let needed = match &self.pending {
-            Some(Pending::Plan(p, _)) if p.requires_ax() && !flags[0] => {
-                Some("请开启辅助功能，任务已保留")
-            }
-            Some(Pending::Plan(p, _)) if p.needs_video() && !flags[1] => {
-                Some("请开启录屏权限，任务已保留")
-            }
-            Some(Pending::Agent { need_ax: true, .. }) if !flags[0] => {
-                Some("请开启辅助功能权限，任务已保留")
-            }
-            Some(Pending::Agent {
-                need_video: true, ..
-            }) if !flags[1] => Some("请开启录屏权限，任务已保留"),
+            Some(Pending::Plan(p, _)) if p.requires_ax() && !flags[0] => Some("请开启辅助功能，任务已保留"),
+            Some(Pending::Plan(p, _)) if p.needs_video() && !flags[1] => Some("请开启录屏权限，任务已保留"),
+            Some(Pending::Agent { need_ax: true, .. }) if !flags[0] => Some("请开启辅助功能权限，任务已保留"),
+            Some(Pending::Agent { need_video: true, .. }) if !flags[1] => Some("请开启录屏权限，任务已保留"),
             Some(Pending::Video) if !flags[1] => Some("请允许录屏，再开启屏幕感知"),
             Some(Pending::Mic) if !flags[2] => Some("请允许麦克风访问，再开始听写"),
             _ => None,
@@ -270,12 +259,7 @@ impl Access {
             (Some(Pending::Video), _) => "开启感知",
             (Some(Pending::Mic), _) => "开始听写",
             (Some(Pending::Plan(plan, _)), _) if plan.needs_video() => "感知并继续",
-            (
-                Some(Pending::Agent {
-                    need_video: true, ..
-                }),
-                _,
-            ) => "授权并继续",
+            (Some(Pending::Agent { need_video: true, .. }), _) => "授权并继续",
             _ => "继续任务",
         };
         let mut hint: String = needed
@@ -328,7 +312,8 @@ impl Access {
             _ => "文件与文件夹 ↗",
         };
         let _: () = msg_send![self.files,setTitle:&*ns(desktop)];
-        let _: () = msg_send![self.files,setContentTintColor:tone_color(if s.desktop == 1 { TONE_GREEN } else { TONE_INK })];
+        let _: () =
+            msg_send![self.files,setContentTintColor:tone_color(if s.desktop == 1 { TONE_GREEN } else { TONE_INK })];
         let _: () = msg_send![self.restart, setHidden: Bool::new(!s.restart)];
     }
 }
@@ -366,15 +351,9 @@ pub(super) fn desktop_prompt(state: Arc<AtomicU8>) {
 // granted screen-recording permission takes effect.
 unsafe fn relaunch_app() {
     if let Ok(exe) = std::env::current_exe()
-        && let Some(app) = exe
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
+        && let Some(app) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent())
     {
-        let _ = std::process::Command::new("/usr/bin/open")
-            .arg("-n")
-            .arg(app)
-            .spawn();
+        let _ = std::process::Command::new("/usr/bin/open").arg("-n").arg(app).spawn();
     }
     let app: Obj = msg_send![class!(NSApplication), sharedApplication];
     let _: () = msg_send![app, terminate:NIL];
@@ -390,7 +369,8 @@ impl App {
         }
         if mic_status() == 0 {
             let block = RcBlock::new(|_: Bool| {});
-            let _: () = msg_send![class!(AVCaptureDevice),requestAccessForMediaType:&*ns("soun"),completionHandler:&*block];
+            let _: () =
+                msg_send![class!(AVCaptureDevice),requestAccessForMediaType:&*ns("soun"),completionHandler:&*block];
         }
         if !video::allowed() {
             self.access.video_asked = true;
@@ -469,7 +449,8 @@ impl App {
             32 => settings_page("ScreenCapture"),
             33 if mic_status() == 0 => {
                 let block = RcBlock::new(|_: Bool| {});
-                let _: () = msg_send![class!(AVCaptureDevice),requestAccessForMediaType:&*ns("soun"),completionHandler:&*block];
+                let _: () =
+                    msg_send![class!(AVCaptureDevice),requestAccessForMediaType:&*ns("soun"),completionHandler:&*block];
             }
             33 => settings_page("Microphone"),
             34 => {
@@ -502,23 +483,16 @@ impl App {
             return;
         };
         let ready = match &action {
-            Pending::Plan(p, _) => {
-                (!p.requires_ax() || controls::ax_ready()) && (!p.needs_video() || video::allowed())
-            }
+            Pending::Plan(p, _) => (!p.requires_ax() || controls::ax_ready()) && (!p.needs_video() || video::allowed()),
             Pending::Mic => mic_status() == 3,
             Pending::Video => video::allowed(),
             Pending::Agent {
-                need_ax,
-                need_video,
-                ..
+                need_ax, need_video, ..
             } => (!need_ax || controls::ax_ready()) && (!need_video || video::allowed()),
         };
         if !ready {
             self.access.pending = Some(action);
-            return set(
-                self.status,
-                "尚未检测到所需权限，若系统提示重启请重新打开应用",
-            );
+            return set(self.status, "尚未检测到所需权限，若系统提示重启请重新打开应用");
         }
         match action {
             Pending::Plan(p, pid) => {
@@ -587,9 +561,6 @@ mod tests {
             agent_permissions("后台搜索小傅哥编程资料并整理保存到桌面 md"),
             (false, false)
         );
-        assert_eq!(
-            agent_permissions("只回答 1+1 等于几，不要操作电脑"),
-            (false, false)
-        );
+        assert_eq!(agent_permissions("只回答 1+1 等于几，不要操作电脑"), (false, false));
     }
 }

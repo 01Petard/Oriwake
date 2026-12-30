@@ -1,3 +1,8 @@
+// [INPUT]: 系统粘贴板内容。
+// [OUTPUT]: 在临时写入结束后恢复粘贴板。
+// [POS]: 由 native/controls.rs 装配。
+// [PROTOCOL]: Update this header on change, then check AGENTS.md
+
 //! Preserve all clipboard representations and yield to concurrent user writes.
 use super::*;
 
@@ -12,11 +17,7 @@ impl Lease {
         let before: isize = msg_send![board, changeCount];
         let saved: Retained<AnyObject> = msg_send![class!(NSMutableArray), new];
         let items: Obj = msg_send![board, pasteboardItems];
-        let count: usize = if items.is_null() {
-            0
-        } else {
-            msg_send![items, count]
-        };
+        let count: usize = if items.is_null() { 0 } else { msg_send![items, count] };
         if count > 128 {
             return Err("剪贴板项目过多，本次未粘贴".into());
         }
@@ -68,8 +69,7 @@ impl Lease {
         }
         let count: isize = msg_send![self.board, clearContents];
         self.owned = Some(count);
-        let ok: Bool =
-            msg_send![self.board,setString:&*ns(text),forType:&*ns("public.utf8-plain-text")];
+        let ok: Bool = msg_send![self.board,setString:&*ns(text),forType:&*ns("public.utf8-plain-text")];
         self.owned = Some(msg_send![self.board, changeCount]);
         if !ok.as_bool() {
             return Err("无法写入剪贴板，未提交粘贴".into());
@@ -110,8 +110,7 @@ pub(in crate::native) unsafe fn check() {
     let _: isize = msg_send![board, clearContents];
     let ok: Bool = msg_send![board,setData:data,forType:&*ty];
     assert!(ok.as_bool());
-    let ok: Bool =
-        msg_send![board,setString:&*ns("original text"),forType:&*ns("public.utf8-plain-text")];
+    let ok: Bool = msg_send![board,setString:&*ns("original text"),forType:&*ns("public.utf8-plain-text")];
     assert!(ok.as_bool());
     {
         let mut lease = Lease::acquire(board).unwrap();
