@@ -81,7 +81,7 @@
 
 打开 **设置 → 模型**，填写接口地址、API Key 和模型 ID。核对面板中的请求地址，点击「测试连接」，成功后选择「保存并使用」。
 
-<details>
+<details open>
 <summary>查看模型设置界面</summary>
 
 <p align="center">
@@ -122,21 +122,21 @@ open dist/Oriwake.app
 
 ## 常见问题
 
-<details>
+<details open>
 <summary>模型连接正常，为什么只能聊天，不能操作桌面？</summary>
 
 桌面任务需要模型同时支持 Chat Completions 和工具调用。先确认当前模型支持工具调用，再到「系统设置 → 隐私与安全性」检查 Oriwake 的辅助功能权限。
 
 </details>
 
-<details>
+<details open>
 <summary>系统听写提示资源不可用怎么办？</summary>
 
 在「系统设置 → 键盘」中启用中文听写，确认设备支持设备端识别，并检查麦克风和语音识别权限。资源未就绪时可以继续打字。
 
 </details>
 
-<details>
+<details open>
 <summary>重新构建后，为什么又提示授权？</summary>
 
 临时签名会随构建变化。若旧授权失效，请核对应用路径，移除失效的授权记录，再为当前应用授权并重启。经常在本机开发时，建议使用固定的签名证书。
@@ -150,5 +150,3 @@ open dist/Oriwake.app
 ## 鸣谢与许可
 
 感谢原作者 [小傅哥](https://bugstack.cn)。项目采用 [MIT 许可](LICENSE)。
-
-<p align="center"><sub>哦咦，醒醒！ ⛵</sub></p>
